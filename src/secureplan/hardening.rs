@@ -9,71 +9,32 @@
 //! SHX fonts, plugins and the marketplace, feeds, remote images), and the
 //! automation listeners are refused; the tests below prove each one inert.
 
-use ureq::http::{Request, Response, Uri};
-use ureq::middleware::MiddlewareNext;
-use ureq::{Body, SendBody};
+// The allowlist lives in the workspace seam, where `network::agent`
+// installs it; the update module and the tests below use it from here.
+pub use ocs_base::secureplan::{enforce_allowlist, request_allowed, DISABLED};
+#[cfg(test)]
+use ureq::http::Uri;
 
-/// The message shown for anything the SecurePlan build refuses.
-pub const DISABLED: &str = "This feature is not available in SecurePlan CAD.";
-
-/// `(host, path prefix)` pairs the updater may request, over HTTPS only.
-/// Release assets redirect from `github.com` to the `githubusercontent.com`
-/// asset hosts; the updater must follow that redirect itself (the agent
-/// follows none) and each hop is checked here.
-const ALLOWED: &[(&str, &str)] = &[
-    ("api.github.com", "/repos/vizmo-vms/OpenCADStudio/releases"),
-    ("github.com", "/vizmo-vms/OpenCADStudio/releases/"),
-    ("objects.githubusercontent.com", "/"),
-    ("release-assets.githubusercontent.com", "/"),
-];
-
-/// Whether the SecurePlan build may request `uri`.
-pub fn request_allowed(uri: &Uri) -> bool {
-    if uri.scheme_str() != Some("https") || uri.port_u16().is_some_and(|port| port != 443) {
-        return false;
-    }
-    // Credentials in the authority are refused outright.
-    if uri.authority().is_some_and(|authority| authority.as_str().contains('@')) {
-        return false;
-    }
-    let (Some(host), path) = (uri.host(), uri.path()) else {
-        return false;
-    };
-    let path_is_plain = !path.split('/').any(|segment| segment == ".." || segment == ".");
-    path_is_plain
-        && ALLOWED.iter().any(|(allowed_host, prefix)| {
-            host.eq_ignore_ascii_case(allowed_host) && path_within(path, prefix)
-        })
+/// The headless automation modes `main` refuses before anything else starts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AutomationModes {
+    pub mcp: bool,
+    pub serve: bool,
+    pub http: bool,
+    pub sync_mcp_schemas: bool,
+    /// `--headless-session`: the control bridge without a window.
+    pub headless_session: bool,
+    /// `--batch` and `--each`: unattended script runs.
+    pub batch: bool,
 }
 
-/// `prefix` ending in `/` admits everything below it; otherwise it admits
-/// itself and everything below it.
-fn path_within(path: &str, prefix: &str) -> bool {
-    match path.strip_prefix(prefix) {
-        Some(rest) => prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/'),
-        None => false,
-    }
-}
-
-/// ureq middleware refusing every request outside [`request_allowed`].
-pub fn enforce_allowlist(
-    request: Request<SendBody>,
-    next: MiddlewareNext,
-) -> Result<Response<Body>, ureq::Error> {
-    if request_allowed(request.uri()) {
-        next.handle(request)
-    } else {
-        Err(ureq::Error::BadUri(
-            "Network access outside the SecurePlan CAD updater is not allowed.".to_string(),
-        ))
-    }
-}
-
-/// Refusal for `--mcp`, `--serve`, `--http` and `--sync-mcp-schemas`, checked
-/// by `main` before anything else starts.
-pub fn headless_automation_refusal(mcp: bool, serve: bool, http: bool, sync_mcp_schemas: bool) -> Option<&'static str> {
-    (mcp || serve || http || sync_mcp_schemas).then_some(
-        "--mcp, --serve, --http and --sync-mcp-schemas are not available in SecurePlan CAD: it runs no automation listener.",
+/// Refusal for `--mcp`, `--serve`, `--http`, `--sync-mcp-schemas`,
+/// `--headless-session`, `--batch` and `--each`, checked by `main` before
+/// anything else starts.
+pub fn headless_automation_refusal(modes: AutomationModes) -> Option<&'static str> {
+    let AutomationModes { mcp, serve, http, sync_mcp_schemas, headless_session, batch } = modes;
+    (mcp || serve || http || sync_mcp_schemas || headless_session || batch).then_some(
+        "--mcp, --serve, --http, --sync-mcp-schemas, --headless-session, --batch and --each are not available in SecurePlan CAD: it runs no automation.",
     )
 }
 
@@ -235,11 +196,18 @@ mod tests {
 
     #[test]
     fn headless_automation_is_refused() {
-        assert!(headless_automation_refusal(true, false, false, false).is_some());
-        assert!(headless_automation_refusal(false, true, false, false).is_some());
-        assert!(headless_automation_refusal(false, false, true, false).is_some());
-        assert!(headless_automation_refusal(false, false, false, true).is_some());
-        assert!(headless_automation_refusal(false, false, false, false).is_none());
+        let none = AutomationModes::default();
+        for modes in [
+            AutomationModes { mcp: true, ..none },
+            AutomationModes { serve: true, ..none },
+            AutomationModes { http: true, ..none },
+            AutomationModes { sync_mcp_schemas: true, ..none },
+            AutomationModes { headless_session: true, ..none },
+            AutomationModes { batch: true, ..none },
+        ] {
+            assert!(headless_automation_refusal(modes).is_some(), "{modes:?}");
+        }
+        assert!(headless_automation_refusal(none).is_none());
     }
 
     /// Release builds refuse the headless drawing modes, and `export_headless`
@@ -258,10 +226,10 @@ mod tests {
         let (input, output) = (dir.join("in.dxf"), dir.join("out.dxf"));
         std::fs::write(&input, crate::app::secureplan::testutil::synthetic_dxf()).unwrap();
         // 2 is the refusal; a failed read or write would be 1.
-        assert_eq!(crate::app::export_headless(&input, &output, None), 2);
+        assert_eq!(crate::app::export_headless(&input, &output, None, false), 2);
         assert!(!output.exists());
         TEST_RELEASE_RULES.with(|rule| rule.set(false));
-        assert_eq!(crate::app::export_headless(&input, &output, None), 0, "the development export stopped working");
+        assert_eq!(crate::app::export_headless(&input, &output, None, false), 0, "the development export stopped working");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

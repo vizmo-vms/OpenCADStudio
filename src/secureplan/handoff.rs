@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
-use sha2_011::Sha256;
+use sha2::Sha256;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LINE: u64 = 16 * 1024;
@@ -42,9 +42,7 @@ const SERVER_LABEL: &[u8] = b"secureplan-cad handoff server";
 const CLIENT_LABEL: &[u8] = b"secureplan-cad handoff client";
 
 /// Whether a command-line argument is a SecurePlan CAD launch URL.
-pub fn is_launch_url(argument: &str) -> bool {
-    argument.get(..15).is_some_and(|scheme| scheme.eq_ignore_ascii_case("secureplan-cad:"))
-}
+pub use ocs_base::secureplan::is_launch_url;
 
 /// Split launch URLs out of the positional arguments, so they are used by
 /// this process only and never forwarded as paths.

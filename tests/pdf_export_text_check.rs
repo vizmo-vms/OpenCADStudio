@@ -8,10 +8,10 @@
 // see `emit_text`'s ops. What only an integration test can cover is that the
 // real entity -> scene.entity_wires() -> export_pdf path carries text at all,
 // per entity kind — so that is what this asserts.
-use codec::entities::{Dimension, DimensionLinear, Text};
-use codec::types::Vector3;
-use codec::EntityType;
-use OpenCADStudio::io::pdf_export::{
+use document::entities::{Dimension, DimensionLinear, Text};
+use document::types::Vector3;
+use document::EntityType;
+use OpenCADStudio::output::pdf_export::{
     export_pdf, PdfPageInput, PdfPlotOptions, PlotContent, PlotWire,
 };
 use OpenCADStudio::scene::Scene;
@@ -26,7 +26,7 @@ fn text_and_dim_reach_pdf_export() {
     // A linear dimension — its measurement value is synthesized as SDF text too,
     // and dimension text is what #385 was actually filed about.
     let dim = DimensionLinear::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(40.0, 0.0, 0.0));
-    let dim_h = scene.add_entity(EntityType::Dimension(Dimension::Linear(dim)));
+    let dim_h = scene.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))));
 
     let wires = scene.entity_wires();
 
@@ -35,7 +35,7 @@ fn text_and_dim_reach_pdf_export() {
     // regression — the actual reported bug — green.
     // Tessellation names each wire after its entity handle (see the
     // `w.name.parse::<u64>()` lookup in the render pipeline).
-    let has_text = |h: codec::types::Handle| {
+    let has_text = |h: document::types::Handle| {
         let want = h.value().to_string();
         wires
             .iter()
@@ -72,10 +72,12 @@ fn text_and_dim_reach_pdf_export() {
         offset_x: 0.0,
         offset_y: 0.0,
         rotation_deg: 0,
+        content_rotation: 0.0,
         scale: 1.0,
         clip: None,
         options: PdfPlotOptions::default(),
         plot_style: None,
+        geopdf: None,
     };
     export_pdf(&page, &p_text).expect("export with text");
     let with_text = std::fs::read(&p_text).expect("read pdf");

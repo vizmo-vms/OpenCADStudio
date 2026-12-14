@@ -51,8 +51,75 @@ class ReleaseTests(unittest.TestCase):
             binary = str(Path(temp) / "build-script")
             subprocess.run(["rustc", str(Path(__file__).resolve().parents[1] / "build.rs"), "-o", binary], check=True)
             for cargo in ("0.9.8", "2026.9.0", "2026.35.0", "2026.53.0", "2027.1.0", "2026.40.1", "2026.5.2"):
-                result = subprocess.check_output([binary], text=True, env={**os.environ, "CARGO_PKG_VERSION": cargo})
+                result = subprocess.check_output([binary], text=True, env={
+                    **os.environ, "CARGO_PKG_VERSION": cargo, "OUT_DIR": temp,
+                    "CARGO_MANIFEST_DIR": str(Path(__file__).resolve().parents[1]),
+                })
                 self.assertIn(f"cargo:rustc-env=OCS_APP_VERSION={release.display_version(cargo)}\n", result)
+
+    def test_build_script_inputs(self):
+        """Cargo must watch real Git inputs, including in linked worktrees."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "build-script"
+            subprocess.run(["rustc", str(Path(__file__).resolve().parents[1] / "build.rs"), "-o", str(binary)], check=True)
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(*args, cwd=repo):
+                return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+            git("init", "-b", "perf/test-base")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Initial")
+            worktree = root / "worktree"
+            git("worktree", "add", "-b", "perf/test-worktree", str(worktree))
+
+            def inputs(cwd):
+                # Cargo sets these for every build script.
+                output = subprocess.check_output([str(binary)], cwd=cwd, text=True, env={
+                    **os.environ, "CARGO_PKG_VERSION": "2026.44.0", "OUT_DIR": temp,
+                    "CARGO_MANIFEST_DIR": str(cwd),
+                })
+                return [(cwd / line.split("=", 1)[1]).resolve() for line in output.splitlines()
+                        if line.startswith("cargo:rerun-if-changed=")]
+
+            def git_path(cwd, name):
+                return (cwd / git("rev-parse", "--git-path", name, cwd=cwd)).resolve()
+
+            # Simulate the build script living in each checkout (also the
+            # only file Cargo needs to watch in a source archive).
+            for cwd in (repo, worktree):
+                (cwd / "build.rs").write_text("// fixture\n")
+                with self.subTest(checkout=cwd.name):
+                    watched = inputs(cwd)
+                    self.assertTrue(all(path.exists() for path in watched), watched)
+                    self.assertIn(git_path(cwd, "HEAD"), watched)
+                    ref = git_path(cwd, git("symbolic-ref", "HEAD", cwd=cwd))
+                    self.assertIn(ref, watched)
+                    self.assertFalse(any(path.name == "index" for path in watched))
+
+            git("pack-refs", "--all", "--prune")
+            with self.subTest(checkout="packed worktree"):
+                watched = inputs(worktree)
+                self.assertTrue(all(path.exists() for path in watched), watched)
+                self.assertIn(git_path(worktree, "packed-refs"), watched)
+                # A new commit recreates the loose branch reference without
+                # changing packed-refs. Its existing parent must be watched.
+                ref = git_path(worktree, git("symbolic-ref", "HEAD", cwd=worktree))
+                self.assertTrue(any(path.is_dir() and path in ref.parents for path in watched), watched)
+
+            git("checkout", "--detach", cwd=worktree)
+            with self.subTest(checkout="detached worktree"):
+                watched = inputs(worktree)
+                self.assertTrue(all(path.exists() for path in watched), watched)
+                self.assertIn(git_path(worktree, "HEAD"), watched)
+
+            archive = root / "archive"
+            archive.mkdir()
+            (archive / "build.rs").write_text("// fixture\n")
+            with self.subTest(checkout="source archive"):
+                watched = inputs(archive)
+                self.assertEqual(watched, [archive / "build.rs"])
 
     def test_calendar_versions(self):
         self.assertEqual(release.versions("v2026.35"), {
@@ -161,6 +228,63 @@ class ReleaseTests(unittest.TestCase):
                     self.assertEqual(releases["v2026.36"]["name"], "2026.36")
             finally:
                 os.chdir(previous_directory)
+
+    def test_scoped_manifest_version_updates(self):
+        cargo_toml = textwrap.dedent("""\
+            [package]
+            name = "OpenCADStudio"
+            version = "2026.47.0"
+            edition = "2021"
+
+            [dependencies]
+            other = { version = "2026.47.0" }
+        """)
+        updated_toml = release.update_cargo_toml_version(cargo_toml, "2026.47.0", "2026.48.0")
+        self.assertIn('[package]\nname = "OpenCADStudio"\nversion = "2026.48.0"', updated_toml)
+        self.assertIn('other = { version = "2026.47.0" }', updated_toml)
+
+        cargo_lock = textwrap.dedent("""\
+            version = 4
+
+            [[package]]
+            name = "unrelated"
+            version = "2026.47.0"
+
+            [[package]]
+            name = "OpenCADStudio"
+            version = "2026.47.0"
+        """)
+        updated_lock = release.update_cargo_lock_version(cargo_lock, "OpenCADStudio", "2026.47.0", "2026.48.0")
+        self.assertIn('name = "unrelated"\nversion = "2026.47.0"', updated_lock)
+        self.assertIn('name = "OpenCADStudio"\nversion = "2026.48.0"', updated_lock)
+
+    def test_sync_homebrew_validation_and_update(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cask = Path(temp) / "open-cad-studio.rb"
+            cask.write_text(
+                textwrap.dedent("""\
+                    cask "open-cad-studio" do
+                      arch arm: "arm64", intel: "x86_64"
+
+                      version "2026.44"
+                      sha256 arm:   "0000000000000000000000000000000000000000000000000000000000000000",
+                             intel: "1111111111111111111111111111111111111111111111111111111111111111"
+                    end
+                """),
+                encoding="utf-8",
+            )
+            arm_sha = "a" * 64
+            intel_sha = "b" * 64
+            updated_version = release.sync_homebrew("v2026.48", arm_sha, intel_sha, cask)
+            self.assertEqual(updated_version, "2026.48")
+            text = cask.read_text(encoding="utf-8")
+            self.assertIn('version "2026.48"', text)
+            self.assertIn(f'sha256 arm:   "{arm_sha}"', text)
+            self.assertIn(f'intel: "{intel_sha}"', text)
+            with self.assertRaises(ValueError):
+                release.sync_homebrew("v2026.48", "not-a-sha", intel_sha, cask)
+            with self.assertRaises(ValueError):
+                release.sync_homebrew("bad-tag", arm_sha, intel_sha, cask)
 
 
 if __name__ == "__main__":

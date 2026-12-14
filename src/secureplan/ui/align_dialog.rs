@@ -242,9 +242,9 @@ impl Measuring {
 /// coordinates are drawing units (a paper layout outside a model viewport is
 /// in sheet units, and the block editor in the block's own units).
 fn measure_space_problem(scene: &crate::scene::Scene) -> Option<&'static str> {
-    if scene.block_edit_block.is_some() {
+    if scene.block_edit.block_edit_block.is_some() {
         Some("it measures the drawing, not a block. Cancel, close the block editor, then open Align again.")
-    } else if scene.current_layout != "Model" && scene.active_viewport.is_none() {
+    } else if scene.session.current_layout != "Model" && scene.session.active_viewport.is_none() {
         Some("it measures model space. Cancel, switch to the Model tab or into a layout viewport, then open Align again.")
     } else {
         None
@@ -379,7 +379,7 @@ impl OpenCADStudio {
         let tab = &self.tabs[index];
         let Some(bound) = self.secureplan.sessions.by_tab(tab.id) else { return cancelled };
         let start = AlignStart {
-            declared: Units::declared(tab.scene.document.header.insertion_units),
+            declared: Units::declared(tab.scene.session.document.header.insertion_units),
             before: bound.alignment,
             empty_survey: crate::app::secureplan::session::survey_is_empty(bound),
             then_apply,
@@ -489,7 +489,7 @@ mod tests {
         // dropdown, and a CAD point.
         let Some(Dialog::Align(dialog)) = &h.app.secureplan.dialog else { panic!("no alignment dialog") };
         let picked = crate::app::secureplan::ui::tests::pick_rendered(view(dialog), "Rotation", 1);
-        assert!(matches!(picked.as_slice(), [Message::SecurePlan(Msg::FormSelect(ROTATION, 1))]), "{picked:?}");
+        assert!(matches!(picked.as_slice(), [Message::SecurePlan(m)] if matches!(m.downcast::<Msg>(), Some(Msg::FormSelect(ROTATION, 1)))), "{picked:?}");
         for message in picked {
             let _ = h.app.update(message);
         }
@@ -497,7 +497,7 @@ mod tests {
         if let Some(Dialog::Align(dialog)) = &h.app.secureplan.dialog {
             assert!(crate::app::secureplan::ui::tests::shows_focus(view(dialog), "Rotation"));
         }
-        let _ = h.app.update(Message::SecurePlan(Msg::FormInput(CAD_X, "12.5".into())));
+        let _ = h.app.update(Message::from(Msg::FormInput(CAD_X, "12.5".into())));
         let before = form(&h);
         if let Some(Dialog::Align(dialog)) = &h.app.secureplan.dialog {
             let mut ui = iced_test::simulator(view(dialog));
@@ -507,7 +507,7 @@ mod tests {
         let measuring = |h: &Harness| h.app.tabs[h.app.active_tab].active_cmd.as_ref().is_some_and(|c| c.name() == MEASURE);
         let point = |h: &mut Harness, typed: &str| {
             let _ = h.app.update(Message::CommandInput(typed.into()));
-            let _ = h.app.update(Message::CommandSubmit);
+            let _ = h.app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
         };
         // Shift+Tab from the first field reaches Cancel, then Measure in drawing.
         h.app.secureplan.dialog.as_mut().unwrap().form_mut().focus = 0;
@@ -517,7 +517,7 @@ mod tests {
         assert!(h.app.secureplan.dialog.is_none() && measuring(&h), "the dialog hides while points are picked");
         // Escape while picking: the dialog comes back as it was.
         point(&mut h, "0,0");
-        let _ = h.app.update(Message::CommandEscape);
+        let _ = h.app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(!measuring(&h));
         let mut back = form(&h);
         back.focus = before.focus;
@@ -553,12 +553,12 @@ mod tests {
 
     fn start_measuring(h: &mut crate::app::secureplan::session::tests::Harness) {
         let _ = h.app.dispatch_command("SECUREPLANALIGN");
-        let _ = h.app.update(Message::SecurePlan(crate::app::secureplan::ui::Msg::Action(Action::AlignMeasure)));
+        let _ = h.app.update(Message::from(crate::app::secureplan::ui::Msg::Action(Action::AlignMeasure)));
     }
 
     fn typed_point(h: &mut crate::app::secureplan::session::tests::Harness, typed: &str) {
         let _ = h.app.update(Message::CommandInput(typed.into()));
-        let _ = h.app.update(Message::CommandSubmit);
+        let _ = h.app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
     }
 
     /// Only model coordinates are drawing units: a paper layout outside a
@@ -573,10 +573,10 @@ mod tests {
             let index = h.app.active_tab;
             let scene = &mut h.app.tabs[index].scene;
             if case == "paper" {
-                scene.current_layout = "Layout1".into();
-                scene.active_viewport = None;
+                scene.session.current_layout = "Layout1".into();
+                scene.session.active_viewport = None;
             } else {
-                scene.block_edit_block = Some(scene.current_layout_block_handle_pub());
+                scene.block_edit.block_edit_block = Some(scene.current_layout_block_handle_pub());
             }
             start_measuring(&mut h);
             assert!(!measuring(&h), "{case}: measuring started");
@@ -585,8 +585,8 @@ mod tests {
             assert!(problem.contains(if case == "paper" { "model space" } else { "not a block" }), "{case}: {problem}");
             assert!(iced_test::simulator(view(dialog)).find(format!("Measure in drawing: {problem}")).is_ok(), "{case}: not shown");
             let scene = &mut h.app.tabs[index].scene;
-            scene.current_layout = "Model".into();
-            scene.block_edit_block = None;
+            scene.session.current_layout = "Model".into();
+            scene.block_edit.block_edit_block = None;
             h.key(DialogKey::Cancel);
         }
         start_measuring(&mut h);
@@ -618,16 +618,16 @@ mod tests {
         let mut h = Harness::new("measure_pointer");
         h.open_dxf();
         let index = h.app.active_tab;
-        h.app.tabs[index].scene.selection.borrow_mut().vp_size = (1600.0, 900.0);
+        h.app.tabs[index].scene.selection.borrow_mut().view.vp_size = (1600.0, 900.0);
         h.app.tabs[index].scene.sync_tiles_from_panes(1600.0, 900.0);
         h.app.snapper.snap_enabled = false;
         h.app.snapper.enabled.clear();
-        h.app.polar_mode = false;
-        h.app.ortho_mode = false;
+        h.app.prefs.polar = false;
+        h.app.drafting_settings.ortho_mode = false;
         let click = |h: &mut Harness, x: f32, y: f32| {
-            let _ = h.app.update(Message::ViewportMove(iced::Point::new(x, y)));
-            let _ = h.app.update(Message::ViewportLeftPress);
-            let _ = h.app.update(Message::ViewportLeftRelease);
+            let _ = h.app.update(Message::Viewport(crate::ui::messages::ViewportMsg::Move(iced::Point::new(x, y))));
+            let _ = h.app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftPress));
+            let _ = h.app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftRelease));
         };
         let measured = |h: &Harness| match &h.app.secureplan.dialog {
             Some(Dialog::Align(dialog)) => dialog.form.number(CAD_LENGTH),
@@ -639,18 +639,18 @@ mod tests {
         click(&mut h, 300.0, 400.0);
         let expected = measured(&h).expect("a length");
         h.key(DialogKey::Cancel);
-        h.app.ortho_mode = true;
+        h.app.drafting_settings.ortho_mode = true;
         for ending in ["cancelled", "completed"] {
             start_measuring(&mut h);
             click(&mut h, 100.0, 100.0);
             if ending == "cancelled" {
-                let _ = h.app.update(Message::CommandEscape);
+                let _ = h.app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
             } else {
                 click(&mut h, 100.0, 150.0);
             }
             assert!(!measuring(&h), "{ending}: still measuring");
             // Measure again from the dialog that came back.
-            let _ = h.app.update(Message::SecurePlan(crate::app::secureplan::ui::Msg::Action(Action::AlignMeasure)));
+            let _ = h.app.update(Message::from(crate::app::secureplan::ui::Msg::Action(Action::AlignMeasure)));
             assert!(measuring(&h), "{ending}: measuring again");
             click(&mut h, 300.0, 200.0);
             click(&mut h, 300.0, 400.0);
@@ -687,7 +687,7 @@ mod tests {
         dialog.form.key(DialogKey::Right);
         dialog.refresh();
         h.app.secureplan.dialog = Some(Dialog::Align(Box::new(dialog)));
-        let _ = h.app.update(Message::SecurePlan(crate::app::secureplan::ui::Msg::Action(Action::AlignConfirm)));
+        let _ = h.app.update(Message::from(crate::app::secureplan::ui::Msg::Action(Action::AlignConfirm)));
         assert!(h.app.command_line.last_error.clone().unwrap_or_default().contains("busy"));
         assert_eq!(h.bound().alignment, Some(aligned), "the alignment changed during Apply");
     }
@@ -707,14 +707,14 @@ mod tests {
             let index_of = |h: &Harness| h.app.tabs.iter().position(|tab| tab.id == bound_id).unwrap();
             if change.ends_with("elsewhere") {
                 // Another document: a Start tab before the survey's.
-                h.app.tabs.insert(0, crate::app::document::DocumentTab::new_start());
+                h.app.tabs.insert(0, crate::app::tab_document::DocumentTab::new_start());
                 h.app.active_tab = index_of(&h);
             }
             start_measuring(&mut h);
             assert!(measuring(&h), "{change}");
             if change.ends_with("elsewhere") {
                 let other = (0..h.app.tabs.len()).find(|&i| i != index_of(&h)).unwrap();
-                let _ = h.app.update(Message::TabSwitch(other));
+                let _ = h.app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(other)));
             }
             if change == "reconnect" {
                 h.pair_again(9, None);
@@ -731,8 +731,8 @@ mod tests {
                 }
             }
             let bound = index_of(&h);
-            let _ = h.app.update(Message::TabSwitch(bound));
-            let _ = h.app.update(Message::CommandEscape);
+            let _ = h.app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(bound)));
+            let _ = h.app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
             assert!(!matches!(h.app.secureplan.dialog, Some(Dialog::Align(_))), "{change}: the old form came back");
             assert!(h.app.secureplan.measuring.is_none(), "{change}");
             assert_eq!(alignment(&h), before, "{change}");
@@ -744,7 +744,7 @@ mod tests {
         let before = h.bound().alignment;
         let tab = h.tab_id();
         h.app.secureplan.sessions.by_tab_mut(tab).unwrap().generation += 1;
-        let _ = h.app.update(Message::SecurePlan(crate::app::secureplan::ui::Msg::Action(Action::AlignConfirm)));
+        let _ = h.app.update(Message::from(crate::app::secureplan::ui::Msg::Action(Action::AlignConfirm)));
         assert!(h.app.secureplan.dialog.is_none());
         assert_eq!(h.bound().alignment, before, "a stale form was confirmed");
     }

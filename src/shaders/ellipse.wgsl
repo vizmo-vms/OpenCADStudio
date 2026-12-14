@@ -15,11 +15,76 @@ struct Uniforms {
     // Relative-to-eye (double-single)
     view_rot:            mat4x4<f32>,
     eye_high:            vec3<f32>,
-    _pad_eh:             f32,
+    highlight_widen:             f32,
     eye_low:             vec3<f32>,
     _pad_el:             f32,
+    // The shared Uniforms up to `view_tone`, whose w turns line smoothing
+    // off (LINESMOOTHING 0).
+    light_position_type: array<vec4<f32>, 4>,
+    light_direction_intensity: array<vec4<f32>, 4>,
+    light_color_hotspot: array<vec4<f32>, 4>,
+    light_attenuation: array<vec4<f32>, 4>,
+    lighting: vec4<f32>,
+    visual_style: vec4<f32>,
+    visual_style_color: vec4<f32>,
+    viewport_background: vec4<f32>,
+    view_tone: vec4<f32>,
+    // The shared Uniforms from `background_top` to `light_web_rotation`
+    // (33 vec4s), then the device pixel scale.
+    _shared_tail: array<vec4<f32>, 33>,
+    pixel_scale: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
+
+// Pixels of `viewport_size` per device pixel's worth: a hairline and the
+// anti-aliased edge are one device pixel, not one logical pixel, wide.
+fn device_px() -> f32 {
+    return 1.0 / max(u.pixel_scale.x, 1e-3);
+}
+
+// The view's background as packed by `pack_adapt_bg` in view_tone.z
+// (1 + 0xRRGGBB, 0 for none), and a colour resolved against it by its
+// background rule: 1 swaps pure white and black by the background's
+// luminance, 2 paints the background, bits 8-15 fade toward it. One GPU copy of a wire set then draws
+// right under the Model and the sheet background alike.
+fn resolve_bg(color: vec4<f32>, rule_value: f32) -> vec4<f32> {
+    let rule = u32(rule_value);
+    if rule == 0u {
+        return color;
+    }
+    var rgb = color.rgb;
+    let packed = u32(u.view_tone.z);
+    if packed != 0u {
+        let p = packed - 1u;
+        let bg = vec3<f32>(f32((p >> 16u) & 255u), f32((p >> 8u) & 255u), f32(p & 255u)) / 255.0;
+        if (rule & 2u) != 0u {
+            return vec4<f32>(bg, 1.0);
+        }
+        if (rule & 1u) != 0u {
+            let luminance = dot(bg, vec3<f32>(0.299, 0.587, 0.114));
+            if all(rgb == vec3<f32>(1.0)) && luminance > 0.5 {
+                rgb = vec3<f32>(0.0);
+            } else if all(rgb == vec3<f32>(0.0)) && luminance <= 0.5 {
+                rgb = vec3<f32>(1.0);
+            }
+        }
+        // Bits 8-15: percent faded toward the background after adapting
+        // (locked layers, references), as `block_cache::fade` does.
+        let fade = f32(min((rule >> 8u) & 255u, 90u)) / 100.0;
+        rgb = mix(rgb, bg, fade);
+    }
+    // Bit 4: a shaded 3-D face, dimmed after adapting.
+    if (rule & 4u) != 0u {
+        rgb = rgb * 0.45;
+    }
+    return vec4<f32>(rgb, color.a);
+}
+
+// LINESMOOTHING off: a pixel is in the stroke or out of it, so a thin line
+// is one sharp pixel wide instead of shading its neighbours.
+fn line_coverage(c: f32) -> f32 {
+    return select(c, step(0.5, c), u.view_tone.w > 0.5);
+}
 
 const MODEL_LINEWEIGHT_BOOST: f32 = 2.0;
 const MODEL_LINEWEIGHT_MAX_PX: f32 = 10.0;
@@ -37,7 +102,7 @@ struct InstanceIn {
 }
 
 struct VertexOut {
-    @builtin(position) clip_pos:       vec4<f32>,
+    @invariant @builtin(position) clip_pos:       vec4<f32>,
     @location(0)       local_pos:      vec2<f32>,
     @location(1)       semi_axes:      vec2<f32>,
     @location(2)       hw_px:          f32,
@@ -48,10 +113,19 @@ struct VertexOut {
     @location(7) @interpolate(flat) min_elem:    f32,
     @location(8) @interpolate(flat) start_param: f32,
     @location(9) @interpolate(flat) end_param:   f32,
+    @location(10) clip_xyw:      vec3<f32>,
+    // Clip z and w before the draw order moved them (draw_order.wgsl).
+    @location(11) raw_depth: vec2<f32>,
 }
 
+// The selection pass widens highlighted lines by `highlight_widen` pixels;
+// every other pass uploads zero.
 fn resolve_hw(px_hw: f32) -> f32 {
-    var display_hw = max(px_hw * u.lineweight_scale, 0.5);
+    return resolve_hw_base(px_hw) + highlight_widen_px() * 0.5;
+}
+
+fn resolve_hw_base(px_hw: f32) -> f32 {
+    var display_hw = max(px_hw * u.lineweight_scale, 0.5 * device_px());
     if u.lineweight_scale < 0.0 {
         let scale = -u.lineweight_scale;
         let base_hw = select(
@@ -59,12 +133,13 @@ fn resolve_hw(px_hw: f32) -> f32 {
             0.5,
             px_hw <= 0.5,
         );
-        display_hw = max(base_hw * scale, 0.5);
+        display_hw = max(base_hw * scale, 0.5 * device_px());
     }
-    return select(0.5, display_hw, u.lwdisplay_enable > 0.5);
+    return select(0.5 * device_px(), display_hw, u.lwdisplay_enable > 0.5);
 }
 
 @vertex fn vs_main(@builtin(vertex_index) vid: u32, in: InstanceIn) -> VertexOut {
+    var raw_depth = vec2<f32>(0.0, 1.0);
     let u_arr = array<f32, 6>(-1.0,  1.0,  1.0, -1.0,  1.0, -1.0);
     let v_arr = array<f32, 6>(-1.0, -1.0,  1.0, -1.0,  1.0,  1.0);
     let u_val = u_arr[vid];
@@ -84,7 +159,7 @@ fn resolve_hw(px_hw: f32) -> f32 {
     let ratio = clamp(in.center_low.w, 1e-6, 1.0);
     let b = a * ratio;
 
-    let color = in.color;
+    let color = resolve_bg(in.color, in.params.w);
     let hw_px = resolve_hw(in.params.x);
     let pattern_length = in.params.y;
     let draw_depth = in.params.z;
@@ -97,10 +172,14 @@ fn resolve_hw(px_hw: f32) -> f32 {
     let world_pos_rel = center_rel + (u_val * ext_u) * u_axis + (v_val * ext_v) * v_axis;
 
     var clip_pos = u.view_rot * vec4<f32>(world_pos_rel, 1.0);
+    raw_depth = clip_pos.zw;
     clip_pos = apply_draw_order(clip_pos, draw_depth);
 
     var out: VertexOut;
     out.clip_pos = clip_pos;
+    out.raw_depth = raw_depth;
+    // Divided per fragment: WebGL2 has no noperspective interpolation (#3543).
+    out.clip_xyw = vec3<f32>(clip_pos.xy, clip_pos.w);
     out.local_pos = vec2<f32>(u_val * ext_u, v_val * ext_v);
     out.semi_axes = vec2<f32>(a, b);
     out.hw_px = hw_px;
@@ -180,7 +259,35 @@ fn closest_point_ellipse(p_in: vec2<f32>, ab: vec2<f32>) -> ClosestResult {
     return ClosestResult(q, full_t);
 }
 
+
+// The selection pass draws the halo mask: `highlight_widen` comes negative
+// there, -(widen + 1), and the mask draws dashed lines solid so the halo
+// runs on under their gaps. Every other pass uploads zero.
+fn halo_mask() -> bool {
+    return u.highlight_widen < 0.0;
+}
+
+fn highlight_widen_px() -> f32 {
+    return select(u.highlight_widen, -u.highlight_widen - 1.0, halo_mask());
+}
+
+// The halo mask's colour factor for the last fragment `in_dash` saw: a gap
+// of a dashed line comes at half its highlight colour, so the halo pass tells
+// it from a dash and paints over it (the base frame shows the background
+// there) in the same colour.
+var<private> halo_gap: f32 = 1.0;
+const HALO_GAP_ALPHA: f32 = 0.5;
+
 fn in_dash(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>) -> bool {
+    let inside = in_dash_pattern(dist, pat_len, p0, p1);
+    if halo_mask() {
+        halo_gap = select(HALO_GAP_ALPHA, 1.0, inside);
+        return true;
+    }
+    return inside;
+}
+
+fn in_dash_pattern(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>) -> bool {
     let elems = array<f32, 8>(p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
     var count = 0u;
     for (var i = 0u; i < 8u; i++) {
@@ -208,8 +315,21 @@ fn in_dash(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>) -> bool {
     return false;
 }
 
+// Physical pixels per logical pixel at this fragment. Lineweights are in
+// logical pixels (`u.viewport_size`, as the wire shader extrudes lines), but
+// the coverage below measures distance in framebuffer pixels; on a scaled
+// display (200 %) an arc would otherwise come out half as wide as a line.
+fn physical_per_logical(ndc: vec2<f32>) -> f32 {
+    let step = abs(dpdx(ndc.x)) * u.viewport_size.x;
+    return select(1.0, 2.0 / step, step > 1e-6);
+}
+
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    if behind_meshes(in.clip_pos, in.raw_depth) {
+        discard;
+    }
     let ab = in.semi_axes;
+    let px_scale = physical_per_logical(in.clip_xyw.xy / in.clip_xyw.z);
     let res = closest_point_ellipse(in.local_pos, ab);
     let q = res.q;
     let t = res.t;
@@ -255,7 +375,7 @@ fn in_dash(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>) -> bool {
     let fw = max(select(u.world_per_pixel, fw_len, fw_len > 1e-6), 1e-6);
 
     let d_px = d_world / fw;
-    let alpha_cov = clamp(0.5 + in.hw_px - d_px, 0.0, 1.0);
+    let alpha_cov = line_coverage(clamp(0.5 + in.hw_px * px_scale - d_px, 0.0, 1.0));
     if alpha_cov <= 0.0 {
         discard;
     }
@@ -263,12 +383,15 @@ fn in_dash(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>) -> bool {
     if in.pattern_length > 0.0 {
         let pat_len = in.pattern_length * u.linetype_scale;
         if in.min_elem * u.linetype_scale >= u.world_per_pixel && pat_len > 0.0 {
-            if !in_dash(arc_dist, pat_len, in.pat0, in.pat1) {
+            // The elements scale with the pattern length (PSLTSCALE,
+            // annotation scale), or the dashes fall out of step with it.
+            let lt = u.linetype_scale;
+            if !in_dash(arc_dist, pat_len, in.pat0 * lt, in.pat1 * lt) {
                 discard;
             }
         }
     }
 
     let alpha = select(1.0, in.color.a, u.transparency_enable > 0.5) * alpha_cov;
-    return vec4<f32>(in.color.rgb, alpha);
+    return vec4<f32>(in.color.rgb * halo_gap, alpha);
 }

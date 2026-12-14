@@ -16,9 +16,9 @@
 //! flattened to within [`ICON_TOLERANCE_MM`]. Raster icons have no linework,
 //! so their devices keep the standard symbol, which the summary discloses.
 
-use codec::entities::{Arc, BoundaryEdge, BoundaryPath, Circle, Hatch, Line, LwPolyline, PolylineEdge, Text, TextHorizontalAlignment, TextVerticalAlignment};
-use codec::types::{Color, Vector2, Vector3};
-use codec::EntityType;
+use document::entities::{Arc, BoundaryEdge, BoundaryPath, Circle, Hatch, Line, LwPolyline, PolylineEdge, Text, TextHorizontalAlignment, TextVerticalAlignment};
+use document::types::{Color, Vector2, Vector3};
+use document::EntityType;
 use resvg::usvg;
 
 /// A device kind (`devices[].kind`).
@@ -159,7 +159,7 @@ fn solid(loops: Vec<Vec<Vector2>>, color: Color) -> EntityType {
         path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(points, true)));
         hatch.paths.push(path);
     }
-    on_layer_zero(EntityType::Hatch(hatch), color)
+    on_layer_zero(EntityType::Hatch(Box::new(hatch)), color)
 }
 
 /// Generated vertices an icon block's linework may have. The web's icons
@@ -359,7 +359,7 @@ pub fn icon_block(kind: DeviceKind, tree: &usvg::Tree, badge: Option<&str>) -> V
     let mut path = BoundaryPath::external();
     path.add_edge(BoundaryEdge::Polyline(circle(r)));
     fill.paths.push(path);
-    let mut out = vec![on_layer_zero(EntityType::Hatch(fill), Color::ByBlock)];
+    let mut out = vec![on_layer_zero(EntityType::Hatch(Box::new(fill)), Color::ByBlock)];
     let mut ring = LwPolyline::new();
     ring.add_point_with_bulge(Vector2::new(r, 0.0), 1.0);
     ring.add_point_with_bulge(Vector2::new(-r, 0.0), 1.0);

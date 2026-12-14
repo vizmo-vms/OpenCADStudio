@@ -1,8 +1,8 @@
-use codec::entities::{EntityCommon, ExtendedEntity, ExtendedEntityData, SectionObjectData};
-use codec::objects::{ClassObjectData, ObjectType};
-use codec::types::{Color, Handle, Vector3};
-use codec::xdata::{ExtendedDataRecord, XDataValue};
-use codec::EntityType;
+use document::entities::{EntityCommon, ExtendedEntity, ExtendedEntityData, SectionObjectData};
+use document::objects::{ClassObjectData, ObjectType};
+use document::types::{Color, Handle, Vector3};
+use document::xdata::{ExtendedDataRecord, XDataValue};
+use document::EntityType;
 use OpenCADStudio::scene::Scene;
 
 fn add_slice(scene: &mut Scene) -> Handle {
@@ -32,7 +32,7 @@ fn add_slice(scene: &mut Scene) -> Handle {
     })))
 }
 
-fn assert_section_graph(document: &codec::CadDocument, extension: &str) {
+fn assert_section_graph(document: &document::Document, extension: &str) {
     let (handle, section) = document
         .entities()
         .find_map(|entity| match entity {
@@ -100,7 +100,7 @@ fn section_plane_graph_survives_dxf_and_dwg_roundtrips() {
 
     for extension in ["dxf", "dwg"] {
         let bytes =
-            OpenCADStudio::io::save_to_bytes(&scene.document, extension, scene.document.version)
+            OpenCADStudio::io::save_to_bytes(&scene.session.document, extension, scene.session.document.version)
                 .expect("section document should save");
         let document =
             OpenCADStudio::io::load_bytes(&format!("section-roundtrip.{extension}"), bytes)

@@ -7,18 +7,16 @@ mod harness;
 use std::hint::black_box;
 use std::time::Instant;
 
-use codec::entities::{
+use document::entities::{
     Circle, Dimension, DimensionLinear, Insert, Line, LwPolyline, LwVertex, MLine, Point,
     Polyline2D, Polyline3D, Ray, Solid, Text, Vertex2D, Vertex3DPolyline,
 };
-use codec::tables::BlockRecord;
-use codec::types::{Vector2, Vector3};
-use codec::{CadDocument, EntityType, Handle};
+use document::tables::BlockRecord;
+use document::types::{Vector2, Vector3};
+use document::{Document, EntityType, Handle};
 
 use harness::BenchmarkRunner;
-use OpenCADStudio::modules::draw::modify::explode::{
-    apply_explode_replacements, explode_batch,
-};
+use OpenCADStudio::modules::draw::modify::explode::{apply_explode_replacements, explode_batch};
 use OpenCADStudio::modules::draw::modify::flatten;
 use OpenCADStudio::scene::Scene;
 
@@ -43,7 +41,7 @@ fn fixture_entities(quick: bool) -> usize {
 /// Shared 20-member block (10 lines + 10 three-vertex polylines) registered
 /// in `block_records` with `entity_handles` set — what explode_from_document
 /// needs to materialize inserts.
-fn add_bench_block(doc: &mut CadDocument) {
+fn add_bench_block(doc: &mut Document) {
     let mut member_handles = Vec::with_capacity(MEMBERS_PER_BLOCK);
     for k in 0..MEMBERS_PER_BLOCK {
         if k % 2 == 0 {
@@ -70,7 +68,7 @@ fn add_bench_block(doc: &mut CadDocument) {
 
 /// Populate the document with the compound fixture; returns the handles of
 /// the fixture entities (block members are NOT included).
-fn push_fixture_entities(doc: &mut CadDocument, quick: bool) -> Vec<Handle> {
+fn push_fixture_entities(doc: &mut Document, quick: bool) -> Vec<Handle> {
     let (n_pl, n_ins, n_dim, n_ml) = counts(quick);
     let mut handles = Vec::with_capacity(fixture_entities(quick));
 
@@ -79,10 +77,8 @@ fn push_fixture_entities(doc: &mut CadDocument, quick: bool) -> Vec<Handle> {
         let mut pl = LwPolyline::new();
         pl.vertices = (0..VERTS_PER_POLYLINE)
             .map(|k| {
-                let mut v = LwVertex::new(Vector2::new(
-                    base + k as f64 * 2.0,
-                    (k % 5) as f64 * 0.75,
-                ));
+                let mut v =
+                    LwVertex::new(Vector2::new(base + k as f64 * 2.0, (k % 5) as f64 * 0.75));
                 if k % 2 == 1 {
                     v.bulge = 0.5;
                 }
@@ -101,13 +97,13 @@ fn push_fixture_entities(doc: &mut CadDocument, quick: bool) -> Vec<Handle> {
     for i in 0..n_dim {
         let x = (i % 100) as f64 * 12.0;
         let y = (i / 100) as f64 * 12.0;
-        let mut d = DimensionLinear::new(
-            Vector3::new(x, y, 0.0),
-            Vector3::new(x + 10.0, y, 0.0),
-        );
+        let mut d = DimensionLinear::new(Vector3::new(x, y, 0.0), Vector3::new(x + 10.0, y, 0.0));
         d.definition_point = Vector3::new(x + 5.0, y + 3.0, 0.0);
         d.base.text_middle_point = Vector3::new(x + 5.0, y + 4.0, 0.0);
-        handles.push(doc.add_entity(EntityType::Dimension(Dimension::Linear(d))).unwrap());
+        handles.push(
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(d))))
+                .unwrap(),
+        );
     }
 
     for i in 0..n_ml {
@@ -121,7 +117,10 @@ fn push_fixture_entities(doc: &mut CadDocument, quick: bool) -> Vec<Handle> {
             Vector3::new(x + 8.0, y + 8.0, 0.0),
             Vector3::new(x + 12.0, y + 8.0, 0.0),
         ];
-        handles.push(doc.add_entity(EntityType::MLine(MLine::from_points(&pts))).unwrap());
+        handles.push(
+            doc.add_entity(EntityType::MLine(MLine::from_points(&pts)))
+                .unwrap(),
+        );
     }
 
     handles
@@ -152,7 +151,7 @@ fn bench_explode_geometry(runner: &mut BenchmarkRunner) {
     let mut times = Vec::with_capacity(sample_count);
 
     for _ in 0..sample_count {
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         add_bench_block(&mut doc);
         let handles = push_fixture_entities(&mut doc, quick);
         let items: Vec<(Handle, &EntityType)> = handles
@@ -198,15 +197,15 @@ fn bench_explode_scene_apply(runner: &mut BenchmarkRunner) {
 
     for _ in 0..sample_count {
         let mut scene = Scene::new();
-        add_bench_block(&mut scene.document);
-        let handles = push_fixture_entities(&mut scene.document, quick);
+        add_bench_block(&mut scene.session.document);
+        let handles = push_fixture_entities(&mut scene.session.document, quick);
 
         let (replacements, pieces_count) = {
             let items: Vec<(Handle, &EntityType)> = handles
                 .iter()
-                .filter_map(|&h| scene.document.get_entity(h).map(|e| (h, e)))
+                .filter_map(|&h| scene.session.document.get_entity(h).map(|e| (h, e)))
                 .collect();
-            let per_entity = explode_batch(&items, &scene.document);
+            let per_entity = explode_batch(&items, &scene.session.document);
             let reps: Vec<(Handle, Vec<EntityType>)> = handles
                 .into_iter()
                 .zip(per_entity)
@@ -260,7 +259,7 @@ fn flatten_moved_expected(quick: bool) -> usize {
 
 /// Mixed-Z fixture: everything non-flat except the trailing ray + flat-line
 /// groups, which FLATTEN must leave untouched (None).
-fn push_flatten_fixture(doc: &mut CadDocument, quick: bool) -> Vec<Handle> {
+fn push_flatten_fixture(doc: &mut Document, quick: bool) -> Vec<Handle> {
     let [n_line, n_circle, n_pl3d, n_pl2d, n_text, n_point, n_solid, n_ray, n_flat] =
         flatten_counts(quick);
     let mut handles = Vec::with_capacity(flatten_fixture_entities(quick));
@@ -274,7 +273,8 @@ fn push_flatten_fixture(doc: &mut CadDocument, quick: bool) -> Vec<Handle> {
         handles.push(doc.add_entity(EntityType::Line(line)).unwrap());
     }
     for i in 0..n_circle {
-        let mut c = Circle::from_center_radius(Vector3::new(i as f64, 0.0, 1.0 + (i % 3) as f64), 2.0);
+        let mut c =
+            Circle::from_center_radius(Vector3::new(i as f64, 0.0, 1.0 + (i % 3) as f64), 2.0);
         if i % 2 == 1 {
             c.normal = Vector3::new(0.0, 0.6, 0.8); // tilted → ellipse
         }
@@ -296,7 +296,8 @@ fn push_flatten_fixture(doc: &mut CadDocument, quick: bool) -> Vec<Handle> {
         let mut pl = Polyline2D::new();
         pl.elevation = 3.0 + (i % 5) as f64;
         for k in 0..6 {
-            pl.vertices.push(Vertex2D::new(Vector3::new(k as f64, i as f64, 0.0)));
+            pl.vertices
+                .push(Vertex2D::new(Vector3::new(k as f64, i as f64, 0.0)));
         }
         handles.push(doc.add_entity(EntityType::Polyline2D(pl)).unwrap());
     }
@@ -321,7 +322,10 @@ fn push_flatten_fixture(doc: &mut CadDocument, quick: bool) -> Vec<Handle> {
         handles.push(doc.add_entity(EntityType::Solid(s)).unwrap());
     }
     for i in 0..n_ray {
-        let r = Ray::new(Vector3::new(i as f64, 0.0, 5.0), Vector3::new(0.0, 0.0, 1.0));
+        let r = Ray::new(
+            Vector3::new(i as f64, 0.0, 5.0),
+            Vector3::new(0.0, 0.0, 1.0),
+        );
         handles.push(doc.add_entity(EntityType::Ray(r)).unwrap());
     }
     for i in 0..n_flat {
@@ -348,7 +352,7 @@ fn bench_flatten_plan(runner: &mut BenchmarkRunner) {
 
     for _ in 0..sample_count {
         let mut scene = Scene::new();
-        push_flatten_fixture(&mut scene.document, quick);
+        push_flatten_fixture(&mut scene.session.document, quick);
 
         let t0 = Instant::now();
         let candidates = black_box(flatten::collect_flatten_handles(&scene));
@@ -385,7 +389,7 @@ fn bench_flatten_scene_apply(runner: &mut BenchmarkRunner) {
 
     for _ in 0..sample_count {
         let mut scene = Scene::new();
-        let handles = push_flatten_fixture(&mut scene.document, quick);
+        let handles = push_flatten_fixture(&mut scene.session.document, quick);
         let updates = flatten::plan_flatten(&scene, &handles);
         assert_eq!(updates.len(), moved_expected);
 

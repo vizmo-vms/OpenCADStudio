@@ -288,7 +288,7 @@ mod tests {
 
     fn dialog(empty: bool, anchor: [f64; 2]) -> ApplyDialog {
         let snapshot = Arc::new(Snapshot {
-            document: codec::CadDocument::new(),
+            document: document::Document::new(),
             annotation_scale: 1.0,
             loaded: None,
             modified: true,
@@ -318,11 +318,12 @@ mod tests {
         use crate::app::secureplan::ui::{Dialog, Msg};
         let dialog = layout_dialog(0.0, false);
         let messages = pick_rendered(view(&dialog), "Published view", 2);
-        let [Message::SecurePlan(chosen @ Msg::FormSelect(VIEW, 2))] = messages.as_slice() else { panic!("{messages:?}") };
+        let [chosen @ Message::SecurePlan(sp)] = messages.as_slice() else { panic!("{messages:?}") };
+        assert!(matches!(sp.downcast::<Msg>(), Some(Msg::FormSelect(VIEW, 2))), "{messages:?}");
         let mut app = crate::app::OpenCADStudio::new_for_test();
         app.secureplan.dialog = Some(Dialog::Apply(Box::new(dialog)));
         app.secureplan.dialog.as_mut().unwrap().form_mut().focus = 5;
-        let _ = app.update(Message::SecurePlan(chosen.clone()));
+        let _ = app.update(chosen.clone());
         let Some(Dialog::Apply(dialog)) = &app.secureplan.dialog else { panic!("the dialog closed") };
         assert_eq!(dialog.layout().map(|(name, _)| name.as_str()), Some("Sheet A1"));
         assert!(!dialog.form.fields[X0].enabled, "refreshed for a layout");

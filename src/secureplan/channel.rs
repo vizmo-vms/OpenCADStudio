@@ -9,7 +9,7 @@
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use hmac::{Hmac, Mac};
-use sha2_011::Sha256;
+use sha2::Sha256;
 
 /// Every secret and nonce in the handshake is 32 bytes.
 pub const SECRET_LEN: usize = 32;

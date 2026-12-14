@@ -60,6 +60,15 @@ fn secureplan_mcp_mode_is_refused() {
 }
 
 #[test]
+fn secureplan_headless_session_and_batch_modes_are_refused() {
+    for args in [&["--headless-session"][..], &["--batch", "script.scr"], &["--each", "script.scr", "drawing.dxf"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?} answered: {output:?}");
+    }
+}
+
+#[test]
 fn secureplan_plugin_runner_mode_is_refused() {
     let output = run(&["--ocs-plugin-runner", "socket", "library"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -87,7 +96,7 @@ fn secureplan_export_diagnostics_never_print_paths() {
     assert_ne!(missing.status.code(), Some(0));
     assert_no_sentinel(&missing, &sentinel);
     let input = dir.join("synthetic.dxf");
-    let doc = codec::CadDocument::new();
+    let doc = document::Document::new();
     std::fs::write(&input, OpenCADStudio::io::save_to_bytes(&doc, "dxf", doc.version).unwrap()).unwrap();
     let exported = run(&["--export", &input.to_string_lossy(), &dir.join("copy.dxf").to_string_lossy()]);
     assert_eq!(exported.status.code(), Some(0), "{exported:?}");
@@ -167,7 +176,7 @@ fn secureplan_link_from_an_ineligible_website_opens_nothing() {
 fn secureplan_release_builds_refuse_the_headless_drawing_modes() {
     let dir = sentinel_dir("release");
     let input = dir.join("synthetic.dxf");
-    let doc = codec::CadDocument::new();
+    let doc = document::Document::new();
     std::fs::write(&input, OpenCADStudio::io::save_to_bytes(&doc, "dxf", doc.version).unwrap()).unwrap();
     let script = dir.join("script.scr");
     std::fs::write(&script, "LINE 0,0 1,1\n").unwrap();

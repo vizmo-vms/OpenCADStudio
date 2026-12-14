@@ -378,7 +378,7 @@ fn field_view<'a>(index: usize, field: &'a Field, focused: bool) -> Element<'a, 
             let choices: Vec<ChoiceOption<'a>> = options.iter().enumerate().map(|(index, label)| ChoiceOption { index, label }).collect();
             let current = choices.get(*selected).cloned();
             pick_list(current, choices, ToString::to_string)
-                .on_select(move |choice: ChoiceOption<'a>| Message::SecurePlan(Msg::FormSelect(index, choice.index)))
+                .on_select(move |choice: ChoiceOption<'a>| Message::from(Msg::FormSelect(index, choice.index)))
                 .text_size(13)
                 .padding([3, 6])
                 .into()
@@ -389,7 +389,7 @@ fn field_view<'a>(index: usize, field: &'a Field, focused: bool) -> Element<'a, 
         FieldKind::Number { text: value } => {
             let mut input = text_input("", value).size(13).width(Length::Fixed(160.0));
             if field.enabled {
-                input = input.on_input(move |value| Message::SecurePlan(Msg::FormInput(index, value)));
+                input = input.on_input(move |value| Message::from(Msg::FormInput(index, value)));
             }
             input.into()
         }
@@ -409,7 +409,7 @@ pub fn form_view(form: &Form) -> Element<'_, Message> {
     let mut buttons = row![].spacing(12);
     for (index, (label, action)) in form.buttons.iter().enumerate() {
         let focused = form.focus == form.fields.len() + index;
-        buttons = buttons.push(dialog_button(label, focused, Message::SecurePlan(Msg::Action(action.clone()))));
+        buttons = buttons.push(dialog_button(label, focused, Message::from(Msg::Action(action.clone()))));
     }
     content.push(buttons).into()
 }
@@ -455,7 +455,7 @@ fn modal<'a>(base: Element<'a, Message>, title: &'a str, body: Element<'a, Messa
         base,
         title,
         body,
-        Message::SecurePlan(Msg::DialogKey(DialogKey::Cancel)),
+        Message::from(Msg::DialogKey(DialogKey::Cancel)),
         Vector::ZERO,
         crate::ui::modal::ModalOptions::NOTICE,
     )
@@ -553,7 +553,7 @@ pub(crate) mod tests {
         let mut form = self::form();
         form.focus = 2;
         let messages = pick_rendered(form_view(&form), "Units", 1);
-        assert!(matches!(messages.as_slice(), [Message::SecurePlan(Msg::FormSelect(0, 1))]), "{messages:?}");
+        assert!(matches!(messages.as_slice(), [Message::SecurePlan(m)] if matches!(m.downcast::<Msg>(), Some(Msg::FormSelect(0, 1)))), "{messages:?}");
         form.select(0, 1);
         form.focus = 0;
         assert!(shows_focus(form_view(&form), "Units"), "focus shows as the marker");

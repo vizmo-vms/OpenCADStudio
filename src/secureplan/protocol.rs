@@ -388,7 +388,7 @@ pub fn close(request_id: &str, reason: &str) -> Value {
 }
 
 pub fn transfer_start(request_id: &str, transfer_id: u32, name: &str, media_type: &str, bytes: &[u8]) -> Value {
-    use sha2_011::{Digest, Sha256};
+    use sha2::{Digest, Sha256};
     let sha256: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
     json!({
         "type": "transferStart",

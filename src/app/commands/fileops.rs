@@ -1,406 +1,469 @@
 use super::*;
+use crate::ui::messages::SaveMsg;
+#[cfg(target_arch = "wasm32")]
+use crate::ui::messages::WebMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::StatusBarMsg;
+use crate::ui::messages::FileOpenMsg;
+use crate::ui::messages::HistoryMsg;
+use crate::ui::messages::WindowMsg;
+use crate::ui::messages::DocumentFileMsg;
+use crate::ui::messages::RenderMenuMsg;
+use crate::ui::messages::ScriptMsg;
+
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["SHADEMODE", "VSCURRENT"]));
 
 impl OpenCADStudio {
-    pub(super) fn dispatch_fileops(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
-        match cmd {
-            "NEW" => return Some(Task::done(Message::TabNew)),
-            "OPEN" => return Some(Task::done(Message::OpenFile)),
-            "SAVE" | "QSAVE" => return Some(Task::done(Message::SaveFile)),
-            // SAVEALL — write every open drawing that already has a file path.
-            // Tabs without a path (never saved) are skipped with a note.
-            "SAVEALL" => {
-                if self.read_only {
-                    self.command_line
-                        .push_error(crate::t!("Read-only session (--read-only): saving is disabled.").as_ref());
-                    return Some(Task::none());
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let mut saved = 0usize;
-                    let mut skipped = 0usize;
-                    for t in 0..self.tabs.len() {
-                        if self.tabs[t].is_start {
-                            continue;
-                        }
-                        if let Some(path) = self.tabs[t].current_path.clone() {
-                            if self
-                                .active_save_jobs
-                                .contains_key(&self.tabs[t].id)
-                            {
-                                self.command_line.push_info(crate::tf!(
-                                    "SAVEALL: {} already has a save running",
-                                    path.display()
-                                ).as_ref());
-                                skipped += 1;
-                                continue;
-                            }
-                            match self.save_tab_synchronously_protected(
-                                t,
-                                path.clone(),
-                                false,
-                            ) {
-                                Ok(()) => {
-                                    saved += 1;
-                                }
-                                Err(e) => self.command_line.push_error(crate::tf!(
-                                    "SAVEALL: {} failed: {e}",
-                                    path.display()
-                                ).as_ref()),
-                            }
-                        } else {
-                            skipped += 1;
-                        }
-                    }
-                    self.command_line.push_output(crate::tf!(
-                        "SAVEALL: saved {saved} drawing(s){}.",
-                        if skipped > 0 {
-                            crate::tf!("; {skipped} need SAVEAS (no file path yet)").into_owned()
-                        } else {
-                            String::new()
-                        }
-                    ).as_ref());
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.command_line
-                        .push_info(crate::t!("SAVEALL: save each tab individually in the web build.").as_ref());
-                }
-                return Some(Task::none());
-            }
-            "SAVEAS" => return Some(Task::done(Message::SaveAs)),
-            // UNDO <n> — step back n operations at once; bare UNDO / U is one step.
-            cmd if cmd.starts_with("UNDO ") => {
-                let arg = cmd["UNDO ".len()..].trim();
-                match arg.parse::<usize>() {
-                    Ok(0) => return Some(Task::none()),
-                    Ok(n) => return Some(Task::done(Message::UndoMany(n))),
-                    Err(_) => {
-                        self.command_line
-                            .push_error(crate::t!("Usage: UNDO [number of steps]").as_ref());
-                        return Some(Task::none());
-                    }
-                }
-            }
-            "UNDO" => return Some(Task::done(Message::Undo)),
-            "REDO" => return Some(Task::done(Message::Redo)),
-            // OOPS — restore the objects removed by the most recent ERASE,
-            // without undoing any work done since.
-            "OOPS" => {
-                if self.oops_cache.is_empty() {
-                    self.command_line.push_info(crate::t!("OOPS: nothing to restore.").as_ref());
-                } else {
-                    let restored = std::mem::take(&mut self.oops_cache);
-                    let pending = self.begin_undo(i, "OOPS", restored.len(), true);
-                    let restored = self.tabs[i].scene.restore_erased_entities(restored);
-                    let n = restored.len();
-                    self.tabs[i].dirty = true;
-                    self.refresh_properties();
-                    if let Some(pending) = pending {
-                        self.commit_undo_delta(i, pending);
-                    }
-                    self.command_line
-                        .push_output(crate::tf!("OOPS: restored {n} object(s).").as_ref());
-                }
-            }
-            "CLEAR" | "CLR" => return Some(Task::done(Message::ClearScene)),
-            // Visual-style commands. OCS renders either a wireframe or a shaded
-            // view; the named styles map onto the closest of the two and the
-            // chosen style is reported so the mapping is explicit. (`SOLID` is
-            // intentionally NOT a visual-style verb — it is the 2D filled-polygon
-            // draw command; the shaded ribbon button drives `SetWireframe`.)
-            // One interactive picker behind every verb that asks for a style,
-            // offering exactly what the render-mode widget offers. (#621)
-            "VS" | "VSCURRENT" | "SHADEMODE" | "VISUALSTYLES" => {
-                use crate::command::KeywordCommand;
-                use crate::modules::view::visual_style;
-                let c = KeywordCommand::new(
-                    "VSCURRENT",
-                    visual_style::keyword_prompt(),
-                    visual_style::keyword_choices(),
-                );
-                self.command_line.push_info(&c.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(c));
-            }
-            // A style by name: `VSCURRENT FLAT`, and what the picker dispatches.
-            cmd if cmd.starts_with("VSCURRENT ")
-                || cmd.starts_with("SHADEMODE ")
-                || cmd.starts_with("VS ") =>
-            {
-                use crate::modules::view::visual_style;
-                let style = cmd.split_whitespace().nth(1).unwrap_or("");
-                let Some(mode) = visual_style::mode_for_keyword(style) else {
-                    self.command_line
-                        .push_error(crate::t!(visual_style::keyword_prompt()).as_ref());
-                    return Some(Task::none());
-                };
-                let label = crate::t!(visual_style::label_for(mode));
-                self.command_line
-                    .push_output(crate::tf!("Visual style: {label}.").as_ref());
-                return Some(Task::done(Message::SetRenderMode(mode)));
-            }
-            // CLOSE — close the active drawing tab (with the unsaved-changes
-            // prompt the tab-close handler already runs).
-            "CLOSE" => {
-                return Some(match self.tabs.get(self.active_tab) {
-                    Some(tab) => Task::done(Message::TabClose(tab.id)),
-                    None => Task::none(),
-                });
-            }
+    /// The drawing templates (.dwt) in the default template's folder.
+    pub(in crate::app) fn template_folder_files(&self) -> Vec<std::path::PathBuf> {
+        let Some(dir) = std::path::Path::new(self.prefs.qnew_template.trim()).parent() else {
+            return Vec::new();
+        };
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dwt"))
+            })
+            .collect();
+        files.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+        files
+    }
 
-            // ARCHIVE / ETRANSMIT — package the drawing and its referenced files
-            // (xrefs + raster images) into a sibling "<name>_archive" folder.
-            "ARCHIVE" | "ETRANSMIT" => {
-                use std::path::PathBuf;
-                if let Some(src) = self.tabs[i].current_path.clone() {
-                    let stem = src
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "drawing".into());
-                    let parent = src
-                        .parent()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    let folder = parent.join(format!("{stem}_archive"));
-                    match std::fs::create_dir_all(&folder) {
-                        Ok(()) => {
-                            let mut copied = 0usize;
-                            if let Some(fname) = src.file_name() {
-                                if std::fs::copy(&src, folder.join(fname)).is_ok() {
-                                    copied += 1;
-                                }
-                            }
-                            let mut deps: Vec<String> = Vec::new();
-                            for br in self.tabs[i].scene.document.block_records.iter() {
-                                if !br.xref_path.trim().is_empty() {
-                                    deps.push(br.xref_path.clone());
-                                }
-                            }
-                            for e in self.tabs[i].scene.document.entities() {
-                                if let codec::EntityType::RasterImage(img) = e {
-                                    if !img.file_path.trim().is_empty() {
-                                        deps.push(img.file_path.clone());
-                                    }
-                                }
-                            }
-                            for d in deps {
-                                let dp = PathBuf::from(&d);
-                                let resolved = if dp.is_absolute() { dp } else { parent.join(&dp) };
-                                if resolved.exists() {
-                                    if let Some(fname) = resolved.file_name() {
-                                        if std::fs::copy(&resolved, folder.join(fname)).is_ok() {
-                                            copied += 1;
-                                        }
-                                    }
-                                }
-                            }
-                            self.command_line.push_output(crate::tf!(
-                                "{cmd}: packaged {copied} file(s) into {}",
-                                folder.display()
-                            ).as_ref());
-                        }
-                        Err(e) => self
-                            .command_line
-                            .push_error(crate::tf!("{cmd}: cannot create folder ({e}).").as_ref()),
-                    }
-                } else {
-                    self.command_line
-                        .push_error(crate::t!("ARCHIVE: save the drawing first (it has no file path yet).").as_ref());
-                }
-            }
+    /// Where template files are picked and saved: where the default
+    /// template lives, so its neighbours in a template folder are one click
+    /// away (#1836); else the templates folder Options › Files lists.
+    pub(in crate::app) fn template_dir(&self) -> Option<std::path::PathBuf> {
+        let dir = std::path::Path::new(self.prefs.qnew_template.trim())
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .map(std::path::Path::to_path_buf);
+        #[cfg(not(target_arch = "wasm32"))]
+        return dir.or_else(crate::config::templates_dir);
+        #[cfg(target_arch = "wasm32")]
+        dir
+    }
 
-            "EXIT" | "QUIT" => {
-                // Funnel through the OS close path so the unsaved-changes
-                // dialog runs before `iced::exit()`. Falls back to a hard
-                // exit if there's no main window registered yet.
-                if let Some(id) = self.main_window {
-                    return Some(Task::done(Message::WindowCloseRequested(id)));
-                }
-                return Some(self.exit_app());
-            }
+    /// A script that names an internal step does not run, as a typed line
+    /// that names one is refused: the step is for the command or button that
+    /// sends it. The rows are checked before the first runs; one that answers
+    /// a prompt with the name of a step is refused too.
+    pub(in crate::app) fn refuse_internal_script_rows(&mut self, rows: &[String]) -> bool {
+        rows.iter().any(|row| self.refuse_typed_internal_step(row))
+    }
 
-            // ── Frame-budget HUD (Phase 5.3) ───────────────────────────────
-            // Toggle the per-rebuild wire-tessellation readout overlay.
-            "PERF" => {
-                self.perf_hud = !self.perf_hud;
-                crate::perf::set_ui_enabled(self.perf_hud);
-                self.command_line.push_info(crate::t!(if self.perf_hud {
-                    "PERF panel on — tracing render and interaction costs"
-                } else {
-                    "PERF panel off"
-                }).as_ref());
-                return Some(Task::none());
-            }
-
-            // ── Background color ───────────────────────────────────────────
-            // Usage:  BACKGROUND <r> <g> <b>      (0–255 each)
-            //         BACKGROUND DEFAULT|BLACK|DARKGRAY|GRAY|LIGHTGRAY|WHITE  (preset)
-            //         BACKGROUND DEFAULT          (restore the app default, rgb 33,40,48)
-            // The chosen colour is also stored as the persisted default
-            // (`default_bg_color` / `default_paper_bg_color`) so it survives
-            // restarts and applies to new drawings (#188).
-            // Bare BACKGROUND enters an interactive prompt for the colour, so
-            // the command works both as a one-shot (`BACKGROUND BLACK`) and as a
-            // type-then-choose flow (`BACKGROUND` ⏎, then `BLACK`). The prompt
-            // delegates back to the inline handler below via `Dispatch`.
-            "BACKGROUND" => {
-                use crate::command::ValuePromptCommand;
-                let c = ValuePromptCommand::new(
-                    "BACKGROUND",
-                    "BACKGROUND  colour [Theme/Classic/Default/Black/DarkGray/Gray/LightGray/White] or R G B (0–255):",
-                );
-                self.command_line.push_info(&c.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(c));
-            }
-            cmd if cmd.starts_with("BACKGROUND ") => {
-                let args = cmd.split_whitespace().skip(1).collect::<Vec<_>>();
-                let is_paper = self.tabs[i].scene.current_layout != "Model";
-                let first_arg = args.first().map(|s| s.to_uppercase()).unwrap_or_default();
-                if first_arg == "THEME" || first_arg == "AUTO" {
-                    self.model_space.mode = crate::app::config::ModelSpaceMode::MatchTheme;
-                    self.sync_model_space_theme(true);
-                    self.persist_settings_if_changed();
-                    self.command_line
-                        .push_output(crate::t!("Model space background set to Match Theme.").as_ref());
-                } else if first_arg == "CLASSIC" {
-                    self.model_space.mode = crate::app::config::ModelSpaceMode::ClassicDark;
-                    self.sync_model_space_theme(true);
-                    self.persist_settings_if_changed();
-                    self.command_line
-                        .push_output(crate::t!("Model space background set to Classic CAD Dark.").as_ref());
-                } else if first_arg == "DEFAULT" || first_arg == "RESET" {
-                    if is_paper {
-                        self.model_space.custom_paper_bg = None;
-                        self.paper_bg_input.clear();
-                    } else {
-                        self.model_space.mode = crate::app::config::ModelSpaceMode::MatchTheme;
-                        self.model_space.custom_bg = None;
-                        self.model_bg_input.clear();
-                    }
-                    self.sync_model_space_theme(true);
-                    self.persist_settings_if_changed();
-                    self.command_line
-                        .push_output(crate::t!("Background reset to default.").as_ref());
-                } else if first_arg == "DESK" {
-                    let sub_args = &args[1..];
-                    let sub_first = sub_args.first().map(|s| s.to_uppercase()).unwrap_or_default();
-                    if sub_first == "DEFAULT" || sub_first == "RESET" {
-                        self.model_space.custom_desk_bg = None;
-                        self.sync_model_space_theme(false);
-                        self.persist_settings_if_changed();
-                        self.command_line
-                            .push_output(crate::t!("Paper desk surround background reset to default.").as_ref());
-                    } else if let Some(rgba) = parse_background_color(sub_args) {
-                        let [r, g, b, _] = rgba;
-                        let rgb = [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8];
-                        self.model_space.custom_desk_bg = Some(rgb);
-                        self.sync_model_space_theme(false);
-                        self.persist_settings_if_changed();
-                        self.command_line.push_output(crate::tf!(
-                            "Desk surround background: rgb({}, {}, {})",
-                            rgb[0],
-                            rgb[1],
-                            rgb[2]
-                        ).as_ref());
-                    } else {
-                        self.command_line.push_info(crate::t!("Usage: BACKGROUND DESK <r> <g> <b> | DEFAULT").as_ref());
-                    }
-                } else if let Some(rgba) = parse_background_color(&args) {
-                    let [r, g, b, _] = rgba;
-                    let rgb = [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8];
-                    if is_paper {
-                        self.model_space.custom_paper_bg = Some(rgb);
-                        self.paper_bg_input = crate::app::config::rgb_to_hex(rgb);
-                    } else {
-                        self.model_space.mode = crate::app::config::ModelSpaceMode::Custom;
-                        self.model_space.custom_bg = Some(rgb);
-                        self.model_bg_input = crate::app::config::rgb_to_hex(rgb);
-                    }
-                    self.sync_model_space_theme(true);
-                    self.persist_settings_if_changed();
-                    self.command_line.push_output(crate::tf!(
-                        "Background: rgb({}, {}, {})",
-                        rgb[0],
-                        rgb[1],
-                        rgb[2]
-                    ).as_ref());
-                } else {
-                    self.command_line.push_info(
-                        crate::t!("Usage: BACKGROUND <r> <g> <b> (0–255) | THEME|CLASSIC|DEFAULT|DESK|BLACK|DARKGRAY|GRAY|LIGHTGRAY|WHITE").as_ref(),
-                    );
-                }
-            }
-            // ORTHO toggles the orthogonal cursor constraint — the standard
-            // drafting aid, the same state the status-bar pill drives. Camera
-            // projection is a separate concern: PARALLEL / PERSP, driven by the
-            // Projection ribbon group.
-            "ORTHO" => return Some(Task::done(Message::ToggleOrtho)),
-            "PARALLEL" => return Some(Task::done(Message::SetProjection(true))),
-            "PERSP" => return Some(Task::done(Message::SetProjection(false))),
-            "LAYERS" => return Some(Task::done(Message::ToggleLayers)),
-
-            // SCRIPT <path> — run a command script: each non-comment
-            // line is fed through the same command path the `--script` startup
-            // flag uses. Blank rows submit Enter to the active command.
-            "SCRIPT" | "SCR" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    return Some(Task::perform(
-                        async move {
-                            crate::sys::file_dialog()
-                                .add_filter("Script files (*.scr)", &["scr"])
-                                .pick_file()
-                                .await
-                                .map(|h| crate::sys::handle_path(&h))
-                        },
-                        |path| match path {
-                            Some(p) => Message::Command(format!("SCRIPT \"{}\"", p.display())),
-                            None => Message::Noop,
-                        },
-                    ));
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    use crate::command::ValuePromptCommand;
-                    let c = ValuePromptCommand::new("SCRIPT", "SCRIPT  path to the .scr file:");
-                    self.command_line.push_info(&c.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(c));
-                }
-            }
-            cmd if cmd.starts_with("SCRIPT ") || cmd.starts_with("SCR ") => {
-                let path = cmd.split_once(' ').map(|(_, r)| r.trim().to_string());
-                match path {
-                    Some(p) if !p.is_empty() => {
-                        let clean_path = p.trim().trim_matches(|c| c == '"' || c == '\'');
-                        match std::fs::read_to_string(clean_path) {
-                            Ok(text) => {
-                                let cmds: Vec<Task<Message>> = text
-                                    .lines()
-                                    .map(str::trim)
-                                    .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
-                                    .map(|l| Task::done(Message::ScriptLine(l.to_string())))
-                                    .collect();
-                                self.command_line.push_output(crate::tf!(
-                                    "SCRIPT: running {} command(s) from {clean_path}.",
-                                    cmds.len()
-                                ).as_ref());
-                                return Some(Task::batch(cmds));
-                            }
-                            Err(e) => {
-                                self.command_line
-                                    .push_error(crate::tf!("SCRIPT: cannot read {clean_path}: {e}").as_ref());
-                            }
-                        }
-                    }
-                    _ => {
-                        self.command_line
-                            .push_info(crate::t!("Usage: SCRIPT <path to .scr file>").as_ref());
-                    }
-                }
-            }
-
-            _ => return None,
+    /// Announce a script and feed its rows to the same runner the `--script`
+    /// startup flag uses — shared by the native `SCRIPT <path>` read and the
+    /// web picker's `ScriptFilePicked`.
+    pub(in crate::app) fn run_script(&mut self, path: &str, text: &str) -> Task<Message> {
+        let p = path;
+        let lines = script_command_lines(text);
+        if self.refuse_internal_script_rows(&lines) {
+            return Task::none();
         }
-        Some(self.finish_dispatch(cmd))
+        self.command_line.push_output(
+            crate::tf!("SCRIPT: running {} command(s) from {p}.", lines.len()).as_ref(),
+        );
+        self.scripts.script_queue.extend(lines);
+        Task::done(Message::Script(ScriptMsg::Pump))
+    }
+
+    /// Unattended run with no window (`--batch` / `--each`): the script's
+    /// rows run once, or once per drawing in `files` (opened first, closed
+    /// after without saving what the script did not save). The command line
+    /// is printed as it runs. Returns 0, or 1 when a row reported an error.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn run_batch(&mut self, text: &str, files: &[std::path::PathBuf]) -> i32 {
+        let lines = script_command_lines(text);
+        if self.refuse_internal_script_rows(&lines) {
+            return 1;
+        }
+        let errors = self.command_line.error_revision;
+        if files.is_empty() {
+            self.run_batch_rows(lines.clone());
+        }
+        for file in files {
+            if self.lifecycle.exit_requested {
+                break;
+            }
+            let before = self.command_line.error_revision;
+            self.run_batch_rows(vec![format!("OPEN \"{}\"", file.display())]);
+            if self.command_line.error_revision == before {
+                self.run_batch_rows(lines.clone());
+            }
+            let open: Vec<u64> = self
+                .tabs
+                .iter()
+                .filter(|tab| !tab.is_start)
+                .map(|tab| tab.id)
+                .collect();
+            for id in open {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.dirty = false;
+                }
+                let task = self.update(Message::Tab(TabMsg::Close(id)));
+                let _ = self.drive_headless_task(task);
+            }
+        }
+        i32::from(self.command_line.error_revision != errors)
+    }
+
+    /// Feed batch rows one at a time, printing what each one wrote to the
+    /// command line. Stops at EXIT / QUIT.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_batch_rows(&mut self, rows: Vec<String>) {
+        self.scripts.script_queue.extend(rows);
+        while let Some(row) = self.scripts.script_queue.pop_front() {
+            if self.lifecycle.exit_requested {
+                break;
+            }
+            self.scripts.script_running = true;
+            self.command_line.history.clear();
+            let task = self.update(Message::Script(ScriptMsg::Line(row)));
+            if let Err(error) = self.drive_headless_task(task) {
+                if !self.lifecycle.exit_requested {
+                    self.command_line.push_error(&error);
+                }
+            }
+            self.pump_plugin_requests();
+            for entry in &self.command_line.history {
+                if matches!(
+                    entry.kind,
+                    crate::ui::command_line::EntryKind::Error
+                        | crate::ui::command_line::EntryKind::Warning
+                ) {
+                    eprintln!("{}", entry.text);
+                } else {
+                    println!("{}", entry.text);
+                }
+            }
+        }
+        self.scripts.script_queue.clear();
+    }
+
+    /// Run the next script row once the previous one has finished,
+    /// including the open or save it started; `update` resumes a paused
+    /// script when that work ends.
+    pub(in crate::app) fn pump_script(&mut self) -> Task<Message> {
+        if self.script_busy() {
+            self.scripts.script_paused = true;
+            return Task::none();
+        }
+        // Rows run back to back; before one that starts a plugin command the
+        // window draws once, and the row waits for it in the queue (#3650).
+        if let Some(line) = self.scripts.script_queue.front().cloned() {
+            if let Some(task) =
+                self.defer_plugin_row(&line, || crate::app::plugin_frame::Resume::ScriptRow)
+            {
+                self.scripts.script_running = true;
+                return task;
+            }
+        }
+        let Some(line) = self.scripts.script_queue.pop_front() else {
+            self.scripts.script_running = false;
+            return Task::none();
+        };
+        self.scripts.script_running = true;
+        self.feed_script_line(&line)
+            .chain(Task::done(Message::Script(ScriptMsg::Pump)))
+    }
+
+    /// An open, a save or a plugin command running beside the window is not
+    /// done yet.
+    pub(in crate::app) fn script_busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let saving =
+            !self.file_jobs.active_save_jobs.is_empty() || self.pending.pending_native_thumbnail_save.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let saving = false;
+        self.file_jobs.opening.is_some()
+            || !self.pending.pending_opens.is_empty()
+            || self.file_jobs.pending_image_reads > 0
+            || saving
+            || self.plugin_running()
+    }
+
+    /// File commands ask on the command line, not in a dialog.
+    pub(in crate::app) fn file_prompts_on_command_line(&self) -> bool {
+        !crate::sys::file_dia() || self.script_answers()
+    }
+
+    /// The drawing's file name, or its tab title before its first save.
+    fn drawing_file_name(&self, i: usize) -> String {
+        self.tabs[i]
+            .current_path
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.tabs[i].tab_title.clone())
+    }
+
+    /// Ask "Save changes? [Yes/No]" on the command line; the answer runs
+    /// `<command> YES` or `<command> NO`.
+    fn ask_save_changes(&mut self, command: &'static str, prompt: String) {
+        let flow: crate::command::PromptFlow = Box::new(move |answers| {
+            let mut q = crate::command::PromptAnswers::new(answers);
+            match q.yes_no(prompt.clone(), true) {
+                Ok(save) => crate::command::PromptStep::Run(format!(
+                    "{command} {}",
+                    if save { "YES" } else { "NO" }
+                )),
+                Err(step) => step,
+            }
+        });
+        let c = crate::command::ScriptPromptCommand::new(command, flow);
+        self.command_line.push_info(&c.prompt());
+        self.command_line.set_step_options(c.options());
+        let i = self.active_tab;
+        self.tabs[i].active_cmd = Some(Box::new(c));
+    }
+
+    /// The first drawing EXIT still has to ask about.
+    fn first_unsaved_drawing(&self) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.dirty && !tab.is_start && tab.block_test.is_none())
+    }
+
+    /// EXIT / QUIT on the command line: asks about each drawing with
+    /// unsaved changes in turn, then exits.
+    pub(in crate::app) fn exit_from_command_line(&mut self) -> Task<Message> {
+        let Some(d) = self.first_unsaved_drawing() else {
+            return self.request_quit_with_block_edits();
+        };
+        let name = self.drawing_file_name(d);
+        let prompt = crate::t!(
+            "EXIT  Save changes to %{name}? [Yes/No] <Yes>:",
+            name = name
+        );
+        self.ask_save_changes("EXIT", prompt.into_owned());
+        Task::none()
+    }
+
+    /// OPEN with a typed path. Under SDI the current drawing is closed by
+    /// the open itself (`OpenPathPicked`).
+    fn open_from_command_line(&mut self, path: std::path::PathBuf) -> Task<Message> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !path.is_file() {
+                self.command_line
+                    .push_error(crate::tf!("OPEN: file not found: {}", path.display()).as_ref());
+                return Task::none();
+            }
+            if let Some(idx) = self.tab_showing(&path) {
+                return Task::done(Message::Tab(TabMsg::Switch(idx)));
+            }
+            if self.file_jobs.opening.is_some() {
+                self.pending.pending_opens.push_back(path);
+                return Task::none();
+            }
+            // As a message: under SDI the open closes this tab, which the
+            // OPEN prompt's own command step may still be indexing.
+            Task::done(Message::FileOpen(FileOpenMsg::OpenRecent(path)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            Task::done(Message::FileOpen(FileOpenMsg::OpenFile))
+        }
+    }
+
+    /// SAVEAS answered on the command line: `[format, path]` from the
+    /// prompts, or `[format] path` typed on one line.
+    fn save_as_from_command_line(&mut self, i: usize, rest: &str) -> Task<Message> {
+        let (format, path) = match serde_json::from_str::<Vec<String>>(rest) {
+            Ok(answers) if answers.len() == 2 => (answers[0].clone(), answers[1].clone()),
+            _ => match rest.split_once(char::is_whitespace) {
+                Some((first, path))
+                    if first.eq_ignore_ascii_case("DXF")
+                        || crate::io::parse_target_version(first).is_ok() =>
+                {
+                    (first.to_string(), path.trim().to_string())
+                }
+                _ => (String::new(), rest.to_string()),
+            },
+        };
+        if self.lifecycle.read_only {
+            self.command_line.push_error(
+                crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+            );
+            return Task::none();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut path = std::path::PathBuf::from(path.trim().trim_matches('"'));
+            let dxf = format.eq_ignore_ascii_case("DXF");
+            let version = crate::io::parse_target_version(&format)
+                .unwrap_or(self.tabs[i].scene.session.document.version);
+            let extension = path
+                .extension()
+                .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+            if dxf || extension.is_none() {
+                let dxf = dxf || crate::io::source_is_dxf(None, &self.tabs[i].scene.session.document);
+                path.set_extension(if dxf { "dxf" } else { "dwg" });
+            }
+            if self.windows.main_window.is_none() {
+                match self.save_tab_synchronously_protected_as(i, path.clone(), version, true, false) {
+                    Ok(()) => {
+                        let filename = path.display().to_string();
+                        self.command_line
+                            .push_output(crate::tf!("Saved: {filename}").as_ref());
+                    }
+                    Err(error) => self.command_line.push_error(&error.to_string()),
+                }
+                return Task::none();
+            }
+            self.prepare_native_save(i);
+            self.queue_native_save(
+                i,
+                path,
+                version,
+                crate::app::SavePurpose::SaveAs,
+                crate::app::SaveContinuation::None,
+                true,
+                true,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (i, format, path);
+            Task::done(Message::Save(SaveMsg::As))
+        }
+    }
+
+    /// CLOSE or EXIT answered Yes: save to the drawing's file, then close
+    /// it, or go on with the exit (`quit`).
+    fn save_then(&mut self, i: usize, quit: bool) -> Task<Message> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self.tabs[i]
+                .current_path
+                .clone()
+                .filter(|_| !self.tabs[i].recovery_save_as_required);
+            let Some(path) = path else {
+                let name = &self.tabs[i].tab_title;
+                let error = if quit {
+                    crate::tf!("EXIT: \"{}\" has no file path yet; use SAVEAS first.", name)
+                } else {
+                    crate::tf!(
+                        "CLOSE: \"{}\" has no file path yet; use SAVEAS first.",
+                        name
+                    )
+                };
+                self.command_line.push_error(error.as_ref());
+                return Task::none();
+            };
+            let version = self.tabs[i].scene.session.document.version;
+            if self.windows.main_window.is_none() {
+                if let Err(error) =
+                    self.save_tab_synchronously_protected_as(i, path, version, false, false)
+                {
+                    self.command_line.push_error(&error.to_string());
+                    return Task::none();
+                }
+                self.tabs[i].dirty = false;
+                return if quit {
+                    self.exit_from_command_line()
+                } else {
+                    Task::done(Message::Tab(TabMsg::Close(self.tabs[i].id)))
+                };
+            }
+            self.prepare_native_save(i);
+            self.queue_native_save(
+                i,
+                path,
+                version,
+                crate::app::SavePurpose::Manual,
+                if quit {
+                    crate::app::SaveContinuation::Quit
+                } else {
+                    crate::app::SaveContinuation::CloseTab
+                },
+                false,
+                true,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        if quit {
+            self.request_quit_with_block_edits()
+        } else {
+            Task::done(Message::Tab(TabMsg::Close(self.tabs[i].id)))
+        }
+    }
+}
+
+/// SAVEAS on the command line: the file format, then the path.
+fn saveas_flow(format: String, path: String) -> crate::command::PromptFlow {
+    use crate::command::{PromptAnswers, PromptStep};
+    const FORMATS: [(&str, &str); 8] = [
+        ("R14", "R14"),
+        ("2000", "2000"),
+        ("2004", "2004"),
+        ("2007", "2007"),
+        ("2010", "2010"),
+        ("2013", "2013"),
+        ("2018", "2018"),
+        ("DXF", "DXF"),
+    ];
+    Box::new(move |answers| {
+        let mut q = PromptAnswers::new(answers);
+        let run = |q: &mut PromptAnswers| -> Result<PromptStep, PromptStep> {
+            let format = q.keyword(
+                crate::t!(
+                    "SAVEAS  Enter file format [R14/2000/2004/2007/2010/2013/2018/DXF] <%{name}>:",
+                    name = format
+                )
+                .into_owned(),
+                Some(format.as_str()),
+                &FORMATS,
+            )?;
+            let path = q.text(
+                crate::t!("SAVEAS  Save drawing as <%{name}>:", name = path).into_owned(),
+                Some(path.clone()),
+            )?;
+            Ok(PromptStep::Run(format!(
+                "SAVEAS {}",
+                serde_json::json!([format, path])
+            )))
+        };
+        run(&mut q).unwrap_or_else(|step| step)
+    })
+}
+
+/// One runnable row of a `.scr` script: trimmed, comment rows (`#`, `;`)
+/// dropped, blank rows kept so they submit Enter to the active command.
+fn script_command_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && !line.starts_with(';'))
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::script_command_lines;
+
+    /// Comments drop, every other row survives trimmed, and blank or
+    /// whitespace-only rows stay as empty strings (Enter presses).
+    #[test]
+    fn comments_and_blanks_follow_the_scr_rules() {
+        let lines =
+            script_command_lines("# comment\n; also a comment\nLINE 0,0 10,0\n\n   \n  TRIM  \n");
+        assert_eq!(
+            lines,
+            vec![
+                "LINE 0,0 10,0".to_string(),
+                String::new(),
+                String::new(),
+                "TRIM".to_string(),
+            ]
+        );
     }
 }
 
@@ -444,6 +507,1085 @@ fn parse_background_color(args: &[&str]) -> Option<[f32; 4]> {
     None
 }
 
+// ── Native ARCHIVE / ETRANSMIT ───────────────────────────────────────────────
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OpenCADStudio {
+    fn archive_native(&mut self, i: usize, cmd: &str) {
+        let Some(src) = self.tabs[i].current_path.clone() else {
+            self.command_line.push_error(
+                crate::t!("ARCHIVE: save the drawing first (it has no file path yet).").as_ref(),
+            );
+            return;
+        };
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "drawing".into());
+        let parent = src.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let drawing_name = src
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{stem}.dwg"));
+        let active_plot_style = self
+            .plot_style_panel.active_plot_style
+            .as_ref()
+            .map(|table| table.name.clone());
+        let package = match crate::io::transmit::collect_native(
+            &self.tabs[i].scene.session.document,
+            &src,
+            &drawing_name,
+            active_plot_style.as_deref(),
+            self.prefs.transmittal_layout,
+        ) {
+            Ok(package) => package,
+            Err(error) => {
+                self.command_line.push_error(
+                    crate::tf!("{cmd}: cannot package the drawing ({e}).", e = error).as_ref(),
+                );
+                return;
+            }
+        };
+
+        let destination = if cmd == "ETRANSMIT" {
+            parent.join(format!("{stem}_transmit.zip"))
+        } else {
+            parent.join(format!("{stem}_archive"))
+        };
+        let written = if cmd == "ETRANSMIT" {
+            crate::io::transmit_zip::write_zip_atomic(&destination, &package.entries)
+        } else {
+            write_archive_folder(&destination, &package.entries)
+        };
+        if let Err(error) = written {
+            let message = if cmd == "ETRANSMIT" {
+                crate::tf!("{cmd}: cannot build the transmittal ZIP ({e}).", e = error)
+            } else {
+                crate::tf!("{cmd}: cannot create folder ({e}).", e = error)
+            };
+            self.command_line.push_error(message.as_ref());
+            return;
+        }
+        // Missing references are reported first: the last line says where
+        // the package went, so a warning never reads as a failed export.
+        report_package_issues(self, cmd, &package);
+        let copied = package.entries.len();
+        self.command_line.push_output(
+            crate::tf!(
+                "{cmd}: packaged {copied} file(s) into {}",
+                destination.display()
+            )
+            .as_ref(),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_archive_folder(
+    folder: &std::path::Path,
+    entries: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    for (name, bytes) in entries {
+        let name = crate::io::transmit_zip::entry_name(name)?;
+        let path = folder.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(path, bytes).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn report_package_issues(
+    app: &mut OpenCADStudio,
+    cmd: &str,
+    package: &crate::io::transmit::TransmittalPackage,
+) {
+    if !package.issues.is_empty() {
+        let n = package.issues.len();
+        let names = package
+            .issues
+            .iter()
+            .map(|issue| format!("{} (from {})", issue.reference, issue.owner))
+            .collect::<Vec<_>>()
+            .join(", ");
+        app.command_line.push_warning(
+            crate::tf!("{cmd}: {n} referenced file(s) missing or conflicting: {names}").as_ref(),
+        );
+    }
+    for warning in &package.warnings {
+        app.command_line.push_output(&format!("{cmd}: {warning}"));
+    }
+}
+
+// ── Web ARCHIVE / ETRANSMIT ──────────────────────────────────────────────────
+//
+// The browser has no folder to copy into, so the transmittal is assembled in
+// memory and downloaded as one ZIP — the same dependency set the native
+// folder walk collects (drawing, xrefs, raster images) plus the web-only
+// bytes-backed kinds (PDF underlays, session-picked plot tables). Anything
+// whose bytes never entered the session is reported as skipped rather than
+// silently dropped, the web counterpart of native's missing-file skip.
+#[cfg(target_arch = "wasm32")]
+impl OpenCADStudio {
+    pub(in crate::app) fn archive_web(&mut self, i: usize, cmd: &str) -> Task<Message> {
+        let Some(src) = self.tabs[i].current_path.clone() else {
+            self.command_line.push_error(
+                crate::t!("ARCHIVE: save the drawing first (it has no file path yet).").as_ref(),
+            );
+            return Task::none();
+        };
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "drawing".into());
+        let ext = src
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "dwg".into());
+        let filename = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{stem}.{ext}"));
+        let version = self.tabs[i].scene.session.document.version;
+
+        // The same save preparation a web Save performs — without it the
+        // archived copy ships kernel solids without their ACIS data and a
+        // staler view/sysvar header than a real save would produce.
+        self.sync_view_state_for_save(i);
+        crate::app::update::util::sync_annotation_scale_header(&mut self.tabs[i].scene);
+        self.stamp_header_sysvars(i);
+        self.sync_solid_models_for_save(i);
+        self.tabs[i].scene.sync_native_parametric_graph();
+
+        // Capture dependencies with the same document snapshot that is
+        // serialized below. Nested xrefs are inspected from registered bytes;
+        // unavailable original resources are reported, never substituted.
+        let active_plot_style = self
+            .plot_style_panel.active_plot_style
+            .as_ref()
+            .map(|table| table.name.clone());
+        let save_document = self.tabs[i].document_for_save();
+        let (package, drawing) = match crate::io::transmit::collect_web(
+            &save_document,
+            &filename,
+            active_plot_style.as_deref(),
+            self.prefs.transmittal_layout,
+        ) {
+            Ok(collected) => collected,
+            Err(error) => {
+                self.command_line.push_error(
+                    crate::tf!("{cmd}: cannot package the drawing ({e}).", e = error).as_ref(),
+                );
+                return Task::none();
+            }
+        };
+        let deps = package.entries;
+        let skipped = package
+            .issues
+            .into_iter()
+            .map(|issue| {
+                format!(
+                    "{} (from {}): {}",
+                    issue.reference, issue.owner, issue.reason
+                )
+            })
+            .collect::<Vec<_>>();
+        let warnings = package.warnings;
+
+        // The drawing itself: the same worker-routed serialization a web
+        // Save performs (native copies the last-saved file; the web build
+        // has none, so the current document is re-serialized). The ZIP
+        // assembly and download are cheap and stay on the main thread —
+        // they continue in the completion message.
+        let zip_name = format!("{stem}_transmit.zip");
+        let prepared = crate::io::prepare_document_for_save(drawing, version);
+        let cmd = cmd.to_string();
+        let ifccad_session = self.tabs[i].ifccad_session.clone();
+        Task::perform(
+            async move {
+                crate::io::serialize_prepared_document(
+                    &prepared,
+                    &ext,
+                    false,
+                    ifccad_session.as_ref(),
+                )
+                .await
+            },
+            move |result| Message::Web(WebMsg::ArchiveSerialized {
+                cmd,
+                zip_name,
+                filename,
+                deps,
+                skipped,
+                warnings,
+                result,
+            }),
+        )
+    }
+
+    /// Web ARCHIVE completion: the serializer worker (or the inline
+    /// fallback) produced the drawing bytes. Assemble the transmittal ZIP —
+    /// the drawing entry first, then the dependencies under the same
+    /// name-collision rule the synchronous pass used — download it and
+    /// report, including the skipped-dependency lines.
+    pub(in crate::app) fn on_web_archive_serialized(
+        &mut self,
+        cmd: String,
+        zip_name: String,
+        filename: String,
+        deps: Vec<(String, Vec<u8>)>,
+        skipped: Vec<String>,
+        warnings: Vec<String>,
+        result: Result<Vec<u8>, String>,
+    ) -> Task<Message> {
+        let drawing = match result {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.command_line
+                    .push_error(crate::tf!("{cmd}: cannot package the drawing ({e}).").as_ref());
+                return Task::none();
+            }
+        };
+        let mut entries: Vec<(String, Vec<u8>)> = vec![(filename, drawing)];
+        entries.extend(deps);
+        match crate::io::transmit_zip::build_zip(&entries) {
+            Ok(zip) => {
+                crate::sys::download_bytes(&zip_name, &zip);
+                // The same report shape the native folder transmittal makes.
+                let copied = entries.len();
+                self.command_line.push_output(
+                    crate::tf!("{cmd}: packaged {copied} file(s) into {}", zip_name).as_ref(),
+                );
+            }
+            Err(e) => self
+                .command_line
+                .push_error(crate::tf!("{cmd}: cannot build the transmittal ZIP ({e}).").as_ref()),
+        }
+        if !skipped.is_empty() {
+            let n = skipped.len();
+            let names = skipped.join(", ");
+            self.command_line.push_warning(
+                crate::tf!("{cmd}: {n} referenced file(s) missing or conflicting: {names}")
+                    .as_ref(),
+            );
+        }
+        for warning in warnings {
+            self.command_line.push_output(&format!("{cmd}: {warning}"));
+        }
+        Task::none()
+    }
+}
+
+inventory::submit!(crate::command::CommandStart::new(
+    &["VS", "VSCURRENT", "SHADEMODE"],
+    || {
+        use crate::command::KeywordCommand;
+        use crate::modules::view::visual_style;
+        Box::new(
+            KeywordCommand::new(
+                "VSCURRENT",
+                visual_style::keyword_prompt(),
+                visual_style::keyword_choices(),
+            )
+            .with_aliases(visual_style::SHORT_KEYS),
+        )
+    }
+));
+
+/// DXFOUT: Save As with the DXF format already chosen.
+fn start_dxfout(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.lifecycle.read_only {
+        app.command_line.push_error(
+            crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    if app.file_prompts_on_command_line() {
+        let path = app.tabs[i]
+            .current_path
+            .as_ref()
+            .map(|path| path.with_extension("dxf").to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.dxf", app.tabs[i].tab_title));
+        let c = crate::command::ScriptPromptCommand::new(
+            "SAVEAS",
+            saveas_flow("DXF".to_string(), path),
+        );
+        app.command_line.push_info(&c.prompt());
+        app.command_line.set_step_options(c.options());
+        app.tabs[i].active_cmd = Some(Box::new(c));
+        return Some(Task::none());
+    }
+    let format = crate::io::format_for_version(app.tabs[i].scene.session.document.version, true);
+    Some(
+        Task::done(Message::Save(SaveMsg::As))
+            .chain(Task::done(Message::Save(SaveMsg::DialogFormatChanged(format)))),
+    )
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DXFOUT"],
+    start_dxfout
+));
+
+/// OOPS — restore the objects removed by the most recent ERASE,
+/// without undoing any work done since.
+fn start_oops(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.copied.oops_cache.is_empty() {
+        app.command_line
+            .push_info(crate::t!("OOPS: nothing to restore.").as_ref());
+    } else {
+        let restored = std::mem::take(&mut app.copied.oops_cache);
+        let pending = app.begin_undo(i, "OOPS", restored.len(), true);
+        let restored = app.tabs[i].scene.restore_erased_entities(restored);
+        let n = restored.len();
+        app.tabs[i].dirty = true;
+        app.refresh_properties();
+        if let Some(pending) = pending {
+            app.commit_undo_delta(i, pending);
+        }
+        app.command_line
+            .push_output(crate::tf!("OOPS: restored {n} object(s).").as_ref());
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["OOPS"],
+    start_oops
+));
+
+/// Native ARCHIVE retains its sibling folder. ETRANSMIT writes a
+/// ZIP on native and web; both use the same dependency inventory.
+fn start_archive(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.archive_native(i, cmd);
+        Some(app.finish_dispatch(cmd))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let task = app.archive_web(i, cmd);
+        Some(Task::batch([task, app.finish_dispatch(cmd)]))
+    }
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ARCHIVE", "ETRANSMIT"],
+    start_archive
+));
+
+/// ── Frame-budget HUD (Phase 5.3) ───────────────────────────────
+/// Toggle the per-rebuild wire-tessellation readout overlay.
+fn start_perf(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.status_ui.perf_hud = !app.status_ui.perf_hud;
+    crate::perf::set_ui_enabled(app.status_ui.perf_hud);
+    app.command_line.push_info(
+        crate::t!(if app.status_ui.perf_hud {
+            "PERF panel on — tracing render and interaction costs"
+        } else {
+            "PERF panel off"
+        })
+        .as_ref(),
+    );
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PERF"],
+    start_perf
+));
+
+fn start_saveas_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    Some(app.save_as_from_command_line(i, cmd["SAVEAS ".len()..].trim()))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "SAVEAS ",
+    start: start_saveas_args,
+});
+
+/// UNDO <n> — step back n operations at once; bare UNDO / U is one step.
+fn start_undo_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let arg = cmd["UNDO ".len()..].trim();
+    match arg.parse::<usize>() {
+        Ok(0) => Some(Task::none()),
+        Ok(n) => Some(Task::done(Message::History(HistoryMsg::UndoMany(n)))),
+        Err(_) => {
+            app.command_line
+                .push_error(crate::t!("Usage: UNDO [number of steps]").as_ref());
+            Some(Task::none())
+        }
+    }
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "UNDO ",
+    start: start_undo_args,
+});
+
+fn start_multiple_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let name = cmd["MULTIPLE ".len()..].trim().to_string();
+    if name.is_empty() || name.eq_ignore_ascii_case("MULTIPLE") {
+        return Some(Task::none());
+    }
+    app.tabs[i].multiple_cmd = Some(name.clone());
+    Some(app.dispatch_command(&name))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "MULTIPLE ",
+    start: start_multiple_args,
+});
+
+fn start_background_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let args = cmd.split_whitespace().skip(1).collect::<Vec<_>>();
+    let is_paper = app.tabs[i].scene.session.current_layout != "Model";
+    let first_arg = args.first().map(|s| s.to_uppercase()).unwrap_or_default();
+    if first_arg == "THEME" || first_arg == "AUTO" {
+        app.theme.model_space.mode = crate::app::config::ModelSpaceMode::MatchTheme;
+        app.sync_model_space_theme(true);
+        app.persist_settings_if_changed();
+        app.command_line.push_output(
+            crate::t!("Model space background set to Match Theme.").as_ref(),
+        );
+    } else if first_arg == "CLASSIC" {
+        app.theme.model_space.mode = crate::app::config::ModelSpaceMode::ClassicDark;
+        app.sync_model_space_theme(true);
+        app.persist_settings_if_changed();
+        app.command_line.push_output(
+            crate::t!("Model space background set to Classic CAD Dark.").as_ref(),
+        );
+    } else if first_arg == "DEFAULT" || first_arg == "RESET" {
+        if is_paper {
+            app.theme.model_space.custom_paper_bg = None;
+            app.theme.paper_bg_input.clear();
+        } else {
+            app.theme.model_space.mode = crate::app::config::ModelSpaceMode::MatchTheme;
+            app.theme.model_space.custom_bg = None;
+            app.theme.model_bg_input.clear();
+        }
+        app.sync_model_space_theme(true);
+        app.persist_settings_if_changed();
+        app.command_line
+            .push_output(crate::t!("Background reset to default.").as_ref());
+    } else if first_arg == "DESK" {
+        let sub_args = &args[1..];
+        let sub_first = sub_args
+            .first()
+            .map(|s| s.to_uppercase())
+            .unwrap_or_default();
+        if sub_first == "DEFAULT" || sub_first == "RESET" {
+            app.theme.model_space.custom_desk_bg = None;
+            app.sync_model_space_theme(false);
+            app.persist_settings_if_changed();
+            app.command_line.push_output(
+                crate::t!("Paper desk surround background reset to default.").as_ref(),
+            );
+        } else if let Some(rgba) = parse_background_color(sub_args) {
+            let [r, g, b, _] = rgba;
+            let rgb = [
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+            ];
+            app.theme.model_space.custom_desk_bg = Some(rgb);
+            app.sync_model_space_theme(false);
+            app.persist_settings_if_changed();
+            app.command_line.push_output(
+                crate::tf!(
+                    "Desk surround background: rgb({}, {}, {})",
+                    rgb[0],
+                    rgb[1],
+                    rgb[2]
+                )
+                .as_ref(),
+            );
+        } else {
+            app.command_line.push_info(
+                crate::t!("Usage: BACKGROUND DESK <r> <g> <b> | DEFAULT").as_ref(),
+            );
+        }
+    } else if let Some(rgba) = parse_background_color(&args) {
+        let [r, g, b, _] = rgba;
+        let rgb = [
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+        ];
+        if is_paper {
+            app.theme.model_space.custom_paper_bg = Some(rgb);
+            app.theme.paper_bg_input = crate::app::config::rgb_to_hex(rgb);
+        } else {
+            app.theme.model_space.mode = crate::app::config::ModelSpaceMode::Custom;
+            app.theme.model_space.custom_bg = Some(rgb);
+            app.theme.model_bg_input = crate::app::config::rgb_to_hex(rgb);
+        }
+        app.sync_model_space_theme(true);
+        app.persist_settings_if_changed();
+        app.command_line.push_output(
+            crate::tf!("Background: rgb({}, {}, {})", rgb[0], rgb[1], rgb[2]).as_ref(),
+        );
+    } else {
+        app.command_line.push_info(
+            crate::t!("Usage: BACKGROUND <r> <g> <b> (0–255) | THEME|CLASSIC|DEFAULT|DESK|BLACK|DARKGRAY|GRAY|LIGHTGRAY|WHITE").as_ref(),
+        );
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "BACKGROUND ",
+    start: start_background_args,
+});
+
+fn start_open_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let path = cmd["OPEN ".len()..].trim().trim_matches('"');
+    if path.is_empty() {
+        return Some(Task::none());
+    }
+    Some(app.open_from_command_line(std::path::PathBuf::from(path)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "OPEN ",
+    start: start_open_args,
+});
+
+fn start_script_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let path = cmd.split_once(' ').map(|(_, r)| r.trim().to_string());
+    match path {
+        Some(p) if !p.is_empty() => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let clean_path = p.trim().trim_matches(|c| c == '"' || c == '\'');
+                match std::fs::read(clean_path) {
+                    Ok(bytes) => {
+                        let text = crate::app::mtext_editor::import_text::decode_utf8_or_ansi(&bytes);
+                        return Some(app.run_script(clean_path, &text));
+                    }
+                    Err(e) => {
+                        app.command_line.push_error(
+                            crate::tf!("SCRIPT: cannot read {clean_path}: {e}")
+                                .as_ref(),
+                        );
+                    }
+                }
+            }
+            // Web: nothing is behind a typed path — pick the
+            // script through the browser and read its bytes at
+            // pick time (the `pick_and_load_web` pattern); the
+            // picked text is fed to the same runner.
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = &p;
+                return Some(Task::perform(
+                    crate::io::pick_script_web(),
+                    |v0| Message::Script(ScriptMsg::FilePicked(v0)),
+                ));
+            }
+        }
+        _ => {
+            app.command_line
+                .push_info(crate::t!("Usage: SCRIPT <path to .scr file>").as_ref());
+        }
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "SCRIPT ",
+    start: start_script_args,
+});
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "SCR ",
+    start: start_script_args,
+});
+
+/// With FILEDIA 0, or while a script runs, OPEN and SAVEAS ask on
+/// the command line instead of showing a file dialog.
+fn start_open(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.file_prompts_on_command_line() {
+        use crate::command::FreeTextValuePromptCommand;
+        let c = FreeTextValuePromptCommand::new("OPEN", "OPEN  Enter name of drawing to open:");
+        app.command_line.push_info(&c.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(c));
+    } else {
+        return Some(Task::done(Message::FileOpen(FileOpenMsg::OpenFile)));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["OPEN"],
+    start_open
+));
+
+/// SAVEALL — write every open drawing that already has a file path.
+/// Tabs without a path (never saved) are skipped with a note.
+fn start_saveall(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    if app.lifecycle.read_only {
+        app.command_line.push_error(
+            crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut saved = 0usize;
+        let mut skipped = 0usize;
+        for t in 0..app.tabs.len() {
+            if app.tabs[t].is_start || app.tabs[t].block_test.is_some() {
+                continue;
+            }
+            if let Some(path) = app.tabs[t].current_path.clone() {
+                if app.file_jobs.active_save_jobs.contains_key(&app.tabs[t].id) {
+                    app.command_line.push_info(
+                        crate::tf!(
+                            "SAVEALL: {} already has a save running",
+                            path.display()
+                        )
+                        .as_ref(),
+                    );
+                    skipped += 1;
+                    continue;
+                }
+                match app.save_tab_synchronously_protected(t, path.clone(), false) {
+                    Ok(()) => {
+                        saved += 1;
+                    }
+                    Err(e) => app.command_line.push_error(
+                        crate::tf!("SAVEALL: {} failed: {e}", path.display()).as_ref(),
+                    ),
+                }
+            } else {
+                skipped += 1;
+            }
+        }
+        app.command_line.push_output(
+            crate::tf!(
+                "SAVEALL: saved {saved} drawing(s){}.",
+                if skipped > 0 {
+                    crate::tf!("; {skipped} need SAVEAS (no file path yet)")
+                        .into_owned()
+                } else {
+                    String::new()
+                }
+            )
+            .as_ref(),
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Web: every dirty saved tab is serialized and downloaded
+        // in one pass — see `saveall_web` for the flow.
+        return Some(app.saveall_web());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SAVEALL"],
+    start_saveall
+));
+
+fn start_saveas(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.file_prompts_on_command_line() {
+        if app.lifecycle.read_only {
+            app.command_line.push_error(
+                crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+            );
+            return Some(Task::none());
+        }
+        let doc = &app.tabs[i].scene.session.document;
+        let is_dxf = crate::io::source_is_dxf(app.tabs[i].current_path.as_deref(), doc);
+        let format = if is_dxf {
+            "DXF".to_string()
+        } else {
+            let name = crate::io::format_for_version(doc.version, false);
+            name.trim_start_matches("DWG ").to_string()
+        };
+        let path = app.tabs[i]
+            .current_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.dwg", app.tabs[i].tab_title));
+        let flow = saveas_flow(format, path);
+        let c = crate::command::ScriptPromptCommand::new("SAVEAS", flow);
+        app.command_line.push_info(&c.prompt());
+        app.command_line.set_step_options(c.options());
+        app.tabs[i].active_cmd = Some(Box::new(c));
+    } else {
+        return Some(Task::done(Message::Save(SaveMsg::As)));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SAVEAS"],
+    start_saveas
+));
+
+/// MULTIPLE — repeat the next command until it is cancelled.
+fn start_multiple(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    let c = crate::command::ValuePromptCommand::new(
+        "MULTIPLE",
+        "Enter command name to repeat:",
+    );
+    app.command_line.push_info(&c.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(c));
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MULTIPLE"],
+    start_multiple
+));
+
+/// Visual-style commands. OCS renders either a wireframe or a shaded
+/// view; the named styles map onto the closest of the two and the
+/// chosen style is reported so the mapping is explicit. (`SOLID` is
+/// intentionally NOT a visual-style verb — it is the 2D filled-polygon
+/// draw command; the shaded ribbon button drives `SetWireframe`.)
+/// One interactive picker behind every verb that asks for a style,
+/// offering exactly what the render-mode widget offers. (#621)
+/// VISUALSTYLES opens the manager; VS, VSCURRENT and SHADEMODE ask
+/// for a style at the command line.
+fn start_visualstyles(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.dialogs.visual_styles_crease = Some(app.theme.model_space.edge_smooth.to_string());
+    app.active_modal = Some(crate::app::ModalKind::VisualStyles);
+    app.modal_frame.modal_resize = iced::Vector::ZERO;
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VISUALSTYLES"],
+    start_visualstyles
+));
+
+/// The close runs as its own message: this arm may be reached from
+/// inside the prompt's own command step, which still indexes the tab.
+fn start_close_no(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.tabs[i].dirty = false;
+    Some(Task::done(Message::Tab(TabMsg::Close(app.tabs[i].id))))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CLOSE NO"],
+    start_close_no
+));
+
+fn start_exit_no(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    if let Some(d) = app.first_unsaved_drawing() {
+        app.tabs[d].dirty = false;
+    }
+    Some(app.exit_from_command_line())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["EXIT NO"],
+    start_exit_no
+));
+
+fn start_exit_yes(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(match app.first_unsaved_drawing() {
+        Some(d) => app.save_then(d, true),
+        None => app.exit_from_command_line(),
+    })
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["EXIT YES"],
+    start_exit_yes
+));
+
+/// LAYERS opens the Layer Manager pallet (its close button or
+/// the toggle message close it).
+fn start_layers(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    app.open_layers_pallet();
+    // Already in a window of its own, perhaps behind the main one.
+    if let Some(raise) = app.raise_pallet_window(crate::ui::dock::PanelId::Layers) {
+        return Some(Task::batch([raise, app.finish_dispatch(cmd)]));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["LAYERS"],
+    start_layers
+));
+
+/// SCRIPT <path> — run a command script: each non-comment
+/// line is fed through the same command path the `--script` startup
+/// flag uses. Blank rows submit Enter to the active command.
+fn start_script(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (app, command_text, i);
+        Some(Task::perform(
+            async move {
+                crate::sys::file_dialog()
+                    .add_filter("Script files (*.scr)", &["scr"])
+                    .pick_file()
+                    .await
+                    .map(|h| crate::sys::handle_path(&h))
+            },
+            |path| match path {
+                Some(p) => Message::Command(format!("SCRIPT \"{}\"", p.display())),
+                None => Message::Noop,
+            },
+        ))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::command::FreeTextValuePromptCommand;
+        let c = FreeTextValuePromptCommand::new("SCRIPT", "SCRIPT  path to the .scr file:");
+        app.command_line.push_info(&c.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(c));
+        Some(app.finish_dispatch(command_text))
+    }
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SCRIPT", "SCR"],
+    start_script
+));
+
+fn start_new(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.start_page.start_templates = None;
+    let template_dir = app.template_dir();
+    Some(Task::perform(
+        async move {
+            let dialog = crate::sys::file_dialog();
+            let dialog = match template_dir {
+                Some(dir) => dialog.set_directory(dir),
+                None => dialog,
+            };
+            dialog
+                .set_title(crate::t!("Select Template").as_ref())
+                .add_filter(
+                    crate::t!("Drawing Template (*.dwt)").as_ref(),
+                    &["dwt", "DWT", "dwg", "DWG", "dxf", "DXF"],
+                )
+                .pick_file()
+                .await
+                .map(|handle| crate::sys::handle_path(&handle))
+        },
+        |v0| Message::DocumentFile(DocumentFileMsg::NewFromTemplate(v0)),
+    ))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["NEW"],
+    start_new
+));
+
+/// ── Background color ───────────────────────────────────────────
+/// Usage:  BACKGROUND <r> <g> <b>      (0–255 each)
+/// BACKGROUND DEFAULT|BLACK|DARKGRAY|GRAY|LIGHTGRAY|WHITE  (preset)
+/// BACKGROUND DEFAULT          (restore the app default, rgb 33,40,48)
+/// The chosen colour is also stored as the persisted default
+/// (`default_bg_color` / `default_paper_bg_color`) so it survives
+/// restarts and applies to new drawings (#188).
+/// Bare BACKGROUND enters an interactive prompt for the colour, so
+/// the command works both as a one-shot (`BACKGROUND BLACK`) and as a
+/// type-then-choose flow (`BACKGROUND` ⏎, then `BLACK`). The prompt
+/// delegates back to the inline handler below via `Dispatch`.
+fn start_background(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    use crate::command::ValuePromptCommand;
+    let c = ValuePromptCommand::new(
+        "BACKGROUND",
+        "BACKGROUND  colour [Theme/Classic/Default/Black/DarkGray/Gray/LightGray/White] or R G B (0–255):",
+    );
+    app.command_line.push_info(&c.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(c));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BACKGROUND"],
+    start_background
+));
+
+fn start_close(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    if app.tabs[i].dirty
+        && !app.tabs[i].is_start
+        && app.file_prompts_on_command_line()
+    {
+        let name = app.drawing_file_name(i);
+        let prompt = crate::t!(
+            "CLOSE  Save changes to %{name}? [Yes/No] <Yes>:",
+            name = name
+        );
+        app.ask_save_changes("CLOSE", prompt.into_owned());
+        return Some(app.finish_dispatch(cmd));
+    }
+    Some(match app.tabs.get(app.active_tab) {
+        Some(tab) => Task::done(Message::Tab(TabMsg::Close(tab.id))),
+        None => Task::none(),
+    })
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CLOSE"],
+    start_close
+));
+
+/// With FILEDIA 0 or in a script, each unsaved drawing is asked
+/// about on the command line, so a script can end the program.
+fn start_exit(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    if cfg!(not(target_arch = "wasm32")) && app.file_prompts_on_command_line() {
+        return Some(app.exit_from_command_line());
+    }
+    // Funnel through the OS close path so the unsaved-changes
+    // dialog runs before `iced::exit()`. Falls back to a hard
+    // exit if there's no main window registered yet.
+    if let Some(id) = app.windows.main_window {
+        return Some(Task::done(Message::Window(WindowMsg::CloseRequested(id))));
+    }
+    Some(app.exit_app())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["EXIT", "QUIT"],
+    start_exit
+));
+
+/// QNEW starts from the default template (Options > Files); NEW
+/// asks which template to start from (#1635).
+fn start_qnew(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::Tab(TabMsg::New)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["QNEW"],
+    start_qnew
+));
+
+fn start_save(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::Save(SaveMsg::File)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SAVE", "QSAVE"],
+    start_save
+));
+
+fn start_undo(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::History(HistoryMsg::Undo)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["UNDO"],
+    start_undo
+));
+
+fn start_redo(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::History(HistoryMsg::Redo)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REDO"],
+    start_redo
+));
+
+fn start_clear(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::DocumentFile(DocumentFileMsg::ClearScene)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CLEAR", "CLR"],
+    start_clear
+));
+
+/// CLOSE — close the active drawing tab (with the unsaved-changes
+/// prompt the tab-close handler already runs).
+/// Unsaved changes are asked about on the command line where a
+/// script can answer (FILEDIA 0 or a running script).
+fn start_close_yes(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    Some(app.save_then(i, false))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CLOSE YES"],
+    start_close_yes
+));
+
+/// ORTHO toggles the orthogonal cursor constraint — the standard
+/// drafting aid, the same state the status-bar pill drives. Camera
+/// projection is a separate concern: PARALLEL / PERSP, driven by the
+/// Projection ribbon group.
+fn start_ortho(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::StatusBar(StatusBarMsg::ToggleOrtho)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ORTHO"],
+    start_ortho
+));
+
+fn start_parallel(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::RenderMenu(RenderMenuMsg::SetProjection(true))))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PARALLEL"],
+    start_parallel
+));
+
+fn start_persp(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::RenderMenu(RenderMenuMsg::SetProjection(false))))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PERSP"],
+    start_persp
+));
+
+/// A style by name: `VSCURRENT FLAT`, and what the picker dispatches.
+fn start_vscurrent_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    use crate::modules::view::visual_style;
+    let style = cmd.split_whitespace().nth(1).unwrap_or("");
+    let Some(mode) = visual_style::mode_for_keyword(style) else {
+        app.command_line
+            .push_error(crate::t!(visual_style::keyword_prompt()).as_ref());
+        return Some(Task::none());
+    };
+    let label = crate::t!(visual_style::label_for(mode));
+    app.command_line
+        .push_output(crate::tf!("Visual style: {label}.").as_ref());
+    Some(Task::done(Message::RenderMenu(RenderMenuMsg::SetRenderMode(mode))))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "VSCURRENT ",
+    start: start_vscurrent_args,
+});
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "SHADEMODE ",
+    start: start_vscurrent_args,
+});
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "VS ",
+    start: start_vscurrent_args,
+});
+
 #[cfg(test)]
 mod tests {
     use crate::app::{Message, OpenCADStudio};
@@ -454,54 +1596,138 @@ mod tests {
         app
     }
 
+    /// A batch script walks a drawing: OPEN by path (the next rows wait for
+    /// the load), SAVEAS a version, CLOSE answering its save question.
+    #[test]
+    fn batch_script_opens_saves_and_closes() {
+        let dir = std::env::temp_dir().join(format!("ocs-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a 1.dxf");
+        let doc = document::Document::new();
+        std::fs::write(
+            &a,
+            crate::io::save_to_bytes(&doc, "dxf", doc.version).unwrap(),
+        )
+        .unwrap();
+        let out = dir.join("out file.dwg");
+        let _ = std::fs::remove_file(&out);
+        let mut app = OpenCADStudio::new_for_test();
+        app.scripts.script_queue.extend([
+            format!("OPEN \"{}\"", a.display()),
+            "CIRCLE 0,0 5".to_string(),
+            format!("SAVEAS 2013 \"{}\"", out.display()),
+            "CIRCLE 1,1 2".to_string(),
+            "CLOSE".to_string(),
+            "Y".to_string(),
+        ]);
+        let t = app.update(Message::Script(crate::ui::messages::ScriptMsg::Pump));
+        app.drive_headless_task(t).unwrap();
+        assert!(out.is_file());
+        assert!(app
+            .tabs
+            .iter()
+            .all(|t| t.current_path.as_deref() != Some(out.as_path())));
+        let back = crate::io::load_file(&out).unwrap();
+        assert_eq!(back.entities().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A headless batch run ends at EXIT: the Yes answer saves the changed
+    /// drawing, and the rows after EXIT never run.
+    #[test]
+    fn batch_exit_saves_and_stops() {
+        let dir = std::env::temp_dir().join(format!("ocs-batch-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.dxf");
+        let doc = document::Document::new();
+        std::fs::write(
+            &a,
+            crate::io::save_to_bytes(&doc, "dxf", doc.version).unwrap(),
+        )
+        .unwrap();
+        let mut app = OpenCADStudio::new_for_test();
+        let text = format!(
+            "OPEN \"{}\"\nCIRCLE 0,0 5\nEXIT\nY\nCIRCLE 1,1 2\n",
+            a.display()
+        );
+        assert_eq!(app.run_batch(&text, &[]), 0);
+        assert!(app.lifecycle.exit_requested);
+        assert_eq!(crate::io::load_file(&a).unwrap().entities().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn multiline_script_draws_line() {
         let mut app = fresh_app();
         let i = app.active_tab;
-        let before_count = app.tabs[i].scene.document.entities().count();
+        let before_count = app.tabs[i].scene.session.document.entities().count();
 
         // Feed standard multi-line CAD script sequence
-        let _ = app.update(Message::ScriptLine("LINE".into()));
-        assert!(app.tabs[i].active_cmd.is_some(), "LINE command should be active");
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("LINE".into())));
+        assert!(
+            app.tabs[i].active_cmd.is_some(),
+            "LINE command should be active"
+        );
 
-        let _ = app.update(Message::ScriptLine("0,0".into()));
-        assert!(app.tabs[i].active_cmd.is_some(), "LINE command should stay active after first point");
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("0,0".into())));
+        assert!(
+            app.tabs[i].active_cmd.is_some(),
+            "LINE command should stay active after first point"
+        );
 
-        let _ = app.update(Message::ScriptLine("10,10".into()));
-        let _ = app.update(Message::ScriptLine("".into())); // Enter to finish
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("10,10".into())));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("".into()))); // Enter to finish
 
-        let after_count = app.tabs[i].scene.document.entities().count();
-        assert_eq!(after_count, before_count + 1, "Line entity should have been created");
-        assert!(app.tabs[i].active_cmd.is_none(), "LINE command should be finished");
+        let after_count = app.tabs[i].scene.session.document.entities().count();
+        assert_eq!(
+            after_count,
+            before_count + 1,
+            "Line entity should have been created"
+        );
+        assert!(
+            app.tabs[i].active_cmd.is_none(),
+            "LINE command should be finished"
+        );
     }
 
     #[test]
     fn single_line_script_still_works() {
         let mut app = fresh_app();
         let i = app.active_tab;
-        let before_count = app.tabs[i].scene.document.entities().count();
+        let before_count = app.tabs[i].scene.session.document.entities().count();
 
-        let _ = app.update(Message::ScriptLine("CIRCLE 5,5 2".into()));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("CIRCLE 5,5 2".into())));
 
-        let after_count = app.tabs[i].scene.document.entities().count();
-        assert_eq!(after_count, before_count + 1, "Circle entity should have been created");
-        assert!(app.tabs[i].active_cmd.is_none(), "CIRCLE command should be finished");
+        let after_count = app.tabs[i].scene.session.document.entities().count();
+        assert_eq!(
+            after_count,
+            before_count + 1,
+            "Circle entity should have been created"
+        );
+        assert!(
+            app.tabs[i].active_cmd.is_none(),
+            "CIRCLE command should be finished"
+        );
     }
 
     #[test]
     fn command_name_prefixes_are_stripped() {
         let mut app = fresh_app();
         let i = app.active_tab;
-        let before_count = app.tabs[i].scene.document.entities().count();
+        let before_count = app.tabs[i].scene.session.document.entities().count();
 
-        let _ = app.update(Message::ScriptLine("_CIRCLE 10,10 3".into()));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("_CIRCLE 10,10 3".into())));
 
-        let after_count = app.tabs[i].scene.document.entities().count();
-        assert_eq!(after_count, before_count + 1, "_CIRCLE should resolve to CIRCLE and create entity");
+        let after_count = app.tabs[i].scene.session.document.entities().count();
+        assert_eq!(
+            after_count,
+            before_count + 1,
+            "_CIRCLE should resolve to CIRCLE and create entity"
+        );
     }
 
     #[test]
-    fn test_script_scr_draws_all_entities() {
+    fn script_scr_draws_all_entities() {
         let mut app = fresh_app();
         let i = app.active_tab;
         const SCRIPT: &str = r#"
@@ -528,10 +1754,193 @@ CIRCLE 50,50 15
 
 ZOOM EXTENTS
 "#;
-        for line in SCRIPT.lines().map(str::trim).filter(|l| !l.starts_with('#') && !l.starts_with(';')) {
-            let _ = app.update(Message::ScriptLine(line.to_string()));
+        for line in SCRIPT
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
+        {
+            let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line(line.to_string())));
         }
         // 4 square edges + 2 diagonal lines + 2 circles = 8 entities
-        assert_eq!(app.tabs[i].scene.document.entities().count(), 8);
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 8);
+    }
+
+    #[test]
+    fn blank_line_repeats_last_command_when_idle() {
+        let mut app = fresh_app();
+        let i = app.active_tab;
+
+        // Blank line before any command does nothing and does not panic
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("".into())));
+        assert!(app.tabs[i].active_cmd.is_none());
+
+        // 1. Draw a line
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("LINE".into())));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("0,0".into())));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("10,10".into())));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("".into()))); // finishes LINE
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 1);
+        assert!(app.tabs[i].active_cmd.is_none());
+
+        // 2. Blank line when idle repeats LINE
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("".into())));
+        assert!(
+            app.tabs[i].active_cmd.is_some(),
+            "Blank line should repeat LINE"
+        );
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("20,20".into())));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("30,30".into())));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("".into()))); // finishes second LINE
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 2);
+        assert!(app.tabs[i].active_cmd.is_none());
+
+        // 3. Single-line command repeat
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("CIRCLE 5,5 2".into())));
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 3);
+        assert!(app.tabs[i].active_cmd.is_none());
+
+        // Blank line repeats CIRCLE
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("".into())));
+        assert!(
+            app.tabs[i].active_cmd.is_some(),
+            "Blank line should repeat CIRCLE"
+        );
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("15,15".into())));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("3".into())));
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 4);
+        assert!(app.tabs[i].active_cmd.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transmittal_command_fixture(tag: &str) -> (std::path::PathBuf, OpenCADStudio) {
+        let dir = std::env::temp_dir().join(format!(
+            "ocs-transmit-command-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("root.dxf");
+        let doc = document::Document::new();
+        let bytes = crate::io::save_to_bytes(&doc, "dxf", doc.version).unwrap();
+        std::fs::write(&source, bytes).unwrap();
+        let mut app = fresh_app();
+        app.tabs[app.active_tab].current_path = Some(source);
+        (dir, app)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_etransmit_writes_zip_with_saved_drawing_and_report() {
+        let (dir, mut app) = transmittal_command_fixture("zip");
+        let i = app.active_tab;
+        let expected = std::fs::read(app.tabs[i].current_path.as_ref().unwrap()).unwrap();
+        app.archive_native(i, "ETRANSMIT");
+
+        let output = dir.join("root_transmit.zip");
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(output).unwrap())).unwrap();
+        assert!(archive.len() >= 2);
+        assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "root.dxf");
+        let mut drawing = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_index(0).unwrap(), &mut drawing).unwrap();
+        assert_eq!(drawing, expected);
+        assert_eq!(
+            archive
+                .by_name(crate::io::transmit::REPORT_FILE)
+                .unwrap()
+                .name()
+                .unwrap(),
+            crate::io::transmit::REPORT_FILE
+        );
+        assert!(!dir.join("root_archive").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_etransmit_missing_dependencies_warn_without_failing_export() {
+        let (dir, mut app) = transmittal_command_fixture("warnings");
+        let i = app.active_tab;
+        let source = app.tabs[i].current_path.clone().unwrap();
+        let mut doc = document::Document::new();
+        let mut style = document::tables::TextStyle::new("MissingFont");
+        style.font_file = "missing-ocs-etransmit-font.shx".into();
+        doc.text_styles.add(style).unwrap();
+        std::fs::write(
+            &source,
+            crate::io::save_to_bytes(&doc, "dxf", doc.version).unwrap(),
+        )
+        .unwrap();
+        let error_revision = app.command_line.error_revision;
+        let last_error = app.command_line.last_error.clone();
+
+        app.archive_native(i, "ETRANSMIT");
+
+        let output = dir.join("root_transmit.zip");
+        assert!(output.is_file(), "missing dependencies must not block the ZIP");
+        assert_eq!(app.command_line.error_revision, error_revision);
+        assert_eq!(app.command_line.last_error, last_error);
+        let history = &app.command_line.history;
+        assert!(history.iter().any(|notice| {
+            notice.kind == crate::ui::command_line::EntryKind::Warning
+                && notice.text.contains("missing-ocs-etransmit-font.shx")
+        }));
+        assert!(history.last().unwrap().text.contains("root_transmit.zip"));
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(output).unwrap())).unwrap();
+        let mut report = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name(crate::io::transmit::REPORT_FILE).unwrap(),
+            &mut report,
+        )
+        .unwrap();
+        assert!(report.contains("missing-ocs-etransmit-font.shx"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_archive_retains_folder_output() {
+        let (dir, mut app) = transmittal_command_fixture("folder");
+        let i = app.active_tab;
+        app.archive_native(i, "ARCHIVE");
+
+        let folder = dir.join("root_archive");
+        assert!(folder.join("root.dxf").is_file());
+        assert!(folder.join(crate::io::transmit::REPORT_FILE).is_file());
+        assert!(!dir.join("root_transmit.zip").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_archive_folder_creates_nested_subfolders() {
+        let folder = std::env::temp_dir().join(format!(
+            "ocs-transmit-folder-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let entries = vec![
+            ("root.dwg".to_owned(), b"root".to_vec()),
+            ("xref/nested.dwg".to_owned(), b"nested".to_vec()),
+            ("Fonts/custom.shx".to_owned(), b"font".to_vec()),
+        ];
+        super::write_archive_folder(&folder, &entries).unwrap();
+        assert_eq!(std::fs::read(folder.join("root.dwg")).unwrap(), b"root");
+        assert_eq!(
+            std::fs::read(folder.join("xref/nested.dwg")).unwrap(),
+            b"nested"
+        );
+        assert_eq!(
+            std::fs::read(folder.join("Fonts/custom.shx")).unwrap(),
+            b"font"
+        );
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

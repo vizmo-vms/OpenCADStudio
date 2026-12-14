@@ -1,7 +1,6 @@
 // Build metadata and Windows executable resources.
 
-#[cfg(windows)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let version = std::env::var("CARGO_PKG_VERSION").expect("Cargo package version");
@@ -17,17 +16,9 @@ fn main() {
         version.clone()
     };
     println!("cargo:rustc-env=OCS_APP_VERSION={app_version}");
-    // Rerun on commit and branch switch only. Watching `.git/index` as well
-    // would keep the dirty flag fresh, but Cargo recompiles the crate every
-    // time this script reruns, and `git status` rewrites the index.
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    if let Ok(head) = std::fs::read_to_string(".git/HEAD") {
-        if let Some(reference) = head.trim().strip_prefix("ref: ") {
-            println!("cargo:rerun-if-changed=.git/{reference}");
-        }
-    }
-    let revision = git_output(&["rev-parse", "--short=12", "HEAD"])
-        .unwrap_or_else(|| "unknown".to_string());
+    watch_git_inputs();
+    let revision =
+        git_output(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     // diff-index exits 1 for differences and 128 when there is no repository,
     // so only a real difference marks the build dirty.
     let dirty = std::process::Command::new("git")
@@ -65,8 +56,8 @@ fn main() {
         "cargo:rustc-env=OCS_TAG_DISTANCE={}",
         tag_distance.map_or_else(|| "unknown".to_string(), |n| n.to_string())
     );
-    let commit_date = git_output(&["log", "-1", "--format=%cs", "HEAD"])
-        .unwrap_or_else(|| "unknown".to_string());
+    let commit_date =
+        git_output(&["log", "-1", "--format=%cs", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=OCS_COMMIT_DATE={commit_date}");
 
     // Semver-style build metadata: empty for a clean build on the release
@@ -97,9 +88,9 @@ fn main() {
     println!("cargo:rustc-env=OCS_FULL_VERSION={full_version}");
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=OCS_BUILD_PROFILE={profile}");
-    if std::env::var("TARGET").ok().as_deref() == Some("x86_64-pc-windows-msvc")
-        && profile == "debug"
-    {
+    // Bounded selection UI construction exceeds the 1 MiB default in release;
+    // link every profile explicitly because rustflags may be overridden/bypassed.
+    if std::env::var("TARGET").is_ok_and(|t| t.ends_with("-pc-windows-msvc")) {
         println!("cargo:rustc-link-arg-bin=OpenCADStudio=/STACK:16777216");
     }
     let mut features: Vec<String> = std::env::vars()
@@ -118,8 +109,6 @@ fn main() {
             features.join(",")
         }
     );
-
-    println!("cargo:rerun-if-env-changed=OCS_PATREON_TOKEN");
 
     // Release builds generate the icon before compiling.
     // SecurePlan CAD carries the committed Vizmo icon instead (DSK-08).
@@ -149,7 +138,7 @@ fn main() {
                 res.set("FileVersion", &app_version);
             }
             if let Err(e) = res.compile() {
-                println!("cargo:warning=failed to embed Windows icon: {e}");
+                panic!("failed to embed Windows icon: {e}");
             }
         }
     }
@@ -158,6 +147,44 @@ fn main() {
 // SecurePlan CAD's Windows version resource, shared with its test.
 #[cfg(windows)]
 include!("src/secureplan/win_resources.rs");
+
+/// Watch actual Git paths: `.git` is a file in linked worktrees. Missing
+/// inputs make Cargo rerun the script on every build, even with no changes.
+fn watch_git_inputs() {
+    // Source archives have no Git metadata. Avoid Cargo's fallback scan of
+    // the entire package, without watching a nonexistent `.git/HEAD`.
+    println!("cargo:rerun-if-changed=build.rs");
+    let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"]) else {
+        return;
+    };
+    println!("cargo:rerun-if-changed={head_path}");
+    let Ok(head) = std::fs::read_to_string(&head_path) else {
+        return;
+    };
+    let Some(reference) = head.trim().strip_prefix("ref: ") else {
+        return;
+    };
+    let Some(reference_path) = git_output(&["rev-parse", "--git-path", reference]) else {
+        return;
+    };
+    let mut reference_path = PathBuf::from(reference_path);
+    if !reference_path.exists() {
+        if let Some(packed) = git_output(&["rev-parse", "--git-path", "packed-refs"]) {
+            if Path::new(&packed).exists() {
+                println!("cargo:rerun-if-changed={packed}");
+            }
+        }
+        // A new commit can create a loose ref without changing packed-refs.
+        // Watch its nearest existing parent until the loose ref exists.
+        while !reference_path.exists() {
+            if !reference_path.pop() {
+                return;
+            }
+        }
+    }
+    // Do not watch the index: `git status` can rewrite it without a change.
+    println!("cargo:rerun-if-changed={}", reference_path.display());
+}
 
 /// Runs `git` with `args` and returns trimmed stdout, or `None` when git is
 /// missing, fails (no repository, unknown tag), or prints nothing.

@@ -164,7 +164,7 @@ fn unix(time: SystemTime) -> u64 {
 }
 
 fn key(origin: &str, survey: &str) -> String {
-    use sha2_011::{Digest, Sha256};
+    use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{origin}\n{survey}").as_bytes());
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -316,10 +316,10 @@ impl crate::app::OpenCADStudio {
             _ => {
                 let (format, version, name) = match &bound.loaded {
                     Some(loaded) => (loaded.format, loaded.version(), loaded.name.expose().clone()),
-                    None => (Format::Dxf, codec::DxfVersion::AC1032, "drawing.dxf".to_string()),
+                    None => (Format::Dxf, document::DxfVersion::AC1032, "drawing.dxf".to_string()),
                 };
                 // As a file stores it: no dynamic dimension's screen-size overrides.
-                let mut document = tab.scene.document.clone();
+                let mut document = tab.scene.session.document.clone();
                 tab.scene.strip_dynamic_dimension_overrides(&mut document);
                 let document = &document;
                 // A copy that would drop content is no copy: the caller
@@ -330,8 +330,8 @@ impl crate::app::OpenCADStudio {
                 let written = lossless(format, version).then(|| crate::io::save_to_bytes(document, format.ext(), version).ok()).flatten();
                 let (format, bytes) = match written {
                     Some(bytes) => (format, bytes),
-                    None if lossless(Format::Dxf, codec::DxfVersion::AC1032) => {
-                        (Format::Dxf, crate::io::save_to_bytes(document, "dxf", codec::DxfVersion::AC1032).ok()?)
+                    None if lossless(Format::Dxf, document::DxfVersion::AC1032) => {
+                        (Format::Dxf, crate::io::save_to_bytes(document, "dxf", document::DxfVersion::AC1032).ok()?)
                     }
                     None => return None,
                 };

@@ -22,14 +22,11 @@ use super::OpenCADStudio;
 use rustc_hash::FxHashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-
-/// The shipped default alias file, embedded at compile time. Its aliases live in
-/// `assets/ocad.pgp` — not in Rust — so the defaults are just data in the same
-/// format the user edits. On first launch this text is written verbatim to the
-/// user's config folder (comments and all) as the starting `ocad.pgp`; only that
-/// user copy is read thereafter. This embedded copy is the first-run seed /
-/// factory default.
-const DEFAULT_ALIASES_PGP: &str = include_str!("../../assets/ocad.pgp");
+pub(crate) use crate::command::aliases::{
+    default_alias_rows, default_map, parse_pgp, pgp,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use crate::command::aliases::DEFAULT_ALIASES_PGP;
 
 /// Path to the user's alias file, `<config>/ocad.pgp`. `None` when the platform
 /// config base can't be resolved (headless, no `HOME`).
@@ -79,8 +76,15 @@ const WEB_ALIAS_KEY: &str = "opencadstudio.aliases";
 /// defaults add aliases or change a default target, so existing profiles can be
 /// migrated forward (see `introduced_at` / `migrate_aliases`). Version 1 shipped
 /// the pre-REDRAW table; version 2 introduced the REDRAW-family aliases; version 3
-/// introduced HB (HATCHTOBACK); version 4 introduced ER (EXTERNALREFERENCES).
-const DEFAULT_ALIASES_VERSION: u32 = 5;
+/// introduced HB (HATCHTOBACK); version 4 introduced ER (EXTERNALREFERENCES);
+/// version 10 the block command-line forms and block editor shortcuts;
+/// version 11 IO (INSERTOBJ); version 12 DLU (DATALINKUPDATE); version 13 SP
+/// (SPELL); version 14 the multileader set (MLE, LEAD; LE and MLA retargeted,
+/// MLR / MLAL / QL dropped); version 15 TS (TABLESTYLE) and CT (CTABLESTYLE);
+/// version 16 dropped WO (WIPEOUT has no alias); version 17 DDLTYPE
+/// (LINETYPE); version 19 DST, DDIM and DIMSTY (DIMSTYLE); version 23 the
+/// defaults that never had a migration entry.
+const DEFAULT_ALIASES_VERSION: u32 = 23;
 
 #[cfg(target_arch = "wasm32")]
 const WEB_ALIAS_VERSION_KEY: &str = "opencadstudio.aliases.version";
@@ -100,6 +104,68 @@ fn introduced_at(version: u32) -> &'static [(&'static str, &'static str)] {
         3 => &[("HB", "HATCHTOBACK")],
         4 => &[("ER", "EXTERNALREFERENCES")],
         5 => &[("-ATT", "-ATTDEF")],
+        6 => &[("VV", "QLAYER")],
+        7 => &[("DV", "DVIEW")],
+        8 => &[("-XR", "-XREF"), ("XC", "XCLIP"), ("ICL", "IMAGECLIP")],
+        9 => &[("IAD", "IMAGEADJUST")],
+        10 => &[
+            ("-B", "-BLOCK"),
+            ("-W", "-WBLOCK"),
+            ("BC", "BCLOSE"),
+            ("BS", "BSAVE"),
+            ("BVS", "BVSTATE"),
+            ("-ATE", "-ATTEDIT"),
+            ("ATTE", "-ATTEDIT"),
+        ],
+        11 => &[("IO", "INSERTOBJ")],
+        12 => &[("DLU", "DATALINKUPDATE")],
+        13 => &[("SP", "SPELL")],
+        14 => &[("MLE", "MLEADEREDIT"), ("LEAD", "LEADER")],
+        15 => &[("TS", "TABLESTYLE"), ("CT", "CTABLESTYLE")],
+        17 => &[("DDLTYPE", "LINETYPE")],
+        19 => &[("DST", "DIMSTYLE"), ("DDIM", "DIMSTYLE"), ("DIMSTY", "DIMSTYLE")],
+        20 => &[("-HATCH", "HATCH")],
+        21 => &[("-MTEXT", "MTEXT")],
+        22 => &[("-TEXT", "TEXT")],
+        // Shipped before the table was versioned, or added later without
+        // an entry here: profiles made before then never received them
+        // (D for DIMSTYLE among them).
+        23 => &[
+            ("AI", "ASSISTANT"), ("ATT", "ATTDEF"), ("B", "BLOCK"), ("BE", "BEDIT"),
+            ("BH", "HATCH"), ("BO", "BOUNDARY"), ("CH", "PROPERTIES"), ("COL", "COLOR"),
+            ("CP", "COPY"), ("CUBE", "NAVVCUBE"), ("CYL", "CYLINDER"), ("D", "DIMSTYLE"),
+            ("DL", "DATALINK"), ("DR", "DRAWORDER"), ("DS", "DSETTINGS"),
+            ("DX", "DATAEXTRACTION"), ("EPDF", "EXPORTPDF"), ("EXP", "EXPORT"),
+            ("FSHOT", "FLATSHOT"), ("GD", "GRADIENT"), ("IAT", "IMAGEATTACH"),
+            ("I", "INSERT"), ("IN", "INTERSECT"), ("JOG", "DIMJOGGED"),
+            ("LINEWEIGHT", "LWEIGHT"), ("LT", "LINETYPE"), ("LTS", "LTSCALE"),
+            ("LW", "LWEIGHT"), ("MLS", "MLEADERSTYLE"), ("MO", "PROPERTIES"),
+            ("MUL", "MULTIPLE"), ("ORBIT", "3DORBIT"), ("OS", "OSNAP"),
+            ("PSOLID", "POLYSOLID"), ("PS", "PSPACE"), ("PU", "PURGE"), ("REN", "RENAME"),
+            ("SEC", "SECTION"), ("SET", "SETVAR"), ("SHA", "SHADEMODE"), ("SN", "SNAP"),
+            ("S", "STRETCH"), ("ST", "STYLE"), ("SU", "SUBTRACT"), ("TB", "TABLE"),
+            ("TH", "THICKNESS"), ("TOR", "TORUS"), ("UNHIDE", "UNISOLATEOBJECTS"),
+            ("UNI", "UNION"), ("VSM", "VISUALSTYLES"), ("V", "VIEW"), ("WE", "WEDGE"),
+            ("W", "WBLOCK"), ("ZIP", "ETRANSMIT"), ("Z", "ZOOM"),
+        ],
+        _ => &[],
+    }
+}
+
+/// Defaults a version changed: `(alias, old command, new command)`, an empty
+/// new command dropping the alias. Applied only where the profile still holds
+/// the old default.
+fn retargeted_at(version: u32) -> &'static [(&'static str, &'static str, &'static str)] {
+    match version {
+        14 => &[
+            ("LE", "LEADER", "QLEADER"),
+            ("MLA", "MLEADERADD", "MLEADERALIGN"),
+            ("MLR", "MLEADERREMOVE", ""),
+            ("MLAL", "MLEADERALIGN", ""),
+            ("QL", "QLEADER", ""),
+        ],
+        16 => &[("WO", "WIPEOUT", "")],
+        18 => &[("T", "TEXT", "MTEXT")],
         _ => &[],
     }
 }
@@ -114,6 +180,19 @@ fn migrate_aliases(stored: &mut FxHashMap<String, String>, from_version: u32) ->
     }
     let mut changed = false;
     for version in from_version + 1..=DEFAULT_ALIASES_VERSION {
+        for (alias, old, new) in retargeted_at(version) {
+            if stored
+                .get(*alias)
+                .is_some_and(|cmd| cmd.eq_ignore_ascii_case(old))
+            {
+                if new.is_empty() {
+                    stored.remove(*alias);
+                } else {
+                    stored.insert(alias.to_string(), new.to_string());
+                }
+                changed = true;
+            }
+        }
         for (alias, cmd) in introduced_at(version) {
             let key = alias.to_uppercase();
             if stored.contains_key(&key) {
@@ -124,29 +203,6 @@ fn migrate_aliases(stored: &mut FxHashMap<String, String>, from_version: u32) ->
         }
     }
     changed
-}
-
-/// Parse `.pgp` text into an `alias → command` map, both uppercased. Skips blank
-/// lines and `;` comments; tolerates a leading `*` on the command and arbitrary
-/// whitespace padding.
-fn parse_pgp(body: &str) -> FxHashMap<String, String> {
-    let mut map = FxHashMap::default();
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with(';') {
-            continue;
-        }
-        let Some((alias, cmd)) = line.split_once(',') else {
-            continue;
-        };
-        let alias = alias.trim().to_uppercase();
-        let cmd = cmd.trim().trim_start_matches('*').trim().to_uppercase();
-        if alias.is_empty() || cmd.is_empty() {
-            continue;
-        }
-        map.insert(alias, cmd);
-    }
-    map
 }
 
 /// Serialize an `alias → command` map to `.pgp` text with a header and aligned
@@ -165,19 +221,6 @@ pub(super) fn to_pgp(map: &FxHashMap<String, String>) -> String {
     out
 }
 
-/// The built-in defaults, parsed from the embedded `.pgp`. Used when no user
-/// file exists yet (or can't be reached, e.g. wasm).
-fn default_map() -> FxHashMap<String, String> {
-    parse_pgp(DEFAULT_ALIASES_PGP)
-}
-
-/// Sorted factory-default rows for the ALIASEDIT reset action.
-pub(super) fn default_alias_rows() -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = default_map().into_iter().collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows
-}
-
 /// Load the alias table at boot. Native reads `ocad.pgp`; web reads the same
 /// text from `localStorage`. Missing or unavailable storage falls back to the
 /// embedded defaults.
@@ -189,7 +232,7 @@ pub(super) fn load_aliases() -> FxHashMap<String, String> {
         let Some(path) = alias_file_path() else {
             return default_map();
         };
-        return match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(&path) {
             Ok(body) => {
                 let mut map = parse_pgp(&body);
                 let seen = alias_version_file_path()
@@ -223,7 +266,7 @@ pub(super) fn load_aliases() -> FxHashMap<String, String> {
                 }
                 default_map()
             }
-        };
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -242,23 +285,16 @@ pub(super) fn load_aliases() -> FxHashMap<String, String> {
                     // Only advance the version marker once the migrated table is
                     // actually stored, so a failed set_item leaves the marker
                     // behind and the merge is retried next launch.
-                    if storage
-                        .set_item(WEB_ALIAS_KEY, &to_pgp(&map))
-                        .is_ok()
-                    {
-                        let _ = storage.set_item(
-                            WEB_ALIAS_VERSION_KEY,
-                            &DEFAULT_ALIASES_VERSION.to_string(),
-                        );
+                    if storage.set_item(WEB_ALIAS_KEY, &to_pgp(&map)).is_ok() {
+                        let _ = storage
+                            .set_item(WEB_ALIAS_VERSION_KEY, &DEFAULT_ALIASES_VERSION.to_string());
                     }
                 }
                 map
             }
             None => {
-                let _ = storage.set_item(
-                    WEB_ALIAS_VERSION_KEY,
-                    &DEFAULT_ALIASES_VERSION.to_string(),
-                );
+                let _ =
+                    storage.set_item(WEB_ALIAS_VERSION_KEY, &DEFAULT_ALIASES_VERSION.to_string());
                 default_map()
             }
         };
@@ -275,7 +311,7 @@ pub(super) fn save_map(map: &FxHashMap<String, String>) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        return std::fs::write(path, to_pgp(map));
+        std::fs::write(path, to_pgp(map))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -292,25 +328,146 @@ pub(super) fn save_map(map: &FxHashMap<String, String>) -> std::io::Result<()> {
     }
 }
 
+/// Workbook rows (alias, command) as PGP lines; Export's header row is left out.
+fn alias_rows_as_pgp(rows: &[Vec<String>]) -> String {
+    let header = |cell: &str, english: &str, local: &str| {
+        cell.eq_ignore_ascii_case(english) || cell == local
+    };
+    let (alias, command) = (crate::t!("Alias"), crate::t!("Command"));
+    let mut text = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        let cell = |k: usize| row.get(k).map_or("", |c| c.trim());
+        if i == 0 && header(cell(0), "Alias", &alias) && header(cell(1), "Command", &command) {
+            continue;
+        }
+        text.push_str(&format!("{},*{}\n", cell(0), cell(1)));
+    }
+    text
+}
+
 impl OpenCADStudio {
+    /// Merge into the working buffer only. Apply persists; closing can discard.
+    pub(super) fn import_alias_pgp(&mut self, bytes: &[u8]) {
+        // A workbook is the two columns Export writes (#3444): read its rows
+        // as PGP lines so they pass the same checks.
+        let text = if bytes.starts_with(b"PK\x03\x04") {
+            match crate::app::annotation_data::workbook_first_sheet_rows(bytes) {
+                Ok(rows) => alias_rows_as_pgp(&rows),
+                Err(error) => {
+                    self.command_line.push_error(&format!("PGP: {error}"));
+                    return;
+                }
+            }
+        } else {
+            pgp::decode(bytes)
+        };
+        let parsed = pgp::parse(&text);
+        let known = crate::app::commands::command_names();
+        let mut rows: FxHashMap<String, String> = self
+            .alias_editor.alias_editor_rows
+            .iter()
+            .filter(|(a, c)| !a.is_empty() && !c.is_empty())
+            .cloned()
+            .collect();
+        let mut imported = 0;
+        let mut unsupported = std::collections::BTreeSet::new();
+        for (alias, target) in parsed {
+            let command = pgp::canonical(&target);
+            if known.iter().any(|name| name.eq_ignore_ascii_case(&command)) {
+                rows.insert(alias, command);
+                imported += 1;
+            } else {
+                unsupported.insert(target);
+            }
+        }
+        if imported > 0 {
+            self.alias_editor.alias_editor_rows = rows.into_iter().collect();
+            self.alias_editor.alias_pending_add = false;
+            self.alias_editor.sort_rows();
+            self.alias_editor.alias_reset_confirm = false;
+            self.alias_editor.alias_close_confirm = false;
+        }
+        self.alias_editor.alias_import_report = if imported == 0 && unsupported.is_empty() {
+            crate::t!("PGP: no valid aliases found. The working rows were not changed.")
+                .into_owned()
+        } else {
+            crate::tf!(
+                "PGP: {} alias(es) loaded for review; {} unsupported command(s) skipped. No changes activated. Apply to save.",
+                imported,
+                unsupported.len()
+            )
+            .into_owned()
+        };
+        self.command_line.push_info(&self.alias_editor.alias_import_report);
+        // Unsupported AutoCAD/Civil 3D commands are an expected compatibility
+        // limitation, not import errors. Keep full diagnostics out of the UI.
+        log::info!("PGP import: {imported} aliases; unsupported targets: {unsupported:?}");
+    }
+
     /// Rewrite the leading command token through the alias table, leaving any
     /// arguments after the first whitespace untouched. Returns `None` when the
     /// verb is not an alias, so the caller passes the original string through
     /// unchanged. Keyed uppercase so lowercase aliases from scripts/plugins
     /// (which bypass the command line's verb-uppercasing) still resolve.
     pub(super) fn resolve_alias(&self, cmd: &str) -> Option<String> {
-        if self.command_aliases.is_empty() {
-            return None;
-        }
         let (verb, rest) = match cmd.split_once(char::is_whitespace) {
             Some((v, r)) => (v, Some(r)),
             None => (cmd, None),
         };
-        let canon = self.command_aliases.get(&verb.to_uppercase())?;
+        let upper = verb.to_uppercase();
+        let canon = match self.command_aliases.get(&upper) {
+            Some(canon) => canon.clone(),
+            // Localized command names (LINEA, CIRCULO, -CAPA…) type straight in,
+            // keeping any `_` / `.` prefix for the dispatch below.
+            None => {
+                let name = upper.trim_start_matches(['_', '.']);
+                let prefix = &upper[..upper.len() - name.len()];
+                let mut english = pgp::canonical(name);
+                if english == name {
+                    // `_` asks for the English command by name: no Polish there.
+                    if prefix.contains('_') {
+                        return None;
+                    }
+                    english = self.polish_command(name)?.to_string();
+                }
+                format!("{prefix}{english}")
+            }
+        };
         Some(match rest {
             Some(r) => format!("{canon} {r}"),
-            None => canon.clone(),
+            None => canon,
         })
+    }
+
+    /// The command a Polish name (LINIA, ROZCIĄGNIJ, or a prefix only one
+    /// command shares, such as ROZC) stands for, while the interface is in
+    /// Polish. A name that is already a command of its own, built in or a
+    /// plugin's, stays that command.
+    fn polish_command(&self, name: &str) -> Option<&'static str> {
+        let polish = crate::i18n::loader()
+            .current_languages()
+            .first()
+            .is_some_and(|language| language.language.as_str() == "pl");
+        self.polish_command_for(name, polish)
+    }
+
+    fn polish_command_for(&self, name: &str, polish: bool) -> Option<&'static str> {
+        if !polish || self.is_command_name(name) {
+            return None;
+        }
+        crate::command::aliases::polish::command(name)
+    }
+
+    /// Whether `name` is a command in its own right, built in or a plugin's.
+    fn is_command_name(&self, name: &str) -> bool {
+        let bare = name.trim_start_matches('-');
+        crate::app::commands::command_names()
+            .iter()
+            .copied()
+            .chain(self.command_line.dynamic_commands.iter().map(String::as_str))
+            .any(|command| {
+                command.eq_ignore_ascii_case(name) || command.eq_ignore_ascii_case(bare)
+            })
     }
 
     /// Replace the alias table (from the editor), persist it, and mirror it into
@@ -326,15 +483,10 @@ impl OpenCADStudio {
     /// the editor open so the user can keep editing.
     pub(super) fn apply_alias_editor_rows(&mut self) {
         let map: FxHashMap<String, String> = self
-            .alias_editor_rows
+            .alias_editor.alias_editor_rows
             .iter()
             .filter(|(a, c)| !a.trim().is_empty() && !c.trim().is_empty())
-            .map(|(a, c)| {
-                (
-                    a.trim().to_uppercase(),
-                    c.trim().to_uppercase(),
-                )
-            })
+            .map(|(a, c)| (a.trim().to_uppercase(), c.trim().to_uppercase()))
             .collect();
         self.set_command_aliases(map);
     }
@@ -343,15 +495,15 @@ impl OpenCADStudio {
     /// duplicates. Shared by Apply and Apply-and-Exit. Mirrors
     /// `finish_shortcut_editor`.
     pub(super) fn finish_alias_editor(&mut self) {
-        if self.alias_pending_add && !self.alias_editor_rows.is_empty() {
-            self.alias_editor_rows.remove(0);
-            self.alias_pending_add = false;
+        if self.alias_editor.alias_pending_add && !self.alias_editor.alias_editor_rows.is_empty() {
+            self.alias_editor.alias_editor_rows.remove(0);
+            self.alias_editor.alias_pending_add = false;
             self.command_line
                 .push_error(crate::tf!("Incomplete alias row discarded.").as_ref());
         }
         let mut seen = rustc_hash::FxHashSet::default();
         let mut duplicates = Vec::new();
-        for (alias, _) in &self.alias_editor_rows {
+        for (alias, _) in &self.alias_editor.alias_editor_rows {
             let alias = alias.trim().to_uppercase();
             if alias.is_empty() {
                 continue;
@@ -370,16 +522,15 @@ impl OpenCADStudio {
             );
         }
         self.apply_alias_editor_rows();
-        self.command_line.push_info(
-            crate::tf!("{} alias(es) applied.", self.command_aliases.len()).as_ref(),
-        );
+        self.command_line
+            .push_info(crate::tf!("{} alias(es) applied.", self.command_aliases.len()).as_ref());
     }
 
     /// Reset the working rows and live table to the shipped defaults.
     pub(super) fn reset_aliases_to_defaults(&mut self) {
-        self.alias_editor_rows = default_alias_rows();
-        self.alias_pending_add = false;
-        self.alias_reset_confirm = false;
+        self.alias_editor.alias_editor_rows = default_alias_rows();
+        self.alias_editor.alias_pending_add = false;
+        self.alias_editor.alias_reset_confirm = false;
         self.apply_alias_editor_rows();
     }
 
@@ -387,7 +538,7 @@ impl OpenCADStudio {
     /// has un-applied changes a close would discard.
     pub(super) fn alias_editor_dirty(&self) -> bool {
         let rows: FxHashMap<String, String> = self
-            .alias_editor_rows
+            .alias_editor.alias_editor_rows
             .iter()
             .filter_map(|(alias, command)| {
                 let alias = alias.trim().to_uppercase();
@@ -402,12 +553,12 @@ impl OpenCADStudio {
     /// and a command; it then becomes a regular row. Called by the draft
     /// row's check button — typing alone never finishes it.
     pub(super) fn finish_pending_alias_add(&mut self) {
-        if !self.alias_pending_add {
+        if !self.alias_editor.alias_pending_add {
             return;
         }
-        if let Some((alias, command)) = self.alias_editor_rows.first() {
+        if let Some((alias, command)) = self.alias_editor.alias_editor_rows.first() {
             if !alias.trim().is_empty() && !command.trim().is_empty() {
-                self.alias_pending_add = false;
+                self.alias_editor.alias_pending_add = false;
             }
         }
     }
@@ -416,6 +567,77 @@ impl OpenCADStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_merges_supported_aliases_without_activating_them() {
+        let mut app = OpenCADStudio::new_for_test();
+        let original = app.command_aliases.clone();
+        app.alias_editor.alias_editor_rows = vec![("KEEP".into(), "LINE".into()), ("E".into(), "ERASE".into())];
+        app.import_alias_pgp(
+            concat!(
+                "E,*BORRA\n",
+                "E,*EMPALME\n",
+                "SQ,*SCP\n",
+                "CIVIL,*AECCUNSUPPORTED\n",
+                "NOTEPAD,START NOTEPAD,1,,\n",
+            )
+            .as_bytes(),
+        );
+        assert!(app
+            .alias_editor.alias_editor_rows
+            .contains(&("E".into(), "FILLET".into())));
+        assert!(app.alias_editor.alias_editor_rows.contains(&("SQ".into(), "UCS".into())));
+        assert!(app
+            .alias_editor.alias_editor_rows
+            .contains(&("KEEP".into(), "LINE".into())));
+        assert!(!app
+            .alias_editor.alias_editor_rows
+            .iter()
+            .any(|(a, _)| a == "CIVIL" || a == "NOTEPAD"));
+        assert_eq!(
+            app.command_aliases, original,
+            "import must not activate or persist aliases"
+        );
+        let staged = app.alias_editor.alias_editor_rows.clone();
+        app.import_alias_pgp(b"; no aliases\n");
+        assert_eq!(app.alias_editor.alias_editor_rows, staged);
+    }
+
+    /// Polish names resolve only in Polish, and never over a command's own
+    /// name, a plugin's included.
+    #[test]
+    fn polish_names_resolve_only_in_polish_and_never_over_a_command() {
+        let mut app = OpenCADStudio::new_for_test();
+        assert_eq!(app.polish_command_for("ROZC", true), Some("STRETCH"));
+        assert_eq!(app.polish_command_for("LINIA", true), Some("LINE"));
+        assert_eq!(app.polish_command_for("ROZC", false), None);
+        assert_eq!(app.polish_command_for("LINE", true), None);
+        app.command_line.dynamic_commands.push("ODSUN".into());
+        assert_eq!(app.polish_command_for("ODSUN", true), None);
+        assert_eq!(app.polish_command_for("ODSUŃ", true), Some("OFFSET"));
+    }
+
+    /// Every Polish name stands for a command this application has.
+    #[test]
+    fn every_polish_name_stands_for_a_command() {
+        let app = OpenCADStudio::new_for_test();
+        let unknown: Vec<String> = crate::command::aliases::polish::NAMES
+            .iter()
+            .filter(|(_, command)| !app.is_command_name(command))
+            .map(|(name, command)| format!("{name} → {command}"))
+            .collect();
+        assert!(unknown.is_empty(), "not commands: {unknown:?}");
+        // Typed in English, no command is read as a Polish abbreviation of
+        // another one.
+        let taken: Vec<String> = crate::command::aliases::polish::NAMES
+            .iter()
+            .filter_map(|(_, command)| {
+                let read = crate::command::aliases::polish::command(command)?;
+                (read != *command).then(|| format!("{command} → {read}"))
+            })
+            .collect();
+        assert!(taken.is_empty(), "English names read as Polish: {taken:?}");
+    }
 
     fn map(pairs: &[(&str, &str)]) -> FxHashMap<String, String> {
         pairs

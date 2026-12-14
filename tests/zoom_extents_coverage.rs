@@ -8,10 +8,10 @@
 //! nothing for the model-space walk to read.
 #![cfg(not(target_arch = "wasm32"))]
 
-use codec::entities::hatch::{BoundaryEdge, BoundaryPath, LineEdge};
-use codec::entities::{Hatch, Line};
-use codec::types::{Vector2, Vector3};
-use codec::EntityType;
+use document::entities::hatch::{BoundaryEdge, BoundaryPath, LineEdge};
+use document::entities::{Hatch, Line};
+use document::types::{Vector2, Vector3};
+use document::EntityType;
 use OpenCADStudio::scene::Scene;
 
 fn add_line(scene: &mut Scene, x1: f64, y1: f64, x2: f64, y2: f64) {
@@ -59,7 +59,7 @@ fn fit_all_reaches_an_entity_parked_far_from_the_rest() {
     // The fit centres on the extents box, so the target alone says whether the
     // remote line counted: dropping it leaves the camera on the cluster at
     // about (5.5, 5) instead of halfway out to (25005, 25005).
-    let cam = scene.camera.borrow();
+    let cam = scene.view_state.camera.borrow();
     assert!(
         (cam.target.x - 25_005.0).abs() < 50.0 && (cam.target.y - 25_005.0).abs() < 50.0,
         "the fit must span cluster and remote line, target = {:?}",
@@ -75,13 +75,15 @@ fn fit_all_reaches_an_entity_parked_far_from_the_rest() {
 #[test]
 fn fit_all_frames_a_hatch_only_drawing() {
     let mut scene = Scene::new();
-    scene.add_entity(EntityType::Hatch(square_hatch(100.0, 200.0, 40.0)));
+    scene.add_entity(EntityType::Hatch(Box::new(square_hatch(
+        100.0, 200.0, 40.0,
+    ))));
 
     scene.fit_all();
 
     // Nothing else is in the drawing, so without the fill the camera never
     // moves and stays on the origin.
-    let cam = scene.camera.borrow();
+    let cam = scene.view_state.camera.borrow();
     assert!(
         (cam.target.x - 120.0).abs() < 1.0 && (cam.target.y - 220.0).abs() < 1.0,
         "a hatch is geometry: ZOOM EXTENTS must centre on it, target = {:?}",
@@ -103,13 +105,15 @@ fn fit_all_keeps_a_hatch_outside_the_wires_in_view() {
     }
     // The fill is the outermost thing in the drawing; the wires alone would
     // frame a 12 x 10 strip and leave it off screen.
-    scene.add_entity(EntityType::Hatch(square_hatch(500.0, 500.0, 50.0)));
+    scene.add_entity(EntityType::Hatch(Box::new(square_hatch(
+        500.0, 500.0, 50.0,
+    ))));
 
     scene.fit_all();
 
     // Wires alone centre near (5.5, 5); including the fill pulls the centre
     // out to about (275, 275).
-    let cam = scene.camera.borrow();
+    let cam = scene.view_state.camera.borrow();
     assert!(
         cam.target.x > 200.0 && cam.target.y > 200.0,
         "the fill must widen the fit past the wires, target = {:?}",

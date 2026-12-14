@@ -16,17 +16,12 @@ const DEFAULT_NOTIFY_RATE_LIMIT: f64 = 1000.0;
 /// Minimum interval between verbose drop logs to avoid spam.
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
-macro_rules! vlog {
-    ($($arg:tt)*) => {{
-        if crate::process::verbose() {
-            eprintln!($($arg)*);
-        }
-    }};
-}
-
 /// A frame delivered from the V4 reader thread to the host main thread.
 pub enum HostIncoming {
-    Response { id: u64, payload: crate::ipc::protocol::HostResponse },
+    Response {
+        id: u64,
+        payload: crate::ipc::protocol::HostResponse,
+    },
     Request {
         id: u64,
         tab_id: Option<u64>,
@@ -75,10 +70,36 @@ pub fn default_notify_rate_limit() -> f64 {
         .unwrap_or(DEFAULT_NOTIFY_RATE_LIMIT)
 }
 
+/// Called by the reader thread while a dispatch runs without the host
+/// waiting for it (#3650): the host then serves what arrived.
+pub type DispatchWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// State shared between the host main thread and the V4 reader thread.
 pub struct V4HostShared {
     pub writer: Mutex<Option<Stream>>,
     pub alive: AtomicBool,
+    /// Set while a dispatch runs without the host waiting for it: woken after
+    /// every frame from the plugin and when the connection ends.
+    pub waker: Mutex<Option<DispatchWaker>>,
+}
+
+impl V4HostShared {
+    pub fn new(writer: Stream) -> Self {
+        Self {
+            writer: Mutex::new(Some(writer)),
+            alive: AtomicBool::new(true),
+            waker: Mutex::new(None),
+        }
+    }
+
+    /// Mark background work and wake a waiting detached dispatch, if any.
+    pub fn wake(&self) {
+        crate::process::note_background_work();
+        let waker = self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
 }
 
 /// Run the host-side V4 reader thread until the socket closes or a fatal error
@@ -87,7 +108,7 @@ pub struct V4HostShared {
 pub fn run_host_reader_thread(
     mut reader: Stream,
     shared: Arc<V4HostShared>,
-    incoming: mpsc::Sender<HostIncoming>,
+    incoming: mpsc::SyncSender<HostIncoming>,
     handler: Arc<dyn Fn(Option<u64>, PluginNotification) + Send + Sync>,
     mut rate_limiter: RateLimiter,
 ) {
@@ -102,12 +123,14 @@ pub fn run_host_reader_thread(
                     {
                         break;
                     }
+                    shared.wake();
                 }
                 Ok(PluginToHostV4::Notification(envelope)) => {
                     if rate_limiter.allow() {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             (handler)(envelope.command_id, envelope.payload)
                         }));
+                        shared.wake();
                     } else {
                         let now = Instant::now();
                         let should_log = last_drop_log
@@ -136,6 +159,7 @@ pub fn run_host_reader_thread(
                     {
                         break;
                     }
+                    shared.wake();
                 }
                 Err(TransportError::Disconnected) => {
                     // Peer closed the connection; this is the normal shutdown
@@ -143,13 +167,17 @@ pub fn run_host_reader_thread(
                     break;
                 }
                 Err(e) => {
-                    vlog!("[plugin] V4 host reader error: {e}");
+                    // Always logged: the break marks the connection dead
+                    // while the runner may still run, and this line is the
+                    // only record of why.
+                    eprintln!("[plugin] V4 host reader error: {e}");
                     break;
                 }
             }
         }
     }));
     shared.alive.store(false, Ordering::SeqCst);
+    shared.wake();
 }
 
 #[cfg(all(test, feature = "host"))]

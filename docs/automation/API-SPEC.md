@@ -23,7 +23,7 @@ repeating either.
 | **Session** | One running editor process. Owns a session id, an event cursor and 1…N open documents. |
 | **Document** | One drawing (a tab). Identified by a stable `document_id`. Exactly one document is **active** at a time. |
 | **Handle** | Identity of every database object — a hexadecimal string (e.g. `"2A"`). Handles are stable across save/open and are the key for all read, edit, erase and clone operations. |
-| **Operation** | One atomic, undoable step. Validated in full before anything commits; a rejected request changes nothing. |
+| **Operation** | One atomic step. Data mutations are undoable unless identified as view state; reads are passive. A rejected request changes nothing. |
 | **Envelope** | The mutation wrapper: `"protocol":1`, a caller-generated `request_id`, and the `document_id` under edit. |
 | **Pick** | A human-in-the-loop operation (`user_select`, `getpoint`, §6.12): the operation stays pending while a *person* answers at the screen. |
 
@@ -37,9 +37,10 @@ Design rules, in priority order:
    `revision`/`geometry_revision` when you hold them) back on mutations. A
    refusal whose code is in the retryable set (§5.2) means "your snapshot is
    behind": refresh state and retry once with a *new* `request_id`.
-3. **Atomicity** — every operation is all-or-nothing and produces exactly one
-   undo step. Multi-step transactions are the client's `batch` op or a
-   sequence of ops against a held `revision`.
+3. **Atomicity** — every mutation is all-or-nothing. Document-data mutations
+   produce exactly one undo step; exceptions such as `layout_activate` only
+   change non-undoable view state. Multi-step transactions are the client's
+   `batch` op or a sequence of ops against a held `revision`.
 4. **Geometry stays in the engine** — measure, containment, intersection and
    ranking are computed by the built-in geometry kernel; clients never
    reimplement them.
@@ -55,7 +56,7 @@ Design rules, in priority order:
 | Distances, sizes | drawing units (millimetres only where a field is explicitly paper-space, e.g. `paper_width`) |
 | Colors | integer index `1–255` (`1` red … `7` white), `256` by-layer, `0` by-block; true color accepted where noted |
 | Handles | hexadecimal strings, case-insensitive, no `0x` prefix required |
-| Names | layer / block / style names are case-insensitively unique; `*`-prefixed names are reserved |
+| Names | layer / block / style / layout names are case-insensitively unique; `*`-prefixed names are reserved |
 | Booleans | JSON `true`/`false` |
 | Templates | a `*.dwt` file is written and read as DWG bytes — same container, template extension |
 | Paper sizes | catalog names, e.g. `"ISO_A4_(210.00_x_297.00_MM)"` (canonical name is echoed back in results) |
@@ -86,11 +87,14 @@ the machine, so the port alone is no credential.
 |---|---|
 | `200` | Success (read or update) |
 | `201` | A resource was created (document, entities, block, group, selection set, layout) |
-| `400` | Validation failure — the body keeps the symbolic `code` and message |
+| `400` | Validation failure, malformed `Content-Length`, or invalid UTF-8 percent-encoding — the body keeps the symbolic `code` and message |
 | `401` | Missing or wrong bearer token (`code:"unauthorized"`) |
-| `404` | Unknown route or unknown handle (`code:"entity_absent"`) |
+| `404` | Unknown route, unknown handle (`code:"entity_absent"`), or unknown layout (`code:"layout_missing"`) |
 | `409` | State conflict (`stale_state`, `document_not_active`) or GUI required (`gui_required`) |
-| `503` | Dispatcher busy |
+| `413` | Request body exceeds `MAX_BODY` (`16 MiB`) |
+| `431` | Request line or headers exceed size/count bounds |
+| `501` | Unsupported HTTP framing (`Transfer-Encoding`) |
+| `503` | Dispatcher busy, or four interactive requests (`getpoint`, `user_select`, `plot`, `open`, `save`, `capture`) already waiting |
 
 The REST layer generates `request_id`s and caches the active `document_id`
 server-side, retrying once on retryable refusals — plain HTTP clients do not
@@ -144,18 +148,94 @@ envelope; mutations use the envelope of §1).
 
 ### 3.4 TCP (`--serve --port N`)
 
-The same JSONL protocol as §3.3 over `127.0.0.1:<N>`, one client at a time.
+The same JSONL protocol as §3.3 over `127.0.0.1:<N>`, accepting up to 8
+concurrent connections (15 s idle/read deadline per connection; operations
+still execute sequentially on the session).
 Every request line carries `"token":"<token>"` (the §3.1 token); a line
 without it is answered `{"ok":false,"code":"unauthorized"}` and the
 connection is closed.
 
 ### 3.5 AI-tool session (`--mcp`)
 
-Exposes four tools — `ocs_sessions`, `ocs_read`, `ocs_execute`, `ocs_capture`
-— with JSON-Schema validated arguments (`ocs_execute` alone accepts all 36
-mutation operations, §6). Session discovery and capability advertisement
-follow the same protocol-1 semantics. Set-up instructions: see the MCP section
-of [`README.md`](README.md).
+Exposes 20 tools with JSON-Schema described arguments. Four are general-purpose
+facades: `ocs_sessions`, `ocs_read`, `ocs_execute` (all 57 mutation operations,
+§6), and `ocs_capture`. Sixteen are intent tools over the same operation paths:
+`ocs_inspect`, `ocs_query`, `ocs_find_text`, `ocs_audit`, `ocs_commands`,
+`ocs_measure`, `ocs_render`, `ocs_run`, `ocs_new`, `ocs_open`, `ocs_save`,
+`ocs_save_verified`, `ocs_select`, `ocs_cancel`, `ocs_undo`, and `ocs_redo`.
+
+Intent tools expose operation arguments directly. `ocs_session_id` is optional
+when exactly one session is available and required to disambiguate several.
+Execute intents make `request_id` optional but pass through a caller-supplied
+value; reuse that value with the identical request for a safe retry. Generated
+IDs do not make autonomous retries safe. `ocs_run` maps `command` to the
+operation's `cmd`. `ocs_render` reuses capture behavior with `view: "extents"`
+as its default. Session discovery, idempotency, validation, task behavior, and
+capability advertisement remain identical to the facade path. Set-up
+instructions: see the MCP section of [`README.md`](README.md).
+
+### 3.6 AI-tool session over HTTP (`--mcp --http [HOST:]PORT`)
+
+The §3.5 server over streamable HTTP (MCP 2025-06-18). Each `POST /mcp` carries
+one JSON-RPC message as `application/json` and is answered with one JSON-RPC
+message (`200`), or `202` with no body for a notification, a client's response,
+or a request withdrawn by `notifications/cancelled`. A `GET /mcp` with
+`Accept: text/event-stream` opens the server-to-client stream: queued
+notifications (task progress, log lines) arrive as SSE `message` frames with
+per-session event ids, retained in a bounded history (256 per session) so a
+reconnect with `Last-Event-ID` replays what it missed. Messages are handled one
+at a time in arrival order by the same loop as stdio; one process is one MCP
+session.
+
+| Rule | Answer |
+|---|---|
+| A bare `PORT` (or host `localhost`) listens on `127.0.0.1`. Another address needs `OCS_MCP_TOKEN` of at least 32 characters. | The server does not start (exit code 2). |
+| `Host` must be exactly one of `localhost`, `127.0.0.1`, `::1`, the listen address (not `0.0.0.0`/`::`) or a name in `OCS_MCP_HOSTS` (comma-separated). | `403` |
+| An `Origin` header must name an origin in `OCS_MCP_ORIGINS` (comma-separated). | `403` |
+| When `OCS_MCP_TOKEN` is set, on any address: exactly one `Authorization: Bearer <token>`, compared in constant time. `OCS_MCP_TOKEN_FILE` names a file holding the token instead (takes precedence), re-read on mtime change so the secret rotates without a restart. | `401` with `WWW-Authenticate: Bearer` |
+| Method `POST` (or `GET` with `Accept: text/event-stream` for the event stream); path `/mcp` (or `/`). | `405` with `Allow: POST`; `404` |
+| `Content-Type: application/json`; one `Content-Length`, no chunked body, at most 16 MiB. | `415`; `411`; `413` |
+| The body is JSON. | `400` with a JSON-RPC parse error (`-32700`) |
+
+The checks run in this order, so a client that has not passed Host, Origin and
+token learns nothing else; only a request that cannot be read at all (a bad
+request line, header or `Content-Length`) gets `400` or `431` before them. At most 8 connections are served at once. The
+request line and headers must arrive within 5 s (each line at most 8 KiB, all
+of them at most 64 KiB, else `431`), and the body within 15 s; a connection
+that misses a deadline is closed.
+
+### 3.7 Managed mode (`OPENAEC_BEHEERD=1`)
+
+With `OPENAEC_BEHEERD=1`, the §3.5/§3.6 server keeps every file an agent names
+inside the work folder `OPENAEC_MAP`. The adapter checks each `ocs_read` and
+`ocs_execute` request (intent tools included) and each `batch` step before it
+reaches the editor; a refused step fails with code `managed_mode`.
+
+- A file field is confined: its real path, after symbolic links, must lie in
+  the work folder, and the request carries that real path on. A new file is
+  judged by its longest existing parent, with no `..` in the rest; a relative
+  path is relative to the work folder. The work folder may hold no symbolic
+  link and no file with several hard links. Without a usable `OPENAEC_MAP`,
+  no file is allowed.
+- Execute requests may carry only their operation's declared parameters and
+  the envelope fields; `client_id` is set to the adapter's own.
+- Per operation: file fields of `new`, `open`, `embed_image`, `dgn_import`,
+  `xref_set_path`, `save_verified`, `wblock`, `block_import`, `plot`, `save`
+  (also the drawing's own file when `save` has no `path`), `batch`
+  (`steps_file`) and `takeoff` (`output_path`) are confined; a `plot_style`
+  with a folder is confined; `xref_reload`/`xref_bind` need the reference
+  found inside the work folder in the active drawing; record fields whose name
+  names a file are refused in `property`, `set_properties`, `entities_create`
+  and `records_create`, and so are `entities_file` and `records_file`;
+  `action` and `node_graph` accept a fixed list; `click`, `pointer`, `key`,
+  `script_run`, `plugin_reload` and the bare `capture` read are refused.
+- Typed commands (`run`, `start`, `command`): one command per call, either a host command
+  that uses no file or a command in a loaded plugin's declared
+  `command_prefixes` namespace (a prefix ending in `_`). The plugin confines
+  its own file arguments. `run` is sent with `"chain": false` (§6.10).
+
+The operator guide, with the list of host commands, actions and what managed
+mode does not cover, is in [`README.md`](README.md) (Managed mode).
 
 ---
 
@@ -172,6 +252,7 @@ client needs to act:
 | `hand_seed` | The drawing's handle seed, hex — a monotonically advancing per-file object counter |
 | `documents[]` | Every open document: `id`, `title`, `path`, `dirty`, `revision` |
 | `selection[]` | Handles currently selected, in pick order |
+| `block_editor` | The definition open in the block editor, `{name, handle}`, or `null` — while set, created geometry joins that definition |
 | `command` | An interactive command's state, when one is running: `accepts[]`, `options[]`, `input_example` |
 | `operation` | The `request_id` of the operation currently pending, when one is |
 | `capabilities` | Feature list (also available as the dedicated `capabilities` read) |
@@ -203,21 +284,21 @@ and stable; branch on it, not on message text.
 
 | Code | Meaning | Retryable |
 |---|---|---|
-| `stale_state`, `session_changed` | The caller's snapshot is behind | yes — refresh `state`, retry once with a new `request_id` |
+| `stale_state`, `session_changed` | The caller's snapshot is behind | yes — nothing ran, so refresh `state` and retry once; the same `request_id` is safe. Do not echo `camera_revision` on edits |
 | `document_required`, `document_not_active`, `document_closed` | Envelope addressing problem | yes (refresh state) |
 | `document_dirty` | Closing would lose unsaved changes | no — resend with `"discard":true` to confirm |
 | `entity_absent` | A listed handle does not exist (the message names them) | refresh and re-read |
-| `command_busy` | An interactive command is active | finish or `cancel` first |
+| `command_busy` | An interactive command is active; the reply names it (`command`, `document_id`) and the client holding it (`owner_client_id`, null when the user holds it) | finish or `cancel` first |
 | `gui_required` | Operation needs the editor window (`view_focus`, and the picks of §6.12 over headless transports) | headless sessions only |
 | `busy` | Async work still running | poll `operation` |
 | `interactive_pending` | Another person-pick (§6.12) is already waiting for the user | wait for it, or retract it with `cancel` |
 | `user_input_busy` | The person is mid-command or in a dialog; their keystrokes own Enter/Esc | wait, then retry |
 | `invalid_detail` | `user_select` `detail` outside `summary`/`geometry`/`full` | no |
 | `selection_changed` | Precondition `selection[]` no longer matches | re-read and confirm |
-| `name_required`, `entities_required`, `selection_required`, `app_required`, `path_required`, `handles_required`, `block_required` | Missing mandatory field | no |
-| `unknown_entity_type`, `invalid_radius`, `invalid_vertices`, `invalid_point`, `invalid_text`, `invalid_scale`, `invalid_paper`, `invalid_handle`, `invalid_xdata`, `invalid_sysvar_value` | Validation failures — nothing commits | no |
+| `name_required`, `window_required`, `entities_required`, `selection_required`, `app_required`, `path_required`, `handles_required`, `block_required` | Missing mandatory field | no |
+| `unknown_entity_type`, `invalid_radius`, `invalid_vertices`, `invalid_point`, `invalid_text`, `invalid_scale`, `invalid_paper`, `invalid_handle`, `invalid_xdata`, `invalid_sysvar_value`, `invalid_layout_name`, `invalid_orientation`, `invalid_area`, `invalid_offset`, `invalid_window` | Validation failures — nothing commits | no |
 | `unknown_sysvar` | Variable outside the registry (§6.7) | no |
-| `layout_exists`, `layout_missing`, `layer_failed`, `block_failed`, `block_missing`, `block_protected`, `selection_set_missing`, `template_missing`, `template_failed`, `save_failed` | Domain refusals, self-explanatory | no |
+| `layout_exists`, `layout_missing`, `layout_protected`, `layout_name_unchanged`, `layer_failed`, `block_failed`, `block_missing`, `block_protected`, `block_cycle`, `selection_set_missing`, `template_missing`, `template_failed`, `save_failed` | Domain refusals, self-explanatory | no |
 
 Unknown routes answer `code:"unknown_route"` (HTTP 404). A timed-out parked
 request answers `code:"response_timeout"`.
@@ -227,9 +308,11 @@ request answers `code:"response_timeout"`.
 ## 6. Operations reference
 
 Every mutation below is an envelope op (§1). Reads (`query`, `records`,
-`layers`, `header`, `xdata_get`, `capabilities`, …) need no envelope. All 36
-mutations are listed in the `capabilities` advertisement and in the MCP
-schema; the REST passthrough accepts any of them at `POST /api/v1/{op}`.
+`layers`, `layouts`, `xrefs`, `page_setup_get`, `header`, `xdata_get`,
+`capabilities`, …) need no envelope and are passive. All 57 mutations are
+listed in the MCP schema; `capabilities` advertises feature availability,
+including the layout and xref operations. The REST passthrough accepts every
+mutation at `POST /api/v1/{op}`.
 
 ### 6.1 Documents, session, lifecycle
 
@@ -251,20 +334,26 @@ REST: `POST /documents` (`{}` → fresh document, `{"template":…}`, `{"path":�
 `{"entities":[{…},…]}` — a batch of typed definitions, validated in full
 before anything commits; one undo step; missing layers are auto-created and
 reported in `result.layers_created`. Every definition also accepts `layer`
-and `color` (index).
+and `color` (index); any other field is refused (`unknown_entity_field`).
 
 | Type | Fields |
 |---|---|
 | `Line` | `start`, `end`, optional `thickness` |
 | `Circle` | `center`, `radius` (≥ 0) |
 | `Arc` | `center`, `radius` (> 0), `start_angle_deg`, `end_angle_deg` |
+| `Spline` | `control_points` (more than `degree`) or `fit_points` (≥ 2), optional `degree` (1–10, default 3), `knots` (control points + degree + 1, non-decreasing), `weights` (one positive value per control point), `closed`, `periodic`, `rational`, `planar`, `linear` |
 | `LwPolyline` | `vertices` (≥ 2), `closed`, optional `constant_width` |
 | `Point` | `location` |
 | `Text` | `value`, `position`, optional `height` (default 2.5), `rotation_deg`, `style` |
-| `MText` | `value`, `position`, optional `height`, `width`, `rotation_deg` |
-| `Insert` | `block` (must exist), `position`, optional `scale` (number or `[x,y,z]`, nonzero), `rotation_deg` |
+| `MText` | `value`, `position`, optional `height`, `width`, `rotation_deg`, `style` |
+| `Insert` | `block` (must exist), `position`, optional `scale` (number or `[x,y,z]`, nonzero), `rotation_deg`, `attributes` (`{"TAG":"value"}`; tags are case-insensitive, the ones left out keep their default; unknown or constant tags are refused) |
 | `Solid` | `corners` (3 or 4 `[x,y,z]`) |
 | `Hatch` | `boundary` (≥ 3 points, closed), `solid`, or `pattern` (catalog name, default `ANSI31`), `pattern_scale`, `pattern_angle_deg` |
+
+While `state.block_editor` names a definition, the whole batch is authored
+inside it, on the editor's own undo stack, exactly like `run`; an `Insert`
+that would nest the open definition inside itself is refused
+(`block_cycle`) before anything commits.
 
 Result: `{"handles":[…],"created":N,"layers_created":[…]}` → HTTP 201.
 
@@ -272,9 +361,35 @@ Result: `{"handles":[…],"created":N,"layers_created":[…]}` → HTTP 201.
 
 | Op | Fields | Notes |
 |---|---|---|
-| `entities_delete` | `handles` | Every handle must exist; nothing is erased otherwise (`entity_absent` names them) |
+| `entities_set` | `handles` plus any of `layer`, `color`, `linetype`, `linetype_scale`, `invisible`, optional `label` | One validated flat patch and one undo step for all unique handles. Existing case-insensitive layer/linetype names; colors are ByLayer/ByBlock, ACI 0..256, `{Index:N}`, `{Rgb:{r,g,b}}` or `{rgb:[r,g,b]}`. Result `{requested,written,unchanged}`; no-op writes create no history. Unknown fields, missing/locked/non-native targets and invalid values are atomic refusals. |
+| `entities_delete` | `handles` | Every handle must exist; nothing is erased otherwise (`entity_absent` names them). Result `erased` (objects gone) and `skipped` (`handle`, `reason`: `locked`, `not_editable`, `sheet_viewport`) |
 | `entities_transform` | `handles`, `action`, per-action params | `move`/`copy`: `vector:[dx,dy(,dz)]` (copy returns new handles in `result.created`); `rotate`: `center`, `angle_deg`; `scale`: `center`, `factor` (≠ 0); `mirror`: `axis:[[x1,y1],[x2,y2]]`, optional `copy:true`; `array`: `rows`, `columns`, `row_spacing`, `column_spacing` |
-| `entities_copy_to` | `handles`, `document_id` (target) | Cross-document clone; referenced layer definitions travel along; result `created[]` + `count` |
+| `entities_copy_to` | `handles`, `document_id` (target) | Cross-document clone; the dependencies the interactive copy carries travel along (layers, linetypes, styles, and the block definitions the source holds for the copied references); result `created[]` + `count` |
+
+### 6.3a Node graph — `node_graph`
+
+`{"op":"node_graph","action":…}` drives the active drawing's node graph; every
+action answers with the graph state (`nodes` with their `sections`, ports,
+values, `params`, `outputs` and owned `handles`; `links`; `visible`).
+
+| Action | Fields | Notes |
+|---|---|---|
+| `library` | — | Node types: `objects` (drawing object nodes; `creates:false` for `Object`, which takes any linked object) and `operations` (`type`, `category`, `inputs`, `outputs`) |
+| `state` | — | Default action |
+| `show` / `hide` | — | Panel visibility |
+| `add` | `type`, optional `kind` (`object`/`operation`, needed when a name is both, e.g. `Point`), optional `position:[x,y]` | `result.node` is the new id |
+| `remove` | `node` | Erases the entities an object node made |
+| `connect` | `from:{node,field}`, `to:{node,field}` | `graph_cycle` when it would close a loop; `unknown_port` when a side has no such port |
+| `disconnect` | `to:{node,field}` | |
+| `set` | `node`, `field`, `value` | An input's own value. On object nodes it is written to the entity on every evaluation |
+| `toggle` | `node`, `field` | Folds a section (title or its `section:` port) or a coordinate group |
+| `clear` / `run` | — | Clear starts an empty graph; run re-evaluates |
+| `save` / `load` | `path` | `.ocg` file |
+
+Object node ports: each Properties row by its field, each coordinate group
+(`start_x|start_y|start_z`, a point `{x,y,z}`) and each section header
+(`section:<first field>`, an object of field values). Linking two groups or two
+section ports copies every value across.
 
 ### 6.4 Query and spatial filters — `query`
 
@@ -293,20 +408,51 @@ Parameters (all optional, combine freely — AND semantics):
 | `intersections` | `[h1,h2]` — exact intersection points of two planar curves (kernel) |
 | `where` | Property filter list over serialized entities (below) |
 
-`where` filters use JSON Pointer paths into the serialized entity
-(`"/radius"`, `"/common/layer"`) with the operators `eq`, `ne`, `lt`, `lte`,
-`gt`, `gte`, `contains`, `starts_with`, `ends_with`, `in`, `exists`,
-`not_exists`. Filters are validated up front; a bad pointer or unknown
-operator fails the query before any entity is inspected. On REST the same
-filter rides `GET /entities?where=<json-encoded>`.
+`where` filters use JSON Pointer paths into the returned entity JSON:
+`/layer` at every detail, geometry fields such as `/radius` with
+`detail:"geometry"`, and `/properties/common/color/Index` with
+`detail:"full"`. Legacy raw-property paths such as `/common/layer` remain a
+fallback. Operators are `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains`,
+`starts_with`, `ends_with`, `in`, `exists`, and `not_exists`. Filters are
+validated up front; a bad pointer or unknown operator fails the query before
+any entity is inspected. On REST the same filter rides
+`GET /entities?where=<json-encoded>`.
 
 Text entities return the raw string in `value` plus a formatting-free
 rendering in `text`; degenerate-width text bounds are widened with a
 documented estimate (height × 0.8 × character count) so region filters stay
 usable.
 
-Companion reads: `entities` (alias), `layers`, `header`, `records`
-(paged, filterable database records), `record_schema` (generated type
+Every returned entity, at every detail level including `summary`, carries
+`owner` (the owning block record's handle, uppercase hex; `0` when unowned) and
+`space` (that record's name:
+`*Model_Space` for drawing geometry, a layout's record on a sheet, a
+definition such as `*U1` for its children), so definition geometry can be
+filtered out of a drawing result. The capture's `visible_entities` /
+`annotations` records carry the same two fields.
+
+Every entity returned above `summary` detail also carries `constraints`: one
+entry per constraint the solver holds on it — `kind` (the constraint's
+canonical kind name, shared by the constraint commands and reports),
+`participants` (every distinct entity handle the constraint relates, in
+reference order), `enabled` (`false` for a constraint kept but not solved),
+`conflict` (`null`, or `Redundant` when the solver found the constraint
+already implied by the rest, `Conflicting` when removing it would let the rest
+solve without satisfying it) and `form` (`Dynamic` or `Annotational` for a
+dimensional constraint's dimension; `null` when the record is not a
+dimensional constraint's dimension — a geometric constraint, or a dimension
+that does not resolve). An
+empty array states that the entity carries no
+constraint. A `fields`
+projection that does not name `constraints` drops it, like any other property.
+The same array is on each `records` `entities` row, each `get_selection`
+entity, each `user_select` hand-over and each capture candidate, so the
+association the solver enforces is enumerable from every read surface. The
+`user_select` hand-over follows its `detail` too: `summary` leaves the array
+out.
+
+Companion reads: `entities` (alias), `layers`, `layouts`, `xrefs`, `header`,
+`records` (paged, filterable database records), `record_schema` (generated type
 registry with write rules), `properties`, `measure` (length/area/bounds),
 `xdata_get`, `get_selection` (§6.12).
 
@@ -315,21 +461,78 @@ registry with write rules), `properties`, `measure` (length/area/bounds),
 | Op | Fields | Semantics |
 |---|---|---|
 | `block_define` | `name`, `base:[x,y,z]`, `handles`, optional `insert_at`, optional `"replace":true` | The sources move into the new definition (flattened at `base` = block origin) and one `Insert` is placed at `insert_at` (default `base`), so the drawing looks unchanged. `"replace":true` drops a same-named definition — children, markers and inserts — inside the same undo step before creating the new one (idempotent re-import). Result `{"block":name,"insert":"<handle>"}`. Names are unique, `*` is reserved. |
-| `block_delete` | `name` | Removes the definition completely: child entities, block markers, every `Insert` referencing it and the table record. One undo step. Result `erased`. Unknown → `block_missing`; `*`-records → `block_protected`. |
-| `wblock` | `path`, `handles` *or* `block`; optional `"template":"<file>"` (the export inherits that file's tables/styles), optional `"normalize":true` (the export is shifted so its overall bounds minimum lands on the origin) | Writes a standalone DWG/DXF (extension decides). The source document is untouched. Result `{path, entities, normalized}`. |
+| `block_delete` | `name`, optional `"force":true` | Removes the definition completely: child entities, block markers and the table record. One undo step (`Delete block <name>`). A referenced block is refused (`block_referenced`); `"force":true` erases the referencing INSERTs in the same step and reports `result.references`. Result `erased`. Unknown → `block_missing`; layout/anonymous/xref/dynamic records → `block_protected`; open BEDIT session → `block_in_edit`; invalid/taken names → `block_invalid_name` / `block_exists`. |
+| `wblock` | `path`, `handles` *or* `block`; optional `"template":"<file>"` (the export inherits that file's tables/styles), optional `"normalize":true` (the export is shifted so its overall bounds minimum lands on the origin), optional `"overwrite":true` (an existing target is refused without it) | Writes a standalone DWG/DXF (extension decides). The source document is untouched. Result `{path, entities, normalized}`. |
 
-REST: `POST /blocks`, `DELETE /blocks/{name}`, `POST /wblock`.
+REST: `POST /blocks`, `DELETE /blocks/{name}` (add `?force=true` to erase the referencing INSERTs instead of being refused), `POST /wblock`.
 
 ### 6.6 Layouts and plotting
 
-| Op | Fields |
-|---|---|
-| `layout_create` | `name` — adds a layout with the default page setup and a sheet viewport; duplicates refused (`layout_exists`) |
-| `page_setup_set` | `layout` plus any of `paper` (catalog name), `orientation` (`portrait`/`landscape`), `fit:true` or `scale:"1:100"`, `center`, `window:[x0,y0,x1,y1]`, `plot_style`. Explicit fields win; the rest keeps the stored setup. The stored setup is what `plot` consumes by default. |
-| `plot` | `path`, `layout` (`"Model"` default, a name, or `"all"`), `area` (`"extents"` default, `"display"`, `"limits"`, `"window"` + `window:[…]`, `"layout"`), `paper`, `orientation`, `fit`/`scale`, `center`, `offset_x/offset_y`, `upside_down`, `plot_style` (CTB/STB), output toggles `transparency`, `lineweights`, `merge_lines`, `stamp`, and `"per_page":true` (with `layout:"all"` writes **one PDF per layout**, returning `result.files`) |
+| Op | Request | Result and semantics |
+|---|---|---|
+| `layouts` (read) | none | `{current,count,layouts[]}`; every entry has `name`, `handle`, `current`, `model`, `tab_order`. Includes Model and paper layouts. |
+| `layout_create` | `name` | Adds a default page setup and sheet viewport, plus the normal initial model viewport when `LAYOUTCREATEVIEWPORT` is enabled; result has `layout` and the layout-name list. Does **not** activate the new layout. |
+| `layout_rename` | `name`, `new_name` | Renames a paper layout; result has canonical `name`, `new_name`, `current`, `layouts`. One undo step. |
+| `layout_activate` | `name` | Activates Model or a paper layout; result has canonical `layout`, `current`. Non-undoable view state. |
+| `layout_delete` | `name` | Deletes a paper layout; result has canonical `deleted`, `current`, `layouts`. Deleting the current layout falls back to Model. One undo step. |
+| `page_setup_get` (read) | `layout` | Returns canonical `layout` and the stored `page_setup` fields below, including for Model. |
+| `page_setup_set` | `layout` plus optional fields below | Updates the stored setup and returns its canonical layout, paper, scale, and plot style. One undo step. |
+| `plot` | `path` (`.pdf` or `.svg`), `layout` (`"Model"` default, a name, or `"all"`), `area` (`"extents"` default, `"display"`, `"limits"`, `"window"` + `window:[…]`, `"layout"`), `paper`, `orientation`, `shade`, `fit`/`scale`, `center`, `offset_x/offset_y`, `upside_down`, `plot_style` (CTB/STB), output toggles `apply_plot_styles`, `transparency`, `lineweights`, `scale_lineweights`, `paperspace_last`, `merge_lines`, `stamp`, SVG-only `non_scaling_stroke`, `text_as_outlines` and `layer_attributes` (all default `false`; outlines replace searchable text with glyph paths, layer attributes tag each drawn item with a `data-layer` group), and `"per_page":true` (with `layout:"all"` writes **one output file per layout**, returning `result.files`) | Writes PDF or SVG synchronously with no device dialogs; result reports `{path,pages,page_sizes}` (millimetres). |
 
-Plotting writes PDF only, synchronously, with no device dialogs; result
-reports `{path, pages, page_sizes}` (millimetres).
+The `page_setup` read object contains `initialized`, `paper`,
+`paper_width_mm`, `paper_height_mm`, `rotation` (0/90/180/270 degrees),
+`orientation`, `scale:{numerator,denominator,fit}`, `center`, `plot_style`,
+`area`, `view`, `window`, `offset_x`, and `offset_y`. `window` is
+`[x0,y0,x1,y1]` for a window plot and `null` otherwise.
+
+`page_setup_set` retains its compatible request shape: `layout`, `paper`
+(catalog name), `orientation` (`portrait`/`landscape`), `fit:true` or
+`scale:"1:100"`, `center`, `offset_x`/`offset_y` (finite millimetre values),
+`area` (`extents`/`display`/`limits`/`layout`/`window`),
+`window:[x0,y0,x1,y1]`, and `plot_style`. Explicit fields win; every omitted
+field keeps its stored value, so an orientation-only update preserves paper,
+scale, offsets, area, and all other settings. Orientation is the effective sheet
+orientation: a natively landscape medium uses rotation 0 for landscape and a
+quarter turn for portrait. `area:"window"` requires a finite, positive-size
+`window`; malformed windows are rejected on every transport. Creation and
+page-setup writes include any normal first-viewport initialization in their
+undo step, so activation never creates entities. The stored setup is what `plot`
+consumes when its own fields are absent.
+
+Names resolve case-insensitively and every response returns canonical spelling.
+Create names and `new_name` are trimmed and limited to 255 characters; blank
+values return `name_required`, while control characters, reserved punctuation,
+or excessive length return `invalid_layout_name`. Unknown names return
+`layout_missing` and duplicates return `layout_exists`. Model can be listed and
+activated, but rename/delete return `layout_protected`. Both reads are passive.
+
+Use structured operations instead of `-LAYOUT` command scripting. In
+particular, create and activate are separate so callers choose whether to
+change the current view:
+
+```json
+{"op":"layouts"}
+{"protocol":1,"op":"layout_create","request_id":"lc-1","document_id":1,"name":"PLAN"}
+{"protocol":1,"op":"layout_activate","request_id":"la-1","document_id":1,"name":"plan"}
+{"protocol":1,"op":"page_setup_set","request_id":"ps-1","document_id":1,"layout":"PLAN",
+ "paper":"ISO_A4_(210.00_x_297.00_MM)","orientation":"landscape","scale":"1:50",
+ "offset_x":12.5,"offset_y":-4,"area":"window","window":[0,0,210,297]}
+{"op":"page_setup_get","layout":"PLAN"}
+{"protocol":1,"op":"layout_rename","request_id":"lr-1","document_id":1,"name":"PLAN","new_name":"Floor Plan"}
+{"protocol":1,"op":"layout_delete","request_id":"ld-1","document_id":1,"name":"floor plan"}
+```
+
+Over MCP, `ocs_read` supports `layouts` and `page_setup_get` (the latter takes
+`parameters.layout`), and `ocs_execute` supports `layout_create`,
+`layout_rename`, `layout_activate`, `layout_delete`, and `page_setup_set`.
+`capabilities.operations` and the MCP schemas advertise these operations.
+
+REST exposes `GET /api/v1/layouts`, `POST /api/v1/layouts`,
+`PATCH /api/v1/layouts/{name}`, `DELETE /api/v1/layouts/{name}`,
+`POST /api/v1/layouts/{name}/activate`, `GET /api/v1/layouts/{name}/page-setup`,
+and `PUT /api/v1/layouts/{name}/page-setup`. Percent-encode each `{name}` path
+segment: `Floor Plan` becomes `Floor%20Plan`. GET routes return the read object
+directly; mutations use the normal REST `{ok,status,result,…}` envelope.
 
 ### 6.7 Metadata and variables
 
@@ -360,6 +563,7 @@ implicitly on write. An empty (or absent) `data` list removes the record.
 | `textsize`, `filletrad`, `pdmode`, `pdsize` | defaults for new content | ✓ |
 | `mirrtext` (`0`/`1`), `insunits`, `osmode` | behaviour flags | ✓ |
 | `extmin`, `extmax` | model-space extents `[x,y,z]` | read-only |
+| `constraintstatus` | constraint state of the active space: `{scope, constraint_count, enabled_count, dof}` — `scope` is the name of the block record in force (`*Model_Space` outside an editor), the two counts are constraint totals (all vs still solved), and `dof` is the solver's remaining degrees of freedom, `null` until it has solved that space | read-only |
 
 `{"op":"sysvar","set":{"ltscale":2.5}}` applies the whole object atomically
 (`unknown_sysvar` / `invalid_sysvar_value` refuse it all);
@@ -375,7 +579,7 @@ any database record via JSON Pointer paths, with compare-and-set support;
 | Op | Fields | Notes |
 |---|---|---|
 | `group_create` | `name`, `handles` | Named group over existing entities; result reports the group's own object `handle` |
-| `selection_set_save` | `name`, `handles` | Stores a named handle set for the session |
+| `selection_set_save` | `name`, `handles` | Saves a named set in the drawing (the sets of `NAMEDSEL`), one undo step |
 | `selection_set_load` | `name`, optional `"select":true` (default) | Recalls the set; with `select` it also becomes the current selection (`result.selected`) |
 
 REST: `POST /groups`, `POST /selection-sets`, `GET /selection-sets/{name}[?select=true]`.
@@ -398,20 +602,81 @@ dedicated op needed:
 3. `embed_image` a replacement at the same `at`/`width` derived from the old
    bounds — embedded, so it cannot break again.
 
+### 6.9a DGN import — `dgn_import`
+
+`{path,model?,units?,mapping?,codepage?}` imports through the same
+conversion/placement path as `-DGNIMPORT`, with no prompt replay. Reading,
+conversion and, for a new drawing, building it run off the UI thread; the
+operation settles once the import is placed (`accepted`/`running` until then).
+A new drawing edited, saved or closed before the import is built is left alone:
+the import opens in another new drawing, which `state.document_id` then names;
+`cancel` during the build drops the import and leaves the new drawing empty. Model
+lookup is case-insensitive and defaults to the first design model; units are
+`Master`/`Sub`, mapping is `Standard` with optional `;codepage=N`, and numeric
+`codepage` overrides suffix/stored settings (0/1252 select the default).
+`result.entities` counts top-level converted model entities, excluding block
+members and subsequent reference attachments; `model` is canonical and `path`
+echoes the resolved source spelling.
+Errors retain stable codes including `model_missing` (plus `available_models`),
+`invalid_units`, `invalid_mapping`, `invalid_codepage`, and `empty_dgn_model`.
+Target, text-node, naming and reference behavior inherit the command's saved
+import settings. The command/dialog fallback remains available. REST uses
+`POST /api/v1/dgn_import`; MCP uses `ocs_execute`.
+
+### 6.9b External references — `xrefs` and `xref_*`
+
+The passive `xrefs` read returns a fresh `{count,xrefs[]}` report from the same
+reference model as the Reference Manager. Each row contains `id`, `name`,
+`kind` (`dwg_xref`, `image`, `underlay`, or `point_cloud`), `format`,
+`reference_type` (`attach` or `overlay` where applicable), `status`, the raw
+stored `saved_path`, `resolved_path`, `parent_id`, `nested`, `size_bytes`, and
+`modified_unix_ms`. Direct rows have `parent_id:null` and `nested:false`;
+nested rows identify their direct host in `parent_id`. Embedded images are not
+external references and are omitted.
+
+Every mutation addresses one direct row by hexadecimal `id` and runs in the
+active document with one undo step when something changes:
+
+| Op | Request (beyond envelope) | Result and semantics |
+|---|---|---|
+| `xref_reload` | `id` | Reloads a direct DWG/DXF xref, underlay, or point cloud. A failed reload preserves prior content and returns diagnostics; image reload is unsupported. |
+| `xref_unload` | `id` | Unloads without deleting the definition. Result includes `session_only` and `unchanged`; repeating an unloaded row creates no history. |
+| `xref_detach` | `id` | Detaches the definition, its insertion, and owned dependent records. Result includes `detached`, `id`, and `name`. |
+| `xref_bind` | `id` | Converts a direct DWG/DXF xref into a local block; result includes `block` and `unremapped`. Other kinds are refused. |
+| `xref_set_path` | `id` plus exactly one of `path` or `path_type` (`full`, `relative`, `none`) | Updates the stored path without implicitly reloading. Result includes `old_path`, `saved_path`, `reload_required`, `unchanged`, and the fresh `reference`. |
+| `xref_set_type` | `id`, `reference_type` (`attach` or `overlay`) | Switches a direct DWG/DXF xref between attachment and overlay; result includes `reference` and `unchanged`. |
+
+Unknown IDs return `xref_missing`; nested rows return
+`xref_nested_read_only`; unsupported kind/action combinations return
+`xref_kind_unsupported`. Native protocol and REST requests reject unknown
+operation fields with `unknown_xref_field`; MCP preflight rejects them as tool
+validation errors before dispatch. Source and conversion failures use stable
+`xref_source_missing`, `xref_load_failed`, `xref_path_across_drives`,
+and `xref_path_unsaved_host` codes. No-op and rejected requests create no
+history or dirty state.
+
+Structured attach is intentionally not exposed yet because the existing
+XATTACH commit cannot roll back atomically if final INSERT creation fails.
+Use the existing `XATTACH` command to create a reference, then these operations
+to manage it. REST exposes `GET /api/v1/xrefs` and the six generic
+`POST /api/v1/{op}` routes; MCP uses `ocs_read` for `xrefs` and `ocs_execute`
+for the mutations.
+
 ### 6.10 Commands, batches, events
 
 | Op | Purpose |
 |---|---|
-| `run` | Execute one command line headlessly (`"cmd":"LINE 0,0 10,10"` — command name + space-separated prompt answers; points `x,y[,z]`, options by displayed token). Response `status` is `completed` or `waiting_input`. Requires `document_id`. |
+| `run` | Execute one command line headlessly (`"cmd":"LINE 0,0 10,10"` — command name + space-separated prompt answers; points `x,y[,z]`, options by displayed token). Response `status` is `completed` or `waiting_input`. Requires `document_id`. Words a one-shot command leaves start the next command (`REGEN CIRCLE 0,0 5`); with `"chain": false` only the first command runs and the rest is reported in `unconsumed`. |
 | `start` / `input` | Interactive dialog: `start` opens a command, `state.command.accepts` lists the valid input kinds (`text`, `token`, `point`, `entity`, `structure`, `selection`, `enter`), `input` feeds one. |
-| `cancel` | Aborts the running command — or retracts this client's own pending pick (§6.12). |
+| `cancel` | Aborts the running command — or retracts this client's own pending pick (§6.12). A command another client holds is refused with `command_busy` unless the request carries `"force":true`; `state.command_owner_client_id` names the holder (null when the user holds it). |
 | `batch` | `steps[]` — sequential ops (≤ 64) where each step sees the previous step's state; stops at the first failure and reports `completed_steps` / `next_step`. |
 | `select` | Change the current selection (`handles`, `clear`, filters). |
 | `events` | Cursor-paged event stream (command lifecycle, document and selection changes, 128-event ring, `resync` flag). Polling by design. |
 | `history` | Command-line history (also the person's view of what clients did — see §6.12). |
 | `capture` | PNG snapshot of the viewport or full window (`scope`, `max_dimension`). |
 | `view_focus` | Zoom-to-fit + highlight the listed handles (GUI sessions; headless answers `gui_required`). |
-| `action` | The 20 UI toggles (grid, ortho, …) by name. |
+| `action` | UI toggles (grid, ortho, …) by name, and the open dialogs' fields: one `name` per call with `value="key=value"` (see the per-dialog notes). |
+| `action` + `dgn_import_dialog` | Drives the DGN Import window (it must be open — `DGNIMPORT` with the dialog, or the Import File window picking a DGN): `path=<file>`, `model=<index>`, `target=new\|current`, `conflict=prefix\|ignore`, `units=master\|sub`, `explode=on\|off`, `code_page=<n>` (the picker's page: `1252` or `default`, `1250`, `1251`, `1253`-`1258`, `874`, `932`, `936`, `949`, `950`, `65001`), `references=translate\|ignore\|underlay`, `existing=prompt\|overwrite\|keep`, `mapping=layer\|linetype\|lineweight\|color`, then `ok` (imports; returns `status`) or `cancel`. |
 
 ### 6.11 Complete REST endpoint table
 
@@ -420,7 +685,10 @@ dedicated op needed:
 | `GET /ready` · `/state` · `/capabilities` · `/openapi` | Readiness · full state · feature advertisement · OpenAPI 3 document |
 | `GET /documents` · `POST /documents` · `DELETE /documents/{id}?discard=` | List · open/template/new · close |
 | `GET /sysvars?names=` · `POST /sysvars` | Read · set |
-| `POST /layouts` · `PUT /layouts/{name}/page-setup` | Create · write plot configuration |
+| `GET /layouts` · `POST /layouts` | List structured layout entries · create without activating |
+| `PATCH /layouts/{name}` · `DELETE /layouts/{name}` · `POST /layouts/{name}/activate` | Rename · delete · activate (percent-encode `{name}`) |
+| `GET /layouts/{name}/page-setup` · `PUT /layouts/{name}/page-setup` | Read · write plot configuration (percent-encode `{name}`) |
+| `GET /xrefs` · `POST /xref_{reload,unload,detach,bind,set_path,set_type}` | Fresh structured reference report · direct-reference lifecycle writes |
 | `GET /entities` · `GET /entities/{h}` · `POST /entities` · `DELETE /entities?handles=` | Query (incl. `where`) · one entity · create · erase |
 | `POST /entities/transform` · `POST /entities/copy-to` | Modify · cross-document copy |
 | `GET/PUT/DELETE /entities/{h}/xdata[/{app}]` | Extended data |
@@ -593,14 +861,17 @@ code it describes.
 | Scope | Contents | Spec sections |
 |---|---|---|
 | **Core (upstream `main`)** | Transports `--serve` (stdio JSONL), `--serve --port` (TCP), `--mcp`; ops `new`, `open`, `save`, `activate`, `select`, `run`, `start`, `input`, `cancel`, `stop`, `action`, `property`, `set_properties`, `embed_image`, `capture`, `undo`, `redo`; reads `state`, `hello`, `capabilities`, `query`/`entities`, `records`, `record_schema`, `layers`, `header`, `properties`, `measure`, `history`; envelope conventions and the core error codes | §1–§5, §6.1, §6.4, §6.10 |
-| Piece A — entity CRUD | `entities_create`, `entities_delete`, `entities_transform`, `entities_copy_to` | §6.2, §6.3 |
+| Piece A — entity CRUD | `entities_create`, `entities_set`, `entities_delete`, `entities_transform`, `entities_copy_to` | §6.2, §6.3 |
 | Piece B — blocks & export | `block_define`, `block_delete`, `wblock` | §6.5 |
-| Piece C — publishing | `layout_create`, `page_setup_set`, `plot` (incl. `per_page`) | §6.6 |
+| Piece C — publishing | `layouts`, `layout_create`, `layout_rename`, `layout_activate`, `layout_delete`, `page_setup_get`/`page_setup_set`, `plot` (incl. `per_page`) | §6.6 |
 | Piece D — metadata | `sysvar`, `xdata_set`/`xdata_get`, `file_identity` | §6.7 |
 | Piece E — collections | `group_create`, `selection_set_save`/`load` | §6.8 |
 | Piece F — control plane | `batch`, `events`, `view_focus`, `close`, `where` filters | §6.4 (`where`), §6.10 |
 | Piece G — REST transport | `--http` headless server, `/api/v1` routes, OpenAPI 3 document | §3.1, §6.11, §7.1 |
 | Piece H — person-in-the-loop | GUI-hosted `--http` channel, `user_select`, `getpoint`, the on-screen pending signals | §3.2, §6.12, §7.2 |
+| Piece I — DGN import | `dgn_import` named options over the shared `-DGNIMPORT` conversion pipeline | §6.9a |
+| Piece J — external references | `xrefs`, `xref_reload`/`unload`/`detach`/`bind`/`set_path`/`set_type` | §6.9b |
+| Piece K — MCP over HTTP and managed mode | `--mcp --http [HOST:]PORT`, `OCS_MCP_TOKEN`/`OCS_MCP_HOSTS`/`OCS_MCP_ORIGINS`; `OPENAEC_BEHEERD`/`OPENAEC_MAP`; `run` with `"chain": false` | §3.6, §3.7, §6.10 |
 
 Sections §3.2/§6.12 (piece H) additionally require the desktop build; over a
 headless session every documented request still answers truthfully
