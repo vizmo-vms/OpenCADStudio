@@ -52,10 +52,10 @@
 
 use std::sync::Arc;
 
-use codec::entities::{Block, BlockEnd, Circle, Ellipse, Insert, LwPolyline, MText, Text};
-use codec::tables::{BlockRecord, Layer};
-use codec::types::{Color, Vector2, Vector3};
-use codec::{CadDocument, DxfVersion, EntityType};
+use document::entities::{Block, BlockEnd, Circle, Ellipse, Insert, LwPolyline, MText, Text};
+use document::tables::{BlockRecord, Layer};
+use document::types::{Color, Vector2, Vector3};
+use document::{Document, DxfVersion, EntityType};
 use serde::Deserialize;
 
 use super::align::world_to_cad;
@@ -260,8 +260,8 @@ impl PlacedDevice {
         // Below the centre in the symbol's frame (y up in CAD).
         let at = Vector3::new(self.at.x + down * rotation.sin(), self.at.y - down * rotation.cos(), 0.0);
         let mut text = Text::with_value(&self.caption, at).with_height(web.label_size * symbols::CAP_HEIGHT * k).with_rotation(rotation);
-        text.horizontal_alignment = codec::entities::TextHorizontalAlignment::Center;
-        text.vertical_alignment = codec::entities::TextVerticalAlignment::Middle;
+        text.horizontal_alignment = document::entities::TextHorizontalAlignment::Center;
+        text.vertical_alignment = document::entities::TextVerticalAlignment::Middle;
         text.alignment_point = Some(at);
         EntityType::Text(text)
     }
@@ -462,7 +462,7 @@ fn rgb(hex: &str) -> Color {
 
 /// Add the design in `payload` to `document`, mapped back to CAD
 /// coordinates with the inverse of `mapping`.
-pub fn compose(document: &mut CadDocument, payload: &Payload, mapping: &Mapping) -> Composition {
+pub fn compose(document: &mut Document, payload: &Payload, mapping: &Mapping) -> Composition {
     let cad = |p: Point| {
         let [x, y] = world_to_cad(mapping, p);
         Vector3::new(x, y, 0.0)
@@ -657,7 +657,7 @@ pub fn compose(document: &mut CadDocument, payload: &Payload, mapping: &Mapping)
             let value = if note.text.trim().is_empty() { "(empty note)".to_string() } else { mtext_value(&note.text) };
             let mut mtext = MText::with_value(value, cad(note.position));
             mtext.height = height;
-            plan.add("NOTE", EntityType::MText(mtext));
+            plan.add("NOTE", EntityType::MText(Box::new(mtext)));
         }
     }
     if payload.options.include_coverage {
@@ -719,7 +719,7 @@ pub fn compose(document: &mut CadDocument, payload: &Payload, mapping: &Mapping)
 /// Add the composed devices to `document` with the chosen device symbols:
 /// each device's block (defined once) and label, on its kind's layer.
 /// Returns the blocks defined.
-pub fn place_devices(document: &mut CadDocument, composition: &Composition, choice: DeviceSymbols) -> Vec<String> {
+pub fn place_devices(document: &mut Document, composition: &Composition, choice: DeviceSymbols) -> Vec<String> {
     let prefix = &composition.prefix;
     let mut defined: Vec<String> = Vec::new();
     for device in &composition.placed {
@@ -765,15 +765,21 @@ pub fn place_devices(document: &mut CadDocument, composition: &Composition, choi
 
 /// Write the composed export with the chosen device symbols, on a copy of
 /// `document` (on a worker), and check the header.
-pub fn write_export(document: &CadDocument, composition: &Composition, choice: DeviceSymbols, format: Format, version: DxfVersion) -> Result<Vec<u8>, WriteError> {
+pub fn write_export(document: &Document, composition: &Composition, choice: DeviceSymbols, format: Format, version: DxfVersion) -> Result<Vec<u8>, WriteError> {
     let mut document = document.clone();
     place_devices(&mut document, composition, choice);
+    // What DWG cannot hold for `version` is the known loss the user
+    // acknowledged (`unwritable`): drop it, as a Save As does, since the
+    // writer refuses it.
+    if format == Format::Dwg {
+        ocs_save::prune_unwritable_dwg_records(&mut document, version);
+    }
     write(&document, format, version)
 }
 
 /// Define block `name` with `entities` at the origin. Every handle is newly
 /// allocated, so it can never collide with one the drawing already uses.
-fn define_block(document: &mut CadDocument, name: &str, entities: Vec<EntityType>) {
+fn define_block(document: &mut Document, name: &str, entities: Vec<EntityType>) {
     let record_handle = document.allocate_handle();
     let block_handle = document.allocate_handle();
     let end_handle = document.allocate_handle();
@@ -843,7 +849,7 @@ pub fn default_choice(format: Format, version: &str) -> usize {
 }
 
 /// Objects the writer cannot put into `format` and `version`.
-pub fn unwritable(document: &CadDocument, format: Format, version: DxfVersion) -> usize {
+pub fn unwritable(document: &Document, format: Format, version: DxfVersion) -> usize {
     crate::io::dropped_on_save_count(document, version, format == Format::Dxf)
 }
 
@@ -890,7 +896,7 @@ pub fn check_header(bytes: &[u8], format: Format, version: DxfVersion) -> Result
 }
 
 /// Write `document` as `format` and `version`, and check the header says so.
-pub fn write(document: &CadDocument, format: Format, version: DxfVersion) -> Result<Vec<u8>, WriteError> {
+pub fn write(document: &Document, format: Format, version: DxfVersion) -> Result<Vec<u8>, WriteError> {
     let bytes = crate::io::save_to_bytes(document, format.ext(), version).map_err(|_| WriteError::Writer)?;
     check_header(&bytes, format, version)?;
     Ok(bytes)
@@ -954,7 +960,7 @@ pub struct ExportJob {
 
 /// A composed export, carried back from the worker.
 pub struct Composed {
-    pub document: CadDocument,
+    pub document: Document,
     pub composition: Composition,
     pub format: Format,
     pub version: String,
@@ -1046,7 +1052,7 @@ pub(crate) mod tests {
         Mapping { cad_origin: [0.0, 18000.0], anchor_mm: [0.0, 0.0], scale_mm_per_cad_unit: 1.0, quarter_turns: 0 }
     }
 
-    fn on_layer<'a>(document: &'a CadDocument, layer: &'a str) -> impl Iterator<Item = &'a EntityType> + 'a {
+    fn on_layer<'a>(document: &'a Document, layer: &'a str) -> impl Iterator<Item = &'a EntityType> + 'a {
         document.entities().filter(move |e| e.common().layer == layer)
     }
 
@@ -1060,7 +1066,7 @@ pub(crate) mod tests {
         let blocks = place_devices(&mut document, &composition, DeviceSymbols::Standard);
         // Nothing the drawing had changed.
         for (handle, debug) in &before {
-            let entity = document.get_entity(codec::types::Handle::new(*handle)).expect("still there");
+            let entity = document.get_entity(document::types::Handle::new(*handle)).expect("still there");
             assert_eq!(&format!("{entity:?}"), debug, "entity {handle:X} changed");
         }
         assert_eq!(document.layers.iter().count(), layers_before + composition.layers.len());
@@ -1495,7 +1501,7 @@ pub(crate) mod tests {
         for format in [Format::Dwg, Format::Dxf] {
             let mut document = testutil::synthetic_document();
             // The drawing's own model-space entities.
-            let own = |doc: &CadDocument| {
+            let own = |doc: &Document| {
                 let model = doc.header.model_space_block_handle;
                 doc.entities().filter(|e| e.common().owner_handle == model && !e.common().layer.starts_with("SECUREPLAN")).count()
             };

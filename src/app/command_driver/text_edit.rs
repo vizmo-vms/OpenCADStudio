@@ -1,42 +1,54 @@
 use super::*;
+use crate::command::result::HostRequest;
 
 impl OpenCADStudio {
     pub(super) fn handle_open_mtext_editor(&mut self, result: CmdResult) {
         let i = self.active_tab;
-        let CmdResult::OpenMTextEditor {
+        let CmdResult::Request(HostRequest::OpenMTextEditor {
             pos,
             handle,
             initial,
             height,
             template,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
+        let creating_mtext = handle.is_none()
+            && self.tabs[i].active_cmd.as_ref().is_some_and(|command| command.name() == "MTEXT");
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
+        self.tabs[i].scene.clear_preview_wire();
         self.open_mtext_editor(pos, handle, &initial, height, template.map(|m| *m));
+        if let Some(editor) = self.mtext_editor.as_mut() {
+            editor.suspends_ortho = creating_mtext;
+        }
     }
 
-    pub(super) fn handle_suspend_for_mtext_input(&mut self, pos: glam::DVec3, initial: String, height: f64) {
+    pub(super) fn handle_suspend_for_mtext_input(
+        &mut self,
+        pos: glam::DVec3,
+        initial: String,
+        height: f64,
+    ) {
         let i = self.active_tab;
         self.tabs[i].suspended_cmd = self.tabs[i].active_cmd.take();
         self.tabs[i].snap_result = None;
         self.tabs[i].scene.clear_preview_wire();
         self.restore_pre_cmd_tangent();
-        self.command_mtext_input = true;
-        self.pending_command_editor_text = None;
+        self.command_line_ui.command_mtext_input = true;
+        self.pending.pending_command_editor_text = None;
         self.open_mtext_editor(pos, None, &initial, height, None);
     }
 
     pub(super) fn handle_open_text_editor(&mut self, result: CmdResult) {
         let i = self.active_tab;
-        let CmdResult::OpenTextEditor {
+        let CmdResult::Request(HostRequest::OpenTextEditor {
             pos,
             handle,
             initial,
             height,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -55,7 +67,7 @@ impl OpenCADStudio {
     pub(super) fn handle_suspend_for_text_input(
         &mut self,
         pos: glam::DVec3,
-        entity: codec::entities::Text,
+        entity: document::entities::Text,
     ) {
         let i = self.active_tab;
         self.tabs[i].suspended_cmd = self.tabs[i].active_cmd.take();
@@ -86,7 +98,7 @@ impl OpenCADStudio {
     pub(super) fn handle_suspend_for_text_edit(&mut self, handle: Handle) -> Task<Message> {
         let i = self.active_tab;
         let is_editable =
-            crate::app::text_inline::can_edit_text(handle, &self.tabs[i].scene.document);
+            crate::app::text_inline::can_edit_text(handle, &self.tabs[i].scene.session.document);
         if !is_editable {
             self.command_line
                 .push_error(crate::t!("TEXTEDIT: selected entity is not text.").as_ref());
@@ -107,7 +119,7 @@ impl OpenCADStudio {
 
     pub(super) fn handle_set_textedit_mode(&mut self, val: bool) {
         let i = self.active_tab;
-        self.texteditmode = val;
+        self.prefs.texteditmode = val;
         let display_val = if val { 1 } else { 0 };
         self.command_line
             .push_output(crate::tf!("TEXTEDITMODE set to {display_val}").as_ref());
@@ -125,8 +137,8 @@ impl OpenCADStudio {
         handles.retain(|handle| {
             !self.tabs[i].scene.is_layer_locked(*handle)
                 && matches!(
-                    self.tabs[i].scene.document.get_entity(*handle),
-                    Some(codec::EntityType::Dimension(_))
+                    self.tabs[i].scene.session.document.get_entity(*handle),
+                    Some(document::EntityType::Dimension(_))
                 )
         });
         if handles.is_empty() {
@@ -135,15 +147,15 @@ impl OpenCADStudio {
         } else {
             self.push_undo_snapshot(i, "DIMEDIT");
             for handle in &handles {
-                if let Some(codec::EntityType::Dimension(dimension)) =
-                    self.tabs[i].scene.document.get_entity_mut(*handle)
+                if let Some(document::EntityType::Dimension(dimension)) =
+                    self.tabs[i].scene.session.document.get_entity_mut(*handle)
                 {
                     use crate::command::DimensionEditOperation as Operation;
                     match &operation {
                         Operation::Home => {
                             let base = dimension.base_mut();
-                            base.text_middle_point = codec::types::Vector3::ZERO;
-                            base.insertion_point = codec::types::Vector3::ZERO;
+                            base.text_middle_point = document::types::Vector3::ZERO;
+                            base.insertion_point = document::types::Vector3::ZERO;
                             base.text_user_positioned = false;
                             base.text_rotation = 0.0;
                         }
@@ -155,11 +167,11 @@ impl OpenCADStudio {
                         Operation::Rotate(degrees) => {
                             dimension.base_mut().text_rotation = degrees.to_radians();
                         }
-                        Operation::Oblique(degrees) => match dimension {
-                            codec::entities::Dimension::Linear(value) => {
+                        Operation::Oblique(degrees) => match &mut **dimension {
+                            document::entities::Dimension::Linear(value) => {
                                 value.ext_line_rotation = degrees.to_radians();
                             }
-                            codec::entities::Dimension::Aligned(value) => {
+                            document::entities::Dimension::Aligned(value) => {
                                 value.ext_line_rotation = degrees.to_radians();
                             }
                             _ => {}
@@ -185,7 +197,11 @@ impl OpenCADStudio {
         self.restore_pre_cmd_tangent();
     }
 
-    pub(super) fn handle_ddedit_entity(&mut self, handle: Handle, new_text: String) -> Option<Task<Message>> {
+    pub(super) fn handle_ddedit_entity(
+        &mut self,
+        handle: Handle,
+        new_text: String,
+    ) -> Option<Task<Message>> {
         let i = self.active_tab;
         if self.reject_locked_edit(i, handle) {
             self.tabs[i].active_cmd = None;
@@ -194,28 +210,30 @@ impl OpenCADStudio {
         self.push_undo_snapshot(i, "DDEDIT");
         let mut updated = false;
         let mut is_dim = false;
-        if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
+        if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
             match entity {
-                codec::EntityType::Text(t) => {
+                document::EntityType::Text(t) => {
                     t.value = new_text;
                     updated = true;
                 }
-                codec::EntityType::MText(t) => {
+                document::EntityType::MText(t) => {
                     t.value = new_text;
                     updated = true;
                 }
-                codec::EntityType::AttributeDefinition(a) => {
+                document::EntityType::AttributeDefinition(a) => {
                     a.default_value = new_text;
                     updated = true;
                 }
-                codec::EntityType::AttributeEntity(a) => {
+                document::EntityType::AttributeEntity(a) => {
                     a.set_value(new_text);
                     updated = true;
                 }
-                codec::EntityType::Dimension(d) => {
+                document::EntityType::Dimension(d) => {
                     // Empty string resets to auto-measured value; otherwise set override.
-                    let base = d.base_mut();
-                    base.text = new_text;
+                    crate::entities::dimension::set_dimension_text_override(
+                        d.base_mut(),
+                        (!new_text.trim().is_empty()).then_some(new_text),
+                    );
                     updated = true;
                     is_dim = true;
                 }

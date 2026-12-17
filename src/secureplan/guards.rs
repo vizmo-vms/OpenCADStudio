@@ -10,6 +10,7 @@
 //!
 //! Both allow everything until configured.
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustc_hash::FxHashSet;
@@ -74,84 +75,26 @@ impl CommandGuard {
     }
 }
 
-/// External resources a drawing can reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExternalResource {
-    /// An Xref drawing read from disk.
-    Xref,
-    /// A raster image, underlay, material texture or light profile read from
-    /// disk or fetched over the network.
-    Image,
-    /// A table's data link: a spreadsheet or CSV file the drawing names, read
-    /// by DATALINKUPDATE and written by DATALINKUPDATE WRITE.
-    DataLink,
-}
-
-static REFUSE_XREF: AtomicBool = AtomicBool::new(false);
-static REFUSE_IMAGE: AtomicBool = AtomicBool::new(false);
-static REFUSE_DATA_LINK: AtomicBool = AtomicBool::new(false);
-
-fn flag(kind: ExternalResource) -> &'static AtomicBool {
-    match kind {
-        ExternalResource::Xref => &REFUSE_XREF,
-        ExternalResource::Image => &REFUSE_IMAGE,
-        ExternalResource::DataLink => &REFUSE_DATA_LINK,
-    }
-}
-
-// Unit tests run in parallel threads of one process, and many upstream tests
-// resolve images and Xrefs: a test that binds a SecurePlan document must not
-// refuse them for every other test. So in tests the setting is per thread.
-#[cfg(test)]
-thread_local! {
-    static TEST_REFUSED: std::cell::Cell<[bool; 3]> = const { std::cell::Cell::new([false; 3]) };
-}
+// The external-resource guard lives in the workspace seam, where the
+// workspace crates' hook points read it; the application sets it here.
+pub use ocs_base::secureplan::{external_resource_allowed, is_remote_reference, reference_allowed, ExternalResource};
 
 /// Tests that run alone in a child process set this to use the process-wide
 /// flags as the application does (code on other threads then sees them too).
 #[cfg(test)]
 pub(crate) static TEST_PROCESS_WIDE: AtomicBool = AtomicBool::new(false);
 
-/// Refuse (or allow again) every resolution of `kind`.
+/// Refuse (or allow again) every resolution of `kind`. Unit tests run in
+/// parallel threads of one process, and many upstream tests resolve images
+/// and Xrefs: a test that binds a SecurePlan document must not refuse them
+/// for every other test, so in tests the setting is per thread.
 pub fn set_external_resource_refused(kind: ExternalResource, refused: bool) {
     #[cfg(test)]
-    if TEST_PROCESS_WIDE.load(Ordering::SeqCst) {
-        flag(kind).store(refused, Ordering::SeqCst);
+    if !TEST_PROCESS_WIDE.load(Ordering::SeqCst) {
+        ocs_base::secureplan::set_external_resource_refused_on_thread(kind, refused);
         return;
     }
-    #[cfg(test)]
-    TEST_REFUSED.with(|cell| {
-        let mut flags = cell.get();
-        flags[kind as usize] = refused;
-        cell.set(flags);
-    });
-    #[cfg(not(test))]
-    flag(kind).store(refused, Ordering::SeqCst);
-}
-
-/// Whether a reference of `kind` may be resolved. Consulted before any disk
-/// read or network request for it.
-pub fn external_resource_allowed(kind: ExternalResource) -> bool {
-    #[cfg(test)]
-    return !TEST_REFUSED.with(|cell| cell.get()[kind as usize]) && !flag(kind).load(Ordering::SeqCst);
-    #[cfg(not(test))]
-    !flag(kind).load(Ordering::SeqCst)
-}
-
-/// Whether a drawing reference names another machine: a UNC path
-/// (`\\host\share`, `//host/share`, `\\?\UNC\…`, other `\\?\` and `\\.\`
-/// device paths) or a URL. Even a stat of such a path can reach the network
-/// (and on Windows send the user's credentials), so a SecurePlan build never
-/// touches one (DSK-02).
-pub fn is_remote_reference(reference: &str) -> bool {
-    let normalised = reference.trim().replace('\\', "/");
-    normalised.starts_with("//") || normalised.contains("://")
-}
-
-/// Whether the reference `reference` of `kind` may be resolved: the kind is
-/// not refused and the reference is local.
-pub fn reference_allowed(kind: ExternalResource, reference: &str) -> bool {
-    external_resource_allowed(kind) && !is_remote_reference(reference)
+    ocs_base::secureplan::set_external_resource_refused(kind, refused);
 }
 
 #[cfg(test)]
@@ -228,12 +171,16 @@ pub(crate) mod tests {
     }
 
     /// A drawing whose table links to `path`, as the link manager stores it.
-    fn data_link_drawing(path: &std::path::Path, writable: bool) -> (codec::CadDocument, codec::Handle) {
-        use codec::objects::{ClassObject, ClassObjectData, DataLink, ObjectType};
-        let mut doc = codec::CadDocument::new();
+    fn data_link_drawing(path: &std::path::Path, writable: bool) -> (document::Document, document::Handle) {
+        use document::objects::{ClassObject, ClassObjectData, DataLink, ObjectType};
+        let mut doc = document::Document::new();
         let handle = doc.allocate_handle();
         let link = DataLink { connection_string: path.to_string_lossy().into_owned(), option: i32::from(writable), path_option: 1, ..Default::default() };
-        let mut object = ClassObject::new(ClassObjectData::DataLink(link));
+        let link = DataLink {
+            update_option: if writable { crate::app::annotation_data::UPDATE_ALLOW_SOURCE_UPDATE } else { 0 },
+            ..link
+        };
+        let mut object = ClassObject::new(ClassObjectData::DataLink(Box::new(link)));
         object.handle = handle;
         doc.objects.insert(handle, ObjectType::ClassObject(object));
         (doc, handle)
@@ -268,7 +215,7 @@ pub(crate) mod tests {
         let dir = temp_dir("texture");
         let path = dir.join("brick.png");
         image::RgbaImage::new(2, 2).save(&path).unwrap();
-        let map = codec::objects::MaterialMap {
+        let map = document::objects::MaterialMap {
             source: 1,
             file_name: path.to_string_lossy().into_owned(),
             ..Default::default()
@@ -286,12 +233,12 @@ pub(crate) mod tests {
         let _lock = RESOURCE_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("xref");
         let target = dir.join("inner.dwg");
-        let inner = codec::CadDocument::new();
+        let inner = document::Document::new();
         let bytes = crate::io::save_to_bytes(&inner, "dwg", inner.version).unwrap();
         std::fs::write(&target, bytes).unwrap();
         let host = || {
-            let mut doc = codec::CadDocument::new();
-            let mut record = codec::tables::BlockRecord::new("INNER");
+            let mut doc = document::Document::new();
+            let mut record = document::tables::BlockRecord::new("INNER");
             record.flags.is_xref = true;
             record.xref_path = target.to_string_lossy().into_owned();
             doc.block_records.add(record).unwrap();
@@ -299,9 +246,9 @@ pub(crate) mod tests {
         };
 
         set_external_resource_refused(ExternalResource::Xref, true);
-        let (refused, _) = crate::io::xref::resolve_xrefs(&mut host(), &dir);
+        let refused = crate::io::xref::resolve_xrefs(&mut host(), &dir);
         set_external_resource_refused(ExternalResource::Xref, false);
-        let (allowed, _) = crate::io::xref::resolve_xrefs(&mut host(), &dir);
+        let allowed = crate::io::xref::resolve_xrefs(&mut host(), &dir);
         use crate::io::xref::XrefStatus;
         assert!(!refused.is_empty());
         assert!(
@@ -343,26 +290,26 @@ pub(crate) mod tests {
         assert!(crate::scene::model::pdf_raster::rasterize_page(&pdf.to_string_lossy(), "1").is_some());
 
         let target = dir.join("inner.dwg");
-        let inner = codec::CadDocument::new();
+        let inner = document::Document::new();
         std::fs::write(&target, crate::io::save_to_bytes(&inner, "dwg", inner.version).unwrap()).unwrap();
-        let mut host = codec::CadDocument::new();
-        let mut record = codec::tables::BlockRecord::new("INNER");
+        let mut host = document::Document::new();
+        let mut record = document::tables::BlockRecord::new("INNER");
         record.flags.is_xref = true;
         record.xref_path = unc(&target);
         host.block_records.add(record).unwrap();
-        let (infos, _) = crate::io::xref::resolve_xrefs(&mut host, &dir);
+        let infos = crate::io::xref::resolve_xrefs(&mut host, &dir);
         assert!(infos.iter().all(|info| matches!(info.status, crate::io::xref::XrefStatus::NotFound)));
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_drawing_with_a_pdf_underlay_loads_without_reading_it_while_refused() {
-        use codec::entities::{Underlay, UnderlayDefinition, UnderlayType};
-        use codec::objects::ObjectType;
+        use document::entities::{Underlay, UnderlayDefinition, UnderlayType};
+        use document::objects::ObjectType;
         let _lock = RESOURCE_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("underlay");
         write_pdf(&dir.join("plan.pdf"));
-        let mut doc = codec::CadDocument::new();
+        let mut doc = document::Document::new();
         let mut definition = UnderlayDefinition::new(UnderlayType::Pdf);
         definition.handle = doc.allocate_handle();
         definition.file_path = "plan.pdf".into();
@@ -372,7 +319,7 @@ pub(crate) mod tests {
         doc.objects.insert(definition_handle, ObjectType::UnderlayDefinition(definition));
         let mut underlay = Underlay::new(UnderlayType::Pdf);
         underlay.definition_handle = definition_handle;
-        doc.add_entity(codec::EntityType::Underlay(underlay)).unwrap();
+        doc.add_entity(document::EntityType::Underlay(underlay)).unwrap();
         let drawing = dir.join("synthetic.dwg");
         std::fs::write(&drawing, crate::io::save_to_bytes(&doc, "dwg", doc.version).unwrap()).unwrap();
 
@@ -382,7 +329,7 @@ pub(crate) mod tests {
             let (underlay, definition) = doc
                 .entities()
                 .find_map(|entity| match entity {
-                    codec::EntityType::Underlay(u) => match doc.objects.get(&u.definition_handle) {
+                    document::EntityType::Underlay(u) => match doc.objects.get(&u.definition_handle) {
                         Some(ObjectType::UnderlayDefinition(def)) => Some((u.clone(), def.clone())),
                         _ => None,
                     },
@@ -429,21 +376,21 @@ pub(crate) mod tests {
         // and a UNC path on Windows, so it must never be stat'ed or read.
         let remote = format!("/{local}");
         for style in [remote.clone(), "\\\\attacker\\share\\font.shx".to_string()] {
-            let mut doc = codec::CadDocument::new();
-            let mut text = codec::entities::Text::new();
+            let mut doc = document::Document::new();
+            let mut text = document::entities::Text::new();
             text.value = "SYNTHETIC".into();
             text.style = style.clone();
-            doc.add_entity(codec::EntityType::Text(text)).unwrap();
+            doc.add_entity(document::EntityType::Text(text)).unwrap();
             let resolved = crate::entities::text_support::resolve_text_style(&style, &doc);
             assert!(!matches!(Face::resolve(&resolved.font_name), Face::Shx { .. }), "{style} resolved to an SHX file");
             let mut scene = crate::scene::Scene::new();
-            scene.document = doc;
+            scene.session.document = doc;
             scene.rebuild_derived_caches();
         }
         assert!(crate::scene::text::shx::font_metrics(&remote).is_none(), "a remote SHX was read");
         // A style that names a remote font file is refused the same way.
-        let mut doc = codec::CadDocument::new();
-        let mut style = codec::tables::TextStyle::new("REMOTE");
+        let mut doc = document::Document::new();
+        let mut style = document::tables::TextStyle::new("REMOTE");
         style.font_file = remote.clone();
         doc.text_styles.add(style).unwrap();
         let resolved = crate::entities::text_support::resolve_text_style("REMOTE", &doc);

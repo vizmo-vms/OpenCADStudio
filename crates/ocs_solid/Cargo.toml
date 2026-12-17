@@ -1,0 +1,22 @@
+[package]
+name = "ocs_solid"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# OpenCADStudio on Solidcore: its records read from and written to ACIS (SAT/SAB),
+# solids rebuilt from their history, and what the app asks of Solidcore beside.
+
+[lints]
+workspace = true
+
+[dependencies]
+ocs_geom = { path = "../ocs_geom" }
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "def3ebf3ee8da55578233f18ef2c4e818d7124f6" }
+solidcore = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
+solidcore-convert = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
+solidcore-ops = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
+solidcore-record = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
+solidcore-tess = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
+solidcore-step = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }

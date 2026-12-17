@@ -75,7 +75,7 @@ pub enum Command {
     Select(Option<Option<String>>),
     Convert(super::convert::Kind),
     /// Answer the export dialog: save to `path`, or cancel when `None`.
-    Export { path: Option<PathBuf>, format: Option<super::session::Format>, version: Option<codec::DxfVersion>, accept_loss: bool },
+    Export { path: Option<PathBuf>, format: Option<super::session::Format>, version: Option<document::DxfVersion>, accept_loss: bool },
 }
 
 struct Inbox {
@@ -202,7 +202,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
                 match option? {
                     ("format", "dwg") => format = Some(super::session::Format::Dwg),
                     ("format", "dxf") => format = Some(super::session::Format::Dxf),
-                    ("version", value) => version = Some(codec::DxfVersion::parse(value).ok_or("bad version")?),
+                    ("version", value) => version = Some(document::DxfVersion::parse(value).ok_or("bad version")?),
                     ("loss", "accept") => accept_loss = true,
                     (other, _) => return Err(format!("unknown option {other}")),
                 }
@@ -253,19 +253,19 @@ impl OpenCADStudio {
         match command {
             Command::Select(which) => {
                 let scene = &mut self.tabs[index].scene;
-                scene.deselect_all();
+                scene.session.deselect_all();
                 let count = match which {
                     None => 0,
                     Some(None) => scene.select_all_visible(),
                     Some(Some(layer)) => {
                         let handles: Vec<_> = scene
-                            .document
+                            .session.document
                             .entities()
-                            .filter(|e| e.common().owner_handle == scene.document.header.model_space_block_handle && e.common().layer == layer)
+                            .filter(|e| e.common().owner_handle == scene.session.document.header.model_space_block_handle && e.common().layer == layer)
                             .map(|e| e.common().handle)
                             .collect();
                         scene.select_entities(&handles);
-                        scene.selected.len()
+                        scene.session.selection_set.selected.len()
                     }
                 };
                 event("selected", &count.to_string());
@@ -447,24 +447,24 @@ mod tests {
     fn a_drawing_of_fills_only_applies_through_its_layout() {
         use crate::app::secureplan::session::tests::Harness;
         use crate::app::secureplan::{overlay, testutil};
-        use codec::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
-        use codec::types::{Vector2, Vector3};
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
+        use document::types::{Vector2, Vector3};
         // Model space holds one solid hatch and nothing else; the layout's
         // 1:10 viewport shows it.
         let mut scene = crate::scene::Scene::new();
-        scene.document.header.insertion_units = 4;
+        scene.session.document.header.insertion_units = 4;
         let mut path = BoundaryPath::new();
         let corners = [[59000.0, -1000.0], [63000.0, -1000.0], [63000.0, 3000.0], [59000.0, 3000.0]].map(|[x, y]| Vector2::new(x, y));
         path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(corners.to_vec(), true)));
         let mut hatch = Hatch::new();
         hatch.is_solid = true;
         hatch.paths.push(path);
-        scene.add_entity(codec::EntityType::Hatch(hatch));
+        scene.add_entity(document::EntityType::Hatch(Box::new(hatch)));
         let mut viewport = testutil::plan_viewport((420.0, 300.0), 0.0);
         viewport.view_target = Vector3::new(61000.0, 1000.0, 0.0);
         viewport.view_height = 1800.0;
         testutil::add_layout(&mut scene, vec![viewport]);
-        let bytes = crate::io::save_to_bytes(&scene.document, "dxf", codec::DxfVersion::AC1032).unwrap();
+        let bytes = crate::io::save_to_bytes(&scene.session.document, "dxf", document::DxfVersion::AC1032).unwrap();
 
         let mut h = Harness::new("driver_fills_only");
         h.open(None, overlay::tests::overlay_bytes(&[]), "edit", serde_json::Value::Null, "none", "import");
@@ -492,7 +492,7 @@ mod tests {
         plan["mapping"] = plan_mapping.clone();
         h.open(Some(("synthetic.dxf", Format::Dxf, testutil::synthetic_dxf())), overlay::tests::overlay_bytes(&[]), "edit", plan, BASE, "edit");
         let _ = h.app.secureplan_driver(parse("select all").unwrap());
-        assert!(!h.app.tabs[h.app.active_tab].scene.selected.is_empty());
+        assert!(!h.app.tabs[h.app.active_tab].scene.session.selection_set.selected.is_empty());
         let _ = h.app.secureplan_driver(parse("convert walls").unwrap());
         let (request, _) = h.receive("convertRequest");
         // The outline's four sides, the room's four and the diagonal; the
@@ -537,7 +537,7 @@ mod tests {
             Ok(Command::Export {
                 path: Some(PathBuf::from("/tmp/my export.dwg")),
                 format: Some(crate::app::secureplan::session::Format::Dwg),
-                version: Some(codec::DxfVersion::AC1018),
+                version: Some(document::DxfVersion::AC1018),
                 accept_loss: true
             })
         );

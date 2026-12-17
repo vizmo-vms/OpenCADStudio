@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use iced::Task;
 use serde_json::Value;
-use sha2_011::{Digest, Sha256};
+use sha2::{Digest, Sha256};
 
 use super::ui::{Action, Dialog};
 use super::update_helper::{self, Target};
@@ -568,7 +568,7 @@ pub fn schedule() -> impl iced::futures::Stream<Item = Message> {
             use iced::futures::SinkExt;
             let mut output = output;
             loop {
-                if pollster::block_on(output.send(Message::SecurePlan(Msg::UpdateDue))).is_err() {
+                if pollster::block_on(output.send(Message::from(Msg::UpdateDue))).is_err() {
                     break;
                 }
                 std::thread::sleep(CHECK_INTERVAL);
@@ -827,8 +827,8 @@ impl OpenCADStudio {
         // The kept drawings close as Keep would, so the quit does not ask again.
         let bound: Vec<u64> = self.secureplan.sessions.bound.iter().map(|bound| bound.tab_id).collect();
         let mut tasks: Vec<Task<Message>> = bound.into_iter().map(|tab_id| self.secureplan_close_tab(tab_id)).collect();
-        tasks.push(match self.main_window {
-            Some(id) => Task::done(Message::WindowCloseRequested(id)),
+        tasks.push(match self.windows.main_window {
+            Some(id) => Task::done(Message::Window(crate::ui::messages::WindowMsg::CloseRequested(id))),
             None => self.exit_app(),
         });
         Task::batch(tasks)
@@ -887,7 +887,7 @@ impl OpenCADStudio {
                 let _ = sender.send(guarded());
             });
             Task::perform(async move { receiver.await.ok() }, |message| match message {
-                Some(message) => Message::SecurePlan(message),
+                Some(message) => Message::from(message),
                 None => Message::Noop,
             })
         }
@@ -1289,7 +1289,7 @@ pub(crate) mod tests {
     }
 
     fn action(app: &mut OpenCADStudio, action: Action) {
-        let _ = app.update(Message::SecurePlan(Msg::Action(action)));
+        let _ = app.update(Message::from(Msg::Action(action)));
     }
 
     /// Point `app`'s updater at `mock`, staging under `root`, as if it were
@@ -1326,7 +1326,7 @@ pub(crate) mod tests {
         assert!(app.secureplan_window_title().ends_with("(update available)"));
 
         // Enter on the focused Update button.
-        let _ = app.update(Message::SecurePlan(Msg::DialogKey(crate::app::secureplan::ui::DialogKey::Activate)));
+        let _ = app.update(Message::from(Msg::DialogKey(crate::app::secureplan::ui::DialogKey::Activate)));
         assert_eq!(dialog(&app).as_deref(), Some("Update ready to install"));
         let staged = app.secureplan.update.staged.clone().expect("a verified download");
         assert_eq!(std::fs::read(&staged.file).unwrap(), bytes);
@@ -1391,13 +1391,13 @@ pub(crate) mod tests {
         for status in [403, 429, 500] {
             mock.route("/latest", Reply::status(status));
             let before = app.command_line.history.len();
-            let _ = app.update(Message::SecurePlan(Msg::UpdateDue));
+            let _ = app.update(Message::from(Msg::UpdateDue));
             assert_eq!(app.command_line.history.len(), before, "{status} was not silent");
             assert!(app.secureplan.dialog.is_none());
         }
         mock.release("9.0.0", ASSET, b"bytes", 2 * HOUR);
-        let _ = app.update(Message::SecurePlan(Msg::UpdateDue));
-        let _ = app.update(Message::SecurePlan(Msg::UpdateDue));
+        let _ = app.update(Message::from(Msg::UpdateDue));
+        let _ = app.update(Message::from(Msg::UpdateDue));
         assert!(app.secureplan.dialog.is_none(), "an automatic check interrupted work");
         assert_eq!(history(&app).matches("SecurePlan CAD 9.0.0 is available").count(), 1);
         assert!(app.secureplan_window_title().ends_with("(update available)"));

@@ -700,7 +700,7 @@ impl OpenCADStudio {
             return None;
         }
         let tab = &self.tabs[self.active_tab];
-        if tab.scene.current_layout != "Model" || tab.is_start {
+        if tab.scene.session.current_layout != "Model" || tab.is_start {
             return None;
         }
         // While the alignment dialog is open it previews the new mapping, with
@@ -709,11 +709,11 @@ impl OpenCADStudio {
             Some(proposed) => (Some(proposed), bound.alignment.map(|a| a.mapping).filter(|m| *m != proposed)),
             None => (bound.alignment.map(|a| a.mapping), None),
         };
-        let (vw, vh) = tab.scene.selection.borrow().vp_size;
+        let (vw, vh) = tab.scene.selection.borrow().view.vp_size;
         let tile = tab.scene.active_model_tile_bounds(vw, vh);
-        let camera = tab.scene.camera.borrow().clone();
+        let camera = tab.scene.view_state.camera.borrow().clone();
         // Labels readable on the viewport's background.
-        let [r, g, b, _] = tab.scene.bg_color;
+        let [r, g, b, _] = tab.scene.view_state.bg_color;
         let ink = if 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5 { rgb(WEB_LIGHT) } else { rgb(WEB_INK) };
         let key = ViewKey { overlay: overlay.id, current, before: before.filter(|_| current.is_some()), camera: camera_key(&camera), tile, ink };
         let note = if current.is_some() { LABEL.to_string() } else { format!("{LABEL}: align the drawing to show it") };

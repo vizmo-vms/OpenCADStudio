@@ -22,6 +22,18 @@ struct Uniforms {
     _pad_eh:             f32,
     eye_low:             vec3<f32>,
     _pad_el:             f32,
+    _light_position_type: array<vec4<f32>, 4>,
+    _light_direction_intensity: array<vec4<f32>, 4>,
+    _light_color_hotspot: array<vec4<f32>, 4>,
+    _light_attenuation:  array<vec4<f32>, 4>,
+    _lighting:           vec4<f32>,
+    // x = the viewport's face colour mode: 2 paints faces in the background
+    // colour (Hidden, Sketchy), which leaves out solid and gradient fills.
+    visual_style:        vec4<f32>,
+    _visual_style_color: vec4<f32>,
+    _viewport_background: vec4<f32>,
+    // w = 1 draws lines with sharp pixels (LINESMOOTHING off).
+    view_tone:           vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
@@ -83,12 +95,16 @@ struct VIn {
     @location(3) translation_low: vec2<f32>,
     @location(4) draw_depth: f32,
     @location(5) visible: u32,
+    @location(6) z: f32,
+    @location(7) translation_z: f32,
 }
 
 struct VOut {
-    @builtin(position) clip:           vec4<f32>,
+    @invariant @builtin(position) clip:           vec4<f32>,
     @location(0)       xz:             vec2<f32>,
     @location(1) @interpolate(flat) instance_index: u32,
+    // Clip z and w before the draw order moved them (draw_order.wgsl).
+    @location(2) raw_depth: vec2<f32>,
 }
 
 @vertex fn vs_main(v: VIn) -> VOut {
@@ -111,14 +127,19 @@ struct VOut {
     // Double-single relative-to-eye: the anchor high half cancels exactly
     // against eye_high (Sterbenz); local + anchor low + (−eye_low) carry the
     // residual. `local` is small (boundary-relative), so adding it in the low
-    // term keeps full precision at UTM-scale anchors.
-    let hi = vec3<f32>(inst.world_origin.x + v.translation.x - u.eye_high.x,
-                       inst.world_origin.y + v.translation.y - u.eye_high.y,
-                       -u.eye_high.z);
+    // term keeps full precision at UTM-scale anchors. The instance delta is
+    // added after that cancellation: summed onto the anchor first it rounds to
+    // the anchor's f32 step (1 unit at X≈8e6) and block copies drift. (#2638)
+    // `v.z` is the fill plane's height over the vertex; a block copy adds
+    // its own rise.
+    let hi = vec3<f32>(inst.world_origin.x - u.eye_high.x + v.translation.x,
+                       inst.world_origin.y - u.eye_high.y + v.translation.y,
+                       v.translation_z - u.eye_high.z);
     let lo = vec3<f32>(local.x + inst.world_origin_low.x + v.translation_low.x - u.eye_low.x,
                        local.y + inst.world_origin_low.y + v.translation_low.y - u.eye_low.y,
-                       -u.eye_low.z);
+                       v.z - u.eye_low.z);
     o.clip = u.view_rot * vec4<f32>(hi + lo, 1.0);
+    o.raw_depth = o.clip.zw;
     o.clip = apply_draw_order(o.clip, inst.draw_depth + v.draw_depth);
     o.xz = local;
     o.instance_index = v.instance_index;
@@ -151,7 +172,7 @@ fn check_family(
     cos_off: f32,
     sin_off: f32,
     scale:   f32,
-) -> bool {
+) -> f32 {
     let cos_a = fam.cos_a * cos_off - fam.sin_a * sin_off;
     let sin_a = fam.sin_a * cos_off + fam.cos_a * sin_off;
 
@@ -162,6 +183,7 @@ fn check_family(
     let pz = xz.y - oz;
 
     let perp_step = fam.perp_step * scale;
+    if abs(perp_step) <= 1e-12 { return 0.0; }
 
     let perp   = -px * sin_a + pz * cos_a;
     let k      = round(perp / perp_step);
@@ -175,6 +197,13 @@ fn check_family(
     )) * 0.5;
     let width_px = select(1.0, display_lineweight(fam.line_width), u.lwdisplay_enable > 0.5);
     let half_line = half_px * width_px;
+    // Soft edges: the share of a pixel the stroke covers, a one-pixel ramp
+    // centred on its edge; LINESMOOTHING off lights whole pixels.
+    let edge = select(
+        clamp(0.5 + (half_line - d) / (2.0 * half_px), 0.0, 1.0),
+        select(0.0, 1.0, d <= half_line),
+        u.view_tone.w > 0.5,
+    );
 
     // World units per screen pixel on each axis — used to light exactly the
     // one pixel that contains a dot's centre (pixel-snapped, so the dot stays
@@ -184,11 +213,12 @@ fn check_family(
 
     // A fragment within ~1px of a line may be a dot; everything further out is
     // empty fill. (A dot's pixel sits on a line, so its perp offset is < 1px.)
-    if d > max(half_line, half_px * 2.0) { return false; }
-    if fam.n_dashes == 0u { return d <= half_line; }
+    if d > half_line + half_px * 2.0 { return 0.0; }
+    if fam.n_dashes == 0u { return edge; }
 
     let along_step = fam.along_step * scale;
     let period     = fam.period * scale;
+    if abs(period) <= 1e-12 { return edge; }
     let along      = px * cos_a + pz * sin_a;
     let t          = along - k * along_step;
     let t_mod      = ((t % period) + period) % period;
@@ -197,7 +227,7 @@ fn check_family(
     for (var j = 0u; j < fam.n_dashes; j++) {
         let sv = dashes[fam.dash_offset + j] * scale;
         if sv > 0.0 {
-            if d <= half_line && t_mod >= pos && t_mod < pos + sv { return true; }
+            if t_mod >= pos && t_mod < pos + sv { return edge; }
             pos = pos + sv;
         } else if sv < 0.0 {
             pos = pos - sv;
@@ -210,13 +240,60 @@ fn check_family(
             let owx = -dtv * cos_a + dperp * sin_a;
             let owy = -dtv * sin_a - dperp * cos_a;
             let dot_half = width_px * 0.5;
-            if abs(owx / wpx) <= dot_half && abs(owy / wpy) <= dot_half { return true; }
+            if abs(owx) <= dot_half * wpx && abs(owy) <= dot_half * wpy { return 1.0; }
         }
     }
-    return false;
+    return 0.0;
 }
 
 // ── Fragment shader ──────────────────────────────────────────────────────
+
+// Ordered 4x4 threshold in (0, 1) for the pixel at `frag`: lights a steady
+// share of the pixels of a region, the same ones every frame.
+fn dither_threshold(frag: vec2<f32>) -> f32 {
+    var bayer = array<f32, 16>(
+        0.0, 8.0, 2.0, 10.0,
+        12.0, 4.0, 14.0, 6.0,
+        3.0, 11.0, 1.0, 9.0,
+        15.0, 7.0, 13.0, 5.0,
+    );
+    let x = u32(floor(frag.x)) % 4u;
+    let y = u32(floor(frag.y)) % 4u;
+    return (bayer[y * 4u + x] + 0.5) / 16.0;
+}
+
+// Share of the area one family's lines cover on screen: line width over
+// line spacing, times the share of each period the dashes draw (a dot
+// draws one line width). Used once the lines are closer than 2 px.
+fn family_coverage(fam: LineFamily, scale: f32) -> f32 {
+    if u.world_per_pixel <= 1e-12 {
+        return 0.0;
+    }
+    let spacing_px = abs(fam.perp_step) * scale / u.world_per_pixel;
+    let width_px = select(1.0, display_lineweight(fam.line_width), u.lwdisplay_enable > 0.5);
+    var along = 1.0;
+    let period = abs(fam.period) * scale;
+    if fam.n_dashes > 0u && period > 0.0 {
+        var lit = 0.0;
+        for (var j = 0u; j < fam.n_dashes; j++) {
+            let sv = dashes[fam.dash_offset + j] * scale;
+            if sv > 0.0 {
+                lit = lit + sv;
+            } else if sv == 0.0 {
+                lit = lit + width_px * u.world_per_pixel;
+            }
+        }
+        along = clamp(lit / period, 0.0, 1.0);
+    }
+    return select(1.0, clamp(width_px / spacing_px, 0.0, 1.0), spacing_px > 1e-12) * along;
+}
+
+
+// A visual style that paints faces in the background colour draws no solid
+// or gradient fill: only the lines of pattern hatches remain.
+fn fills_left_out() -> bool {
+    return u32(max(u.visual_style.x, 0.0) + 0.5) == 2u;
+}
 
 // Entity transparency shows only while transparency display is on.
 fn shown(color: vec4<f32>) -> vec4<f32> {
@@ -227,15 +304,22 @@ fn shown(color: vec4<f32>) -> vec4<f32> {
     // Taken here, in uniform control flow — see check_family.
     let ddx_xz = dpdx(v.xz);
     let ddy_xz = dpdy(v.xz);
+    if behind_meshes(v.clip, v.raw_depth) {
+        discard;
+    }
 
     let inst = instances[v.instance_index];
 
+    if inst.mode != 0u && fills_left_out() {
+        discard;
+    }
     // Mode dispatch.
     if inst.mode == 1u {
         return shown(inst.color);
     } else if inst.mode == 2u {
         let proj = v.xz.x * inst.grad_cos + v.xz.y * inst.grad_sin;
-        var t = clamp((proj - inst.grad_min) / inst.grad_range, 0.0, 1.0);
+        let grad_range = select(inst.grad_range, 1.0, abs(inst.grad_range) <= 1e-12);
+        var t = clamp((proj - inst.grad_min) / grad_range, 0.0, 1.0);
         // Shape profile: cylinder mirrors around the middle, curved eases in.
         let k = inst.grad_kind & 15u;
         if k == 1u {
@@ -250,7 +334,8 @@ fn shown(color: vec4<f32>) -> vec4<f32> {
     } else if inst.mode == 3u {
         // Radial gradient: centre is (grad_cos, grad_sin), radius is grad_range.
         let d = length(v.xz - vec2<f32>(inst.grad_cos, inst.grad_sin));
-        var t = clamp(d / inst.grad_range, 0.0, 1.0);
+        let grad_range = select(inst.grad_range, 1.0, abs(inst.grad_range) <= 1e-12);
+        var t = clamp(d / grad_range, 0.0, 1.0);
         // Hemispherical shades faster near the centre (dome profile).
         if (inst.grad_kind & 15u) == 3u {
             t = sqrt(t);
@@ -264,8 +349,10 @@ fn shown(color: vec4<f32>) -> vec4<f32> {
     }
 
     // Pattern LOD. Keep every family visible until all family spacings
-    //    project below 2 px, then substitute one solid fill. A single dense
-    //    family must neither hide itself nor turn a complex hatch solid.
+    //    project below 2 px, then substitute an even tone that covers the
+    //    share of the area the lines cover (not a solid fill, which drew a
+    //    1-px-every-1.5-px pattern as if it covered all of it). A single
+    //    dense family must neither hide itself nor turn a complex hatch solid.
     var all_families_subpixel = inst.family_count > 0u && u.world_per_pixel > 0.0;
     if all_families_subpixel {
         for (var i = 0u; i < inst.family_count; i++) {
@@ -279,17 +366,29 @@ fn shown(color: vec4<f32>) -> vec4<f32> {
         }
     }
     if all_families_subpixel {
-        return shown(inst.color);
+        var uncovered = 1.0;
+        for (var i = 0u; i < inst.family_count; i++) {
+            uncovered = uncovered
+                * (1.0 - family_coverage(families[inst.family_offset + i], inst.scale));
+        }
+        if dither_threshold(v.clip.xy) < 1.0 - uncovered {
+            return shown(inst.color);
+        }
+        discard;
     }
 
     // Pattern evaluation.
     let cos_off = cos(inst.angle_offset);
+    var cov = 0.0;
     let sin_off = sin(inst.angle_offset);
     for (var i = 0u; i < inst.family_count; i++) {
         let fam = families[inst.family_offset + i];
-        if check_family(v.xz, ddx_xz, ddy_xz, fam, cos_off, sin_off, inst.scale) {
-            return shown(inst.color);
-        }
+        cov = max(cov, check_family(v.xz, ddx_xz, ddy_xz, fam, cos_off, sin_off, inst.scale));
+        if cov >= 1.0 { break; }
+    }
+    if cov > 0.0 {
+        let color = shown(inst.color);
+        return vec4<f32>(color.rgb, color.a * cov);
     }
     discard;
     // Unreachable: `discard` kills the fragment before this runs, but

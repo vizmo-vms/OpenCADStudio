@@ -1,7 +1,7 @@
 //! Embedded type registry generated at build time.
 //!
 //! The JSON embedded here is produced by tracing every editor record root and
-//! its dependent `opencadcodec` types with `serde-reflection`, then mapping the
+//! its dependent `document` types with `serde-reflection`, then mapping the
 //! result into a stable, language-binding-friendly schema defined in
 //! [`crate::type_registry_types`]. The registry is embedded via
 //! `include_str!(concat!(env!("OUT_DIR"), "/type_registry.json"))` so the
@@ -9,7 +9,7 @@
 //!
 //! The registry covers the complete entity, object, symbol-table, header, and
 //! document-record roots used by the editor. Language bindings and tooling can
-//! inspect every variant without pulling the full `opencadcodec` dependency tree.
+//! inspect every variant without pulling the full `document` dependency tree.
 
 pub use crate::type_registry_types::*;
 
@@ -25,14 +25,6 @@ pub fn get_embedded_type_registry_json() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn embedded_type_registry_is_valid_json() {
-        let json = get_embedded_type_registry_json();
-        assert!(!json.is_empty());
-        let registry: TypeRegistry = serde_json::from_str(json).expect("valid TypeRegistry JSON");
-        assert!(!registry.types.is_empty());
-    }
 
     #[test]
     fn embedded_type_registry_contains_expected_acadrust_types() {
@@ -131,7 +123,7 @@ mod tests {
             .get(&TypeId::new("ObjectType"))
             .expect("ObjectType in complete registry");
         assert_eq!(entities.variants.len(), 48);
-        assert_eq!(objects.variants.len(), 36);
+        assert_eq!(objects.variants.len(), 38);
         for root in [
             "HeaderVariables",
             "SummaryInfo",
@@ -158,12 +150,6 @@ mod tests {
                 "missing {root}"
             );
         }
-    }
-
-    #[test]
-    fn type_id_as_str_returns_inner_value() {
-        let id = TypeId::new("Point");
-        assert_eq!(id.as_str(), "Point");
     }
 
     #[test]

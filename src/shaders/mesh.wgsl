@@ -125,7 +125,7 @@ struct InstanceIn {
 };
 
 struct VertexOut {
-    @builtin(position) clip_pos:  vec4<f32>,
+    @invariant @builtin(position) clip_pos:  vec4<f32>,
     @location(0)       normal:    vec3<f32>,
     @location(1)       world_pos: vec3<f32>,
     @location(2)       uv_diffuse: vec2<f32>,
@@ -144,7 +144,7 @@ struct EdgeVertexIn {
 };
 
 struct EdgeVertexOut {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) color: vec4<f32>,
 };
 
@@ -153,17 +153,27 @@ fn relative_position(
     position_low: vec3<f32>,
     instance: MeshInstance,
 ) -> vec3<f32> {
-    let world_high = vec3<f32>(
-        dot(instance.model_row_0.xyz, position) + instance.model_row_0.w,
-        dot(instance.model_row_1.xyz, position) + instance.model_row_1.w,
-        dot(instance.model_row_2.xyz, position) + instance.model_row_2.w,
+    // Large terms cancel before small ones join: the translation against the
+    // eye first, then the rotated point, so neither a survey-placed instance
+    // nor a block drawn at survey coordinates loses its low bits to an f32
+    // sum (it cost up to half a metre).
+    let translation_high = vec3<f32>(
+        instance.model_row_0.w,
+        instance.model_row_1.w,
+        instance.model_row_2.w,
     );
-    let world_low = vec3<f32>(
+    let rotated_high = vec3<f32>(
+        dot(instance.model_row_0.xyz, position),
+        dot(instance.model_row_1.xyz, position),
+        dot(instance.model_row_2.xyz, position),
+    );
+    let rotated_low = vec3<f32>(
         dot(instance.model_row_0.xyz, position_low),
         dot(instance.model_row_1.xyz, position_low),
         dot(instance.model_row_2.xyz, position_low),
-    ) + instance.translation_low.xyz;
-    return (world_high - u.eye_high) + (world_low - u.eye_low);
+    );
+    return ((translation_high - u.eye_high) + rotated_high)
+        + (rotated_low + instance.translation_low.xyz - u.eye_low);
 }
 
 fn mesh_instance(input: InstanceIn) -> MeshInstance {
@@ -178,6 +188,11 @@ fn mesh_instance(input: InstanceIn) -> MeshInstance {
     );
 }
 
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len_sq = dot(v, v);
+    return select(fallback, v * inverseSqrt(len_sq), len_sq > 1e-12);
+}
+
 @vertex
 fn vs_main(
     v: VertexIn,
@@ -187,11 +202,14 @@ fn vs_main(
     let instance = mesh_instance(i);
     let rel = relative_position(v.position, v.position_low, instance);
     out.clip_pos  = u.view_rot * vec4<f32>(rel, 1.0);
-    out.normal    = normalize(vec3<f32>(
-        dot(instance.normal_row_0.xyz, v.normal),
-        dot(instance.normal_row_1.xyz, v.normal),
-        dot(instance.normal_row_2.xyz, v.normal),
-    ));
+    out.normal    = safe_normalize(
+        vec3<f32>(
+            dot(instance.normal_row_0.xyz, v.normal),
+            dot(instance.normal_row_1.xyz, v.normal),
+            dot(instance.normal_row_2.xyz, v.normal),
+        ),
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
     out.world_pos = rel;
     out.uv_diffuse = v.uv_diffuse;
     out.uv_specular = v.uv_specular_reflection.xy;
@@ -212,11 +230,14 @@ fn vs_main_plain(
     let instance = mesh_instance(i);
     let rel = relative_position(v.position, v.position_low, instance);
     out.clip_pos  = u.view_rot * vec4<f32>(rel, 1.0);
-    out.normal    = normalize(vec3<f32>(
-        dot(instance.normal_row_0.xyz, v.normal),
-        dot(instance.normal_row_1.xyz, v.normal),
-        dot(instance.normal_row_2.xyz, v.normal),
-    ));
+    out.normal    = safe_normalize(
+        vec3<f32>(
+            dot(instance.normal_row_0.xyz, v.normal),
+            dot(instance.normal_row_1.xyz, v.normal),
+            dot(instance.normal_row_2.xyz, v.normal),
+        ),
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
     out.world_pos = rel;
     out.uv_diffuse = vec2<f32>(0.0);
     out.uv_specular = vec2<f32>(0.0);
@@ -241,6 +262,30 @@ fn vs_edge(
     return out;
 }
 
+struct OccludedEdgeOut {
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) here: vec4<f32>,
+    // One end of the line (the same for the whole line): the dash is
+    // measured from it.
+    @location(2) @interpolate(flat) start: vec4<f32>,
+};
+
+@vertex
+fn vs_edge_occluded(
+    v: EdgeVertexIn,
+    i: InstanceIn,
+) -> OccludedEdgeOut {
+    var out: OccludedEdgeOut;
+    let instance = mesh_instance(i);
+    let rel = relative_position(v.position, v.position_low, instance);
+    out.clip_pos = u.view_rot * vec4<f32>(rel, 1.0);
+    out.color = v.color;
+    out.here = out.clip_pos;
+    out.start = out.clip_pos;
+    return out;
+}
+
 fn map_weight(uv: vec2<f32>, tiling: u32) -> f32 {
     if (tiling == 2u) {
         return select(
@@ -253,7 +298,7 @@ fn map_weight(uv: vec2<f32>, tiling: u32) -> f32 {
 }
 
 fn environment_uv(direction: vec3<f32>) -> vec2<f32> {
-    let d = normalize(direction);
+    let d = safe_normalize(direction, vec3<f32>(0.0, 0.0, 1.0));
     let longitude = atan2(d.x, -d.z) + u.environment_params.y;
     let latitude = asin(clamp(d.y, -1.0, 1.0));
     return vec2<f32>(
@@ -317,9 +362,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         // Per-triangle face normal: derivatives of the interpolated
         // world position are constant across the primitive, so every
         // fragment in the same triangle sees the same normal.
-        n = normalize(cross(dpdx(in.world_pos), dpdy(in.world_pos)));
+        n = safe_normalize(
+            cross(dpdx(in.world_pos), dpdy(in.world_pos)),
+            vec3<f32>(0.0, 0.0, 1.0),
+        );
     } else {
-        n = normalize(in.normal);
+        n = safe_normalize(in.normal, vec3<f32>(0.0, 0.0, 1.0));
     }
     // Build a derivative tangent frame from the generated material UVs. This
     // works for planar/box/cylindrical/spherical AcDbMaterial projections and
@@ -330,32 +378,40 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let duv1 = dpdx(tangent_uv);
     let duv2 = dpdy(tangent_uv);
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
-    var tangent = normalize(dp1);
-    var bitangent = normalize(cross(n, tangent));
+    var tangent = safe_normalize(dp1, vec3<f32>(1.0, 0.0, 0.0));
+    var bitangent = safe_normalize(cross(n, tangent), vec3<f32>(0.0, 1.0, 0.0));
     if (abs(det) > 1e-8) {
-        tangent = normalize((dp1 * duv2.y - dp2 * duv1.y) / det);
-        bitangent = normalize((-dp1 * duv2.x + dp2 * duv1.x) / det);
+        tangent = safe_normalize(
+            (dp1 * duv2.y - dp2 * duv1.y) / det,
+            vec3<f32>(1.0, 0.0, 0.0),
+        );
+        bitangent = safe_normalize(
+            (-dp1 * duv2.x + dp2 * duv1.x) / det,
+            vec3<f32>(0.0, 1.0, 0.0),
+        );
     }
     if (maps.present1.z != 0u) {
         let sampled = textureSample(normal_map, normal_sampler, in.uv_normal).xyz * 2.0 - 1.0;
-        let mapped = normalize(
-            tangent * sampled.x + bitangent * sampled.y + n * sampled.z
+        let mapped = safe_normalize(
+            tangent * sampled.x + bitangent * sampled.y + n * sampled.z,
+            n,
         );
         let strength = maps.blends1.z
             * map_weight(in.uv_normal, maps.tiling1.z)
             * max(surface.advanced.x, 0.0);
-        n = normalize(mix(n, mapped, clamp(strength, 0.0, 1.0)));
+        n = safe_normalize(mix(n, mapped, clamp(strength, 0.0, 1.0)), n);
     } else if (maps.present1.x != 0u) {
         let height = dot(
             textureSample(bump_map, bump_sampler, in.uv_bump).rgb,
             vec3<f32>(0.2126, 0.7152, 0.0722),
         );
         let slope = tangent * dpdx(height) + bitangent * dpdy(height);
-        n = normalize(
+        n = safe_normalize(
             n - slope
                 * maps.blends1.x
                 * map_weight(in.uv_bump, maps.tiling1.x)
-                * 4.0
+                * 4.0,
+            n,
         );
     }
 
@@ -396,7 +452,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         );
         specular_color = mix(specular_color, texel, blend);
     }
-    let view = normalize(-in.world_pos);
+    let view = safe_normalize(-in.world_pos, vec3<f32>(0.0, 0.0, 1.0));
     let gloss_exp = mix(2.0, 128.0, clamp(surface.material.x, 0.0, 1.0));
     let fresnel0 = pow(
         (max(surface.specular.w, 1.0) - 1.0) / (max(surface.specular.w, 1.0) + 1.0),
@@ -425,7 +481,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let direction_intensity = u.light_direction_intensity[index];
         let color_hotspot = u.light_color_hotspot[index];
         let attenuation_data = u.light_attenuation[index];
-        var light_vector = -normalize(direction_intensity.xyz);
+        let light_dir = safe_normalize(direction_intensity.xyz, vec3<f32>(0.0, 0.0, -1.0));
+        var light_vector = -light_dir;
         var attenuation = 1.0;
         if (position_type.w > 1.5) {
             let delta = position_type.xyz - in.world_pos;
@@ -445,10 +502,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             }
             if (position_type.w > 2.5) {
                 let source_to_fragment = -light_vector;
-                let cone = dot(
-                    source_to_fragment,
-                    normalize(direction_intensity.xyz),
-                );
+                let cone = dot(source_to_fragment, light_dir);
                 attenuation *= smoothstep(
                     attenuation_data.w,
                     color_hotspot.w,
@@ -457,7 +511,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             }
             attenuation *= photometric_web(
                 index,
-                dot(-light_vector, normalize(direction_intensity.xyz)),
+                dot(-light_vector, light_dir),
             );
         }
         let visibility = select(1.0, shadow, index == shadow_light_index);
@@ -468,7 +522,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             two_sided,
         );
         direct_light += color_hotspot.rgb * response * strength;
-        let half_vec = normalize(light_vector + view);
+        let half_vec = safe_normalize(light_vector + view, n);
         let half_response = select(
             max(dot(n, half_vec), 0.0),
             abs(dot(n, half_vec)),
@@ -594,7 +648,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 // wireframe and hidden-line edge passes so lines read at their true colour.
 @fragment
 fn fs_edge(in: EdgeVertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(surface.face_color.rgb, 1.0);
+    // The edge buffers carry their own colour (keyed by it, so instances
+    // share a buffer only with the same colour): a visual style's edge
+    // colour, or colour 7 turned against the background (#1446).
+    return vec4<f32>(in.color.rgb, 1.0);
 }
 
 // Edge fragment for filled render modes: force black so edges frame the shaded
@@ -604,18 +661,30 @@ fn fs_edge_black(_in: EdgeVertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, 1.0);
 }
 
+// HiddenLine's occluded edges: dashes of 6 px with 4 px gaps along the line.
+// ponytail: an end behind the eye (w <= 0) gives no sensible distance, so
+// such a line draws solid; clip it in the vertex shader if that shows.
+@fragment
+fn fs_edge_occluded(in: OccludedEdgeOut) -> @location(0) vec4<f32> {
+    if (in.start.w > 0.0 && in.here.w > 0.0) {
+        let half_size = u.viewport_size * 0.5;
+        let here = in.here.xy / in.here.w * half_size;
+        let start = in.start.xy / in.start.w * half_size;
+        if (fract(length(here - start) / 10.0) > 0.6) {
+            discard;
+        }
+    }
+    return vec4<f32>(in.color.rgb, 1.0);
+}
+
+// The halo mask of a selected / hovered solid: its faces in the highlight
+// colour, opaque, so the halo pass rings the outline and leaves the faces.
 @fragment
 fn fs_highlight_selected(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(
-        mix(surface.face_color.rgb, vec3<f32>(0.15, 0.55, 1.0), 0.60),
-        0.90,
-    );
+    return vec4<f32>(0.15, 0.55, 1.0, 1.0);
 }
 
 @fragment
 fn fs_highlight_hover(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(
-        mix(surface.face_color.rgb, vec3<f32>(0.95, 0.55, 0.10), 0.35),
-        0.82,
-    );
+    return vec4<f32>(0.95, 0.55, 0.10, 1.0);
 }

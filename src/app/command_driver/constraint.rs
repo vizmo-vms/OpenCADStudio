@@ -1,24 +1,29 @@
 use super::*;
+use document::EntityType;
+use crate::command::result::DocumentEdit;
 
 impl OpenCADStudio {
     pub(super) fn handle_open_auto_constrain_settings(&mut self) {
-        self.auto_constrain_saved = Some(self.auto_constrain_settings.clone());
-        self.auto_constrain_selected_row = 0;
-        self.auto_constrain_distance_input =
-            format!("{}", self.auto_constrain_settings.distance_tolerance);
-        self.auto_constrain_angle_input =
-            format!("{}", self.auto_constrain_settings.angle_tolerance_deg);
+        self.auto_constrain.auto_constrain_saved = Some(self.prefs.auto_constrain.clone());
+        self.auto_constrain.auto_constrain_selected_row = 0;
+        self.auto_constrain.auto_constrain_distance_input =
+            format!("{}", self.prefs.auto_constrain.distance_tolerance);
+        self.auto_constrain.auto_constrain_angle_input =
+            format!("{}", self.prefs.auto_constrain.angle_tolerance_deg);
         self.active_modal = Some(super::super::ModalKind::AutoConstrainSettings);
     }
 
-    pub(super) fn handle_add_parametric_constraint(&mut self, result: CmdResult) -> Option<Task<Message>> {
+    pub(super) fn handle_add_parametric_constraint(
+        &mut self,
+        result: CmdResult,
+    ) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::AddParametricConstraint {
+        let CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind,
             refs,
             driving_param,
             label,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -28,19 +33,21 @@ impl OpenCADStudio {
             (kind == ConstraintKind::Smooth && command.name() == "GCSMOOTH")
                 || (kind == ConstraintKind::Fixed && command.name() == "FXCONSTRAINT")
         });
-        if let Err(message) = self.tabs[i].scene.validate_parametric_constraint(
-            kind,
-            &refs,
-            driving_param.as_ref(),
-        ) {
+        if let Err(message) =
+            self.tabs[i]
+                .scene
+                .validate_parametric_constraint(kind, &refs, driving_param.as_ref())
+        {
             if !keep_command {
                 self.tabs[i].active_cmd = None;
             }
             self.tabs[i].snap_result = None;
             self.command_line.push_error(message);
             if keep_command {
-                if let Some(prompt) =
-                    self.tabs[i].active_cmd.as_ref().map(|command| command.prompt())
+                if let Some(prompt) = self.tabs[i]
+                    .active_cmd
+                    .as_ref()
+                    .map(|command| command.prompt())
                 {
                     self.command_line.push_info(&prompt);
                 }
@@ -76,26 +83,50 @@ impl OpenCADStudio {
         self.tabs[i]
             .scene
             .record_undo_parametric_constraints_before(scope, constraints_before);
-        let retain_size = self.constraint_solve_mode && driving_param.is_none();
-        let id = self.tabs[i].scene.parametric_constraint_set_mut(scope).add(
-            kind,
-            refs,
-            driving_param,
-        );
+        let retain_size = self.prefs.constraint_solve_mode && driving_param.is_none();
+        // The prompt names the first object as the reference, so it is held
+        // through this first solve and only the second one gives way.
+        let anchor = (kind == ConstraintKind::Parallel)
+            .then(|| refs.first().copied())
+            .flatten();
+        let moved = refs.get(1).copied();
+        let id =
+            self.tabs[i]
+                .scene
+                .parametric_constraint_set_mut(scope)
+                .add(kind, refs, driving_param);
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
+        let pre_move: Vec<(Handle, EntityType)> = match (anchor, moved) {
+            (Some(datum), Some(moved)) => self
+                .align_second_line_onto_datum(datum, moved)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
         let changes: Vec<(Handle, crate::scene::ChangeKind)> = touched
             .into_iter()
             .map(|h| (h, crate::scene::ChangeKind::Modified))
             .collect();
-        self.tabs[i].scene.bump_entities_with_parametric_policy(
-            &changes,
-            &[],
-            retain_size,
-        );
+        match anchor {
+            Some(anchor) => self.tabs[i]
+                .scene
+                .bump_entities_with_initial_parametric_policy(
+                    &changes,
+                    &[anchor],
+                    retain_size,
+                    &pre_move,
+                ),
+            None => self.tabs[i].scene.bump_entities_after_constraint_added(
+                &changes,
+                &[],
+                retain_size,
+                &[],
+            ),
+        }
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
@@ -107,14 +138,112 @@ impl OpenCADStudio {
         None
     }
 
-    pub(super) fn handle_add_equal_constraint(&mut self, result: CmdResult) -> Option<Task<Message>> {
+    /// A constraint's solve covers its whole space, so it can move geometry
+    /// the command never named. Say so: the drawing has changed somewhere
+    /// the operator was not working, and nothing else would tell them.
+    pub(crate) fn report_pending_network_moves(&mut self, i: usize) {
+        let moved = std::mem::take(&mut self.tabs[i].scene.parametrics.constraint_network_moves);
+        self.report_network_moves(moved);
+    }
+
+    fn report_network_moves(&mut self, mut moved: Vec<Handle>) {
+        moved.sort_unstable();
+        moved.dedup();
+        if moved.is_empty() {
+            return;
+        }
+        let noun = if moved.len() == 1 {
+            "entity"
+        } else {
+            "entities"
+        };
+        let handles: Vec<String> = moved.iter().map(|handle| handle.to_string()).collect();
+        self.command_line.push_output(&format!(
+            "The constraint network moved {} {noun} the command did not name: {}.",
+            moved.len(),
+            handles.join(", ")
+        ));
+    }
+
+    /// The prompt names the first object as the reference, and a line pair
+    /// that starts exactly perpendicular gives the cross-product relation no
+    /// angular gradient — the first solve would stretch the second line
+    /// instead of turning it. Seed the order the prompt promises: leave the
+    /// datum alone and turn the second line about its own start point to the
+    /// datum's nearer direction, keeping its length.
+    fn align_second_line_onto_datum(
+        &mut self,
+        datum: crate::scene::parametric_constraints::ParametricRef,
+        moving: crate::scene::parametric_constraints::ParametricRef,
+    ) -> Option<(Handle, EntityType)> {
         let i = self.active_tab;
-        let CmdResult::AddEqualConstraint {
+        let datum_line = self.tabs[i]
+            .scene
+            .session.document
+            .get_entity(datum.entity)
+            .and_then(|entity| match entity {
+                document::EntityType::Line(line) if datum.marker.is_none() => Some(line.clone()),
+                _ => None,
+            })?;
+        if moving.marker.is_some() {
+            return None;
+        }
+        let before = self.tabs[i].scene.session.document.get_entity_arc(moving.entity)?;
+        let document::EntityType::Line(moving_line) = before.as_ref() else {
+            return None;
+        };
+        let (ax, ay) = (
+            datum_line.end.x - datum_line.start.x,
+            datum_line.end.y - datum_line.start.y,
+        );
+        let (bx, by) = (
+            moving_line.end.x - moving_line.start.x,
+            moving_line.end.y - moving_line.start.y,
+        );
+        let datum_len = ax.hypot(ay);
+        let moving_len = bx.hypot(by);
+        if datum_len <= 1.0e-12 || moving_len <= 1.0e-12 {
+            return None;
+        }
+        let mut tx = ax / datum_len;
+        let mut ty = ay / datum_len;
+        // The nearer of the two directions, so an already-parallel pair that
+        // happens to run opposite ways takes no turn at all.
+        if bx * tx + by * ty < 0.0 {
+            tx = -tx;
+            ty = -ty;
+        }
+        let end = document::types::Vector3::new(
+            moving_line.start.x + tx * moving_len,
+            moving_line.start.y + ty * moving_len,
+            moving_line.end.z,
+        );
+        if end == moving_line.end {
+            return None;
+        }
+        self.tabs[i]
+            .scene
+            .record_undo_before(moving.entity, Some(before.clone()));
+        if let Some(document::EntityType::Line(line)) =
+            self.tabs[i].scene.session.document.get_entity_mut(moving.entity)
+        {
+            line.end = end;
+        }
+        self.tabs[i].scene.mark_entity_dirty(moving.entity);
+        Some((moving.entity, before.as_ref().clone()))
+    }
+
+    pub(super) fn handle_add_equal_constraint(
+        &mut self,
+        result: CmdResult,
+    ) -> Option<Task<Message>> {
+        let i = self.active_tab;
+        let CmdResult::Edit(DocumentEdit::AddEqualConstraint {
             first,
             others,
             multiple,
             label,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -130,17 +259,15 @@ impl OpenCADStudio {
         for other in others {
             let refs = [first, other];
             if other == first
-                || self
-                    .tabs[i]
+                || self.tabs[i]
                     .scene
                     .validate_parametric_constraint(ConstraintKind::Equal, &refs, None)
                     .is_err()
-                || equal_size_follower(&self.tabs[i].scene.document, first, other)
-                    .is_none()
+                || equal_size_follower(&self.tabs[i].scene.session.document, first, other).is_none()
             {
                 // The reference names the kind the first object
                 // asks for.
-                let message = match equal_size(&self.tabs[i].scene.document, first) {
+                let message = match equal_size(&self.tabs[i].scene.session.document, first) {
                     Some(EqualSize::Radius(_)) => EqualConstraintCommand::INVALID_RADIUS_OBJECT,
                     _ => EqualConstraintCommand::INVALID_LENGTH_OBJECT,
                 };
@@ -168,8 +295,10 @@ impl OpenCADStudio {
         // reference; Multiple keeps asking anyway.
         let keep = (multiple && !finishing) || (!multiple && followers.is_empty());
         if keep {
-            if let Some(prompt) =
-                self.tabs[i].active_cmd.as_ref().map(|command| command.prompt())
+            if let Some(prompt) = self.tabs[i]
+                .active_cmd
+                .as_ref()
+                .map(|command| command.prompt())
             {
                 self.command_line.push_info(&prompt);
             }
@@ -178,7 +307,7 @@ impl OpenCADStudio {
         }
         self.tabs[i].snap_result = None;
         if finishing {
-            let summary = match equal_size(&self.tabs[i].scene.document, first) {
+            let summary = match equal_size(&self.tabs[i].scene.session.document, first) {
                 Some(EqualSize::Radius(_)) => "Radius of objects made equal",
                 _ => "Length of objects made equal",
             };
@@ -204,34 +333,49 @@ impl OpenCADStudio {
         self.tabs[i]
             .scene
             .record_undo_parametric_constraints_before(scope, constraints_before);
+        // Taken before the follower resize below so the published delta still
+        // names a follower the reference actually resized.
+        let pre_move: Vec<(Handle, EntityType)> = touched
+            .iter()
+            .filter_map(|handle| {
+                self.tabs[i]
+                    .scene
+                    .session.document
+                    .get_entity(*handle)
+                    .cloned()
+                    .map(|entity| (*handle, entity))
+            })
+            .collect();
         // The reference resizes the follower in place — its start (a
         // circle its center) and direction stay, only its length or
         // radius takes the first object's — so do that first and let
         // the relation then hold what already fits.
         for follower in &followers {
             if let Some(resized) =
-                equal_size_follower(&self.tabs[i].scene.document, first, *follower)
+                equal_size_follower(&self.tabs[i].scene.session.document, first, *follower)
             {
                 self.tabs[i].scene.update_entity(resized);
             }
-            let id = self.tabs[i]
-                .scene
-                .parametric_constraint_set_mut(scope)
-                .add(ConstraintKind::Equal, vec![first, *follower], None);
+            let id = self.tabs[i].scene.parametric_constraint_set_mut(scope).add(
+                ConstraintKind::Equal,
+                vec![first, *follower],
+                None,
+            );
             self.tabs[i].scene.note_parametric_constraint_applied(
                 scope,
                 id,
-                self.constraint_bar_display,
+                self.prefs.constraint_bar_display,
             );
         }
         let changes = touched
             .into_iter()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
             .collect::<Vec<_>>();
-        self.tabs[i].scene.bump_entities_with_parametric_policy(
+        self.tabs[i].scene.bump_entities_after_constraint_added(
             &changes,
             &[],
-            self.constraint_solve_mode,
+            self.prefs.constraint_solve_mode,
+            &pre_move,
         );
         self.tabs[i].dirty = true;
         self.refresh_properties();
@@ -251,13 +395,10 @@ impl OpenCADStudio {
         };
         let scope = self.tabs[i].current_parametric_scope();
         let resolved = {
-            let document = &self.tabs[i].scene.document;
-            let world =
-                codec::types::Vector3::new(pick.point.x, pick.point.y, pick.point.z);
+            let document = &self.tabs[i].scene.session.document;
+            let world = document::types::Vector3::new(pick.point.x, pick.point.y, pick.point.z);
             let reference = match pick.handle {
-                Some(handle) => {
-                    nearest_parametric_point_on_entity(document, scope, handle, world)
-                }
+                Some(handle) => nearest_parametric_point_on_entity(document, scope, handle, world),
                 None => nearest_parametric_point(document, scope, world, None),
             };
             reference.map(|reference| {
@@ -277,16 +418,40 @@ impl OpenCADStudio {
         let result = self.tabs[i]
             .active_cmd
             .as_mut()
-            .map(|command| command.accept_constraint_point(reference, point));
+            .map(|command| command.constraint_pick_mut().map_or(crate::command::CmdResult::NeedPoint, |c| c.accept_constraint_point(reference, point)));
         match result {
             Some(result) => self.apply_cmd_result(result),
             None => Task::none(),
         }
     }
 
-    pub(super) fn handle_add_dimensional_constraint(&mut self, result: CmdResult) -> Option<Task<Message>> {
+    /// The record the label keeps from creation: a model-space dimension names
+    /// the anonymous block that draws it, and that block holds the geometry the
+    /// solve left. Save reuses the same cache.
+    fn complete_created_dimension(
+        &mut self,
+        tab: usize,
+        dimension: document::Handle,
+        scope: crate::scene::parametric_constraints::ParametricScope,
+    ) {
+        if scope == crate::scene::parametric_constraints::ParametricScope::ModelSpace {
+            if let Some(document::EntityType::Dimension(d)) =
+                self.tabs[tab].scene.session.document.get_entity_mut(dimension)
+            {
+                d.base_mut().common.entity_mode = Some(2);
+            }
+        }
+        crate::modules::draw::modify::explode::bake_dimension_blocks(
+            &mut self.tabs[tab].scene.session.document,
+        );
+    }
+
+    pub(super) fn handle_add_dimensional_constraint(
+        &mut self,
+        result: CmdResult,
+    ) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::AddDimensionalConstraint {
+        let CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
             kind,
             first,
             second,
@@ -299,7 +464,7 @@ impl OpenCADStudio {
             expression,
             renamed,
             label,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -331,6 +496,9 @@ impl OpenCADStudio {
             self.command_line
                 .push_output("The constraint already exists on the selected objects.");
             self.tabs[i].active_cmd = None;
+            // The dimension that followed the cursor goes with the command;
+            // nothing redraws the preview once no command is active.
+            self.tabs[i].scene.clear_preview_wire();
             self.tabs[i].snap_result = None;
             return Some(Task::none());
         }
@@ -351,7 +519,7 @@ impl OpenCADStudio {
             return Some(Task::none());
         }
         let anchors = crate::scene::parametric_constraints::dimensional_anchor_refs(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &refs,
         );
         let name = name.trim().to_string();
@@ -384,23 +552,18 @@ impl OpenCADStudio {
         };
         // DCFORM Annotational: an ordinary plotted dimension on the
         // current layer that shows the value at dimension precision.
-        let annotational = self.constraint_form_annotational;
+        let annotational = self.constraint_ui.constraint_form_annotational;
         let text = dynamic_dimension_text(
             &name,
             value,
-            self.tabs[i].scene.constraint_name_format,
+            self.tabs[i].scene.parametrics.constraint_name_format,
             false,
             Some(&expression),
             annotational,
             None,
         );
         let mut entity = if kind == ConstraintKind::Distance {
-            aligned_dim::aligned_dimension_entity(
-                first_point,
-                second_point,
-                location,
-                Some(text),
-            )
+            aligned_dim::aligned_dimension_entity(first_point, second_point, location, Some(text))
         } else {
             linear_dim::linear_dimension_entity(
                 first_point,
@@ -411,7 +574,7 @@ impl OpenCADStudio {
             )
         };
         crate::scene::creation_style::apply_current_creation_styles(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &mut entity,
         );
         if annotational {
@@ -426,7 +589,7 @@ impl OpenCADStudio {
             entity.as_entity_mut().set_layer(
                 crate::scene::parametric_constraints::DYNAMIC_DIMENSION_LAYER.to_string(),
             );
-            entity.common_mut().color = codec::types::Color::Rgb {
+            entity.common_mut().color = document::types::Color::Rgb {
                 r: 103,
                 g: 109,
                 b: 118,
@@ -449,27 +612,25 @@ impl OpenCADStudio {
         self.tabs[i]
             .scene
             .record_undo_parametric_constraints_before(scope, constraints_before);
-        self.tabs[i].scene.record_undo_named_parameters_before();
-        self.tabs[i].scene.named_parameters = table;
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.named_parameters = table;
         let dimension = self.tabs[i].scene.add_entity(entity);
         let set = self.tabs[i].scene.parametric_constraint_set_mut(scope);
         let id = set.add(kind, refs, Some(DrivingValue::Named(name)));
         if direction.is_some() {
             if let Some(constraint) = set.constraints.iter_mut().find(|c| c.id == id) {
-                constraint.distance_direction_type =
-                    distance_direction_type::PERPENDICULAR_TO_LINE;
+                constraint.distance_direction_type = distance_direction_type::PERPENDICULAR_TO_LINE;
             }
         }
         set.dimensions.insert(id, dimension);
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
-        self.tabs[i].scene.attach_dimension_association(
-            dimension,
-            vec![Some(first.entity), Some(second.entity)],
-        );
+        self.tabs[i]
+            .scene
+            .attach_dimension_association(dimension, vec![Some(first.entity), Some(second.entity)]);
         let changes: Vec<(Handle, crate::scene::ChangeKind)> = touched
             .into_iter()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
@@ -480,12 +641,14 @@ impl OpenCADStudio {
         // `retain_size`: the typed value is the new length.
         self.tabs[i]
             .scene
-            .bump_entities_with_parametric_policy(&changes, &anchors, false);
+            .bump_entities_after_constraint_added(&changes, &anchors, false, &[]);
         // DYNCONSTRAINTDISPLAY 0 also keeps a new dynamic dimension off screen.
         self.tabs[i].scene.refresh_hidden_dynamic_dimensions();
         self.tabs[i].scene.refresh_dynamic_dimension_scales(true);
+        self.complete_created_dimension(i, dimension, scope);
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
+        self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].snap_result = None;
         self.refresh_properties();
         if let Some(pd) = pending {
@@ -494,9 +657,12 @@ impl OpenCADStudio {
         None
     }
 
-    pub(super) fn handle_add_radial_constraint(&mut self, result: CmdResult) -> Option<Task<Message>> {
+    pub(super) fn handle_add_radial_constraint(
+        &mut self,
+        result: CmdResult,
+    ) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::AddRadialConstraint {
+        let CmdResult::Edit(DocumentEdit::AddRadialConstraint {
             circle,
             center,
             radius,
@@ -505,7 +671,7 @@ impl OpenCADStudio {
             name,
             expression,
             renamed,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -530,10 +696,7 @@ impl OpenCADStudio {
             .is_some_and(|set| {
                 set.constraints.iter().any(|c| {
                     c.enabled
-                        && matches!(
-                            c.kind,
-                            ConstraintKind::Radius | ConstraintKind::Diameter
-                        )
+                        && matches!(c.kind, ConstraintKind::Radius | ConstraintKind::Diameter)
                         && c.refs.iter().any(|r| r.entity == circle.entity)
                 })
             });
@@ -541,6 +704,7 @@ impl OpenCADStudio {
             self.command_line
                 .push_output("The constraint already exists on the selected objects.");
             self.tabs[i].active_cmd = None;
+            self.tabs[i].scene.clear_preview_wire();
             self.tabs[i].snap_result = None;
             return Some(Task::none());
         }
@@ -582,11 +746,11 @@ impl OpenCADStudio {
                 return Some(Task::none());
             }
         };
-        let annotational = self.constraint_form_annotational;
+        let annotational = self.constraint_ui.constraint_form_annotational;
         let text = dynamic_dimension_text(
             &name,
             value,
-            self.tabs[i].scene.constraint_name_format,
+            self.tabs[i].scene.parametrics.constraint_name_format,
             false,
             Some(&expression),
             annotational,
@@ -602,7 +766,7 @@ impl OpenCADStudio {
             return Some(Task::none());
         };
         crate::scene::creation_style::apply_current_creation_styles(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &mut entity,
         );
         if annotational {
@@ -614,7 +778,7 @@ impl OpenCADStudio {
             entity.as_entity_mut().set_layer(
                 crate::scene::parametric_constraints::DYNAMIC_DIMENSION_LAYER.to_string(),
             );
-            entity.common_mut().color = codec::types::Color::Rgb {
+            entity.common_mut().color = document::types::Color::Rgb {
                 r: 103,
                 g: 109,
                 b: 118,
@@ -642,8 +806,8 @@ impl OpenCADStudio {
         self.tabs[i]
             .scene
             .record_undo_parametric_constraints_before(scope, constraints_before);
-        self.tabs[i].scene.record_undo_named_parameters_before();
-        self.tabs[i].scene.named_parameters = table;
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.named_parameters = table;
         let dimension = self.tabs[i].scene.add_entity(entity);
         let set = self.tabs[i].scene.parametric_constraint_set_mut(scope);
         let id = set.add(kind, refs, Some(DrivingValue::Named(name)));
@@ -651,7 +815,7 @@ impl OpenCADStudio {
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
         self.tabs[i]
             .scene
@@ -659,11 +823,13 @@ impl OpenCADStudio {
         let changes = vec![(circle.entity, crate::scene::ChangeKind::Modified)];
         self.tabs[i]
             .scene
-            .bump_entities_with_parametric_policy(&changes, &anchors, false);
+            .bump_entities_after_constraint_added(&changes, &anchors, false, &[]);
         self.tabs[i].scene.refresh_hidden_dynamic_dimensions();
         self.tabs[i].scene.refresh_dynamic_dimension_scales(true);
+        self.complete_created_dimension(i, dimension, scope);
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
+        self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].snap_result = None;
         self.refresh_properties();
         if let Some(pd) = pending {
@@ -672,9 +838,12 @@ impl OpenCADStudio {
         None
     }
 
-    pub(super) fn handle_add_angular_constraint(&mut self, result: CmdResult) -> Option<Task<Message>> {
+    pub(super) fn handle_add_angular_constraint(
+        &mut self,
+        result: CmdResult,
+    ) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::AddAngularConstraint {
+        let CmdResult::Edit(DocumentEdit::AddAngularConstraint {
             refs,
             points,
             location,
@@ -682,7 +851,7 @@ impl OpenCADStudio {
             name,
             expression,
             renamed,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -719,6 +888,7 @@ impl OpenCADStudio {
             self.command_line
                 .push_output("The constraint already exists on the selected objects.");
             self.tabs[i].active_cmd = None;
+            self.tabs[i].scene.clear_preview_wire();
             self.tabs[i].snap_result = None;
             return Some(Task::none());
         }
@@ -758,12 +928,12 @@ impl OpenCADStudio {
                 return Some(Task::none());
             }
         };
-        let annotational = self.constraint_form_annotational;
-        let decimals = angle_decimals(&self.tabs[i].scene.document, None);
+        let annotational = self.constraint_ui.constraint_form_annotational;
+        let decimals = angle_decimals(&self.tabs[i].scene.session.document, None);
         let text = dynamic_dimension_text(
             &name,
             value,
-            self.tabs[i].scene.constraint_name_format,
+            self.tabs[i].scene.parametrics.constraint_name_format,
             false,
             Some(&expression),
             annotational,
@@ -771,11 +941,20 @@ impl OpenCADStudio {
         );
         let entity = if kind == ConstraintKind::Angle {
             angular_dim::angular_two_line_entity(
-                points[0], points[1], points[2], points[3], location, Some(text),
+                points[0],
+                points[1],
+                points[2],
+                points[3],
+                location,
+                Some(text),
             )
         } else {
             angular_dim::angular_three_point_entity(
-                points[0], points[1], points[2], location, Some(text),
+                points[0],
+                points[1],
+                points[2],
+                location,
+                Some(text),
             )
         };
         let Some(mut entity) = entity else {
@@ -783,7 +962,7 @@ impl OpenCADStudio {
             return Some(Task::none());
         };
         crate::scene::creation_style::apply_current_creation_styles(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &mut entity,
         );
         if annotational {
@@ -795,7 +974,7 @@ impl OpenCADStudio {
             entity.as_entity_mut().set_layer(
                 crate::scene::parametric_constraints::DYNAMIC_DIMENSION_LAYER.to_string(),
             );
-            entity.common_mut().color = codec::types::Color::Rgb {
+            entity.common_mut().color = document::types::Color::Rgb {
                 r: 103,
                 g: 109,
                 b: 118,
@@ -818,7 +997,7 @@ impl OpenCADStudio {
         // value other than the measured one turns the other side.
         let anchors: Vec<ParametricRef> =
             crate::scene::parametric_constraints::dimensional_anchor_refs(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 &refs,
             );
         let association = if kind == ConstraintKind::Angle {
@@ -839,8 +1018,8 @@ impl OpenCADStudio {
         self.tabs[i]
             .scene
             .record_undo_parametric_constraints_before(scope, constraints_before);
-        self.tabs[i].scene.record_undo_named_parameters_before();
-        self.tabs[i].scene.named_parameters = table;
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.named_parameters = table;
         let dimension = self.tabs[i].scene.add_entity(entity);
         let set = self.tabs[i].scene.parametric_constraint_set_mut(scope);
         let id = set.add(kind, refs, Some(DrivingValue::Named(name)));
@@ -851,7 +1030,7 @@ impl OpenCADStudio {
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
         self.tabs[i]
             .scene
@@ -860,13 +1039,22 @@ impl OpenCADStudio {
             .into_iter()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
             .collect();
-        self.tabs[i]
-            .scene
-            .bump_entities_with_parametric_policy(&changes, &anchors, false);
+        // A corner between two sides is an angle, not a size: the sides keep
+        // the lengths they were drawn with. The 3-point form reaches its
+        // corner through the picked points' own entities, so it keeps the
+        // solver's freedom to resize them.
+        self.tabs[i].scene.bump_entities_after_constraint_added(
+            &changes,
+            &anchors,
+            self.prefs.constraint_solve_mode && kind == ConstraintKind::Angle,
+            &[],
+        );
         self.tabs[i].scene.refresh_hidden_dynamic_dimensions();
         self.tabs[i].scene.refresh_dynamic_dimension_scales(true);
+        self.complete_created_dimension(i, dimension, scope);
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
+        self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].snap_result = None;
         self.refresh_properties();
         if let Some(pd) = pending {
@@ -877,13 +1065,13 @@ impl OpenCADStudio {
 
     pub(super) fn handle_make_parallel(&mut self, result: CmdResult) -> Task<Message> {
         let i = self.active_tab;
-        let CmdResult::MakeParallel {
+        let CmdResult::Edit(DocumentEdit::MakeParallel {
             first_line,
             first_ends,
             first_pick,
             second_line,
             second_ends,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -904,7 +1092,7 @@ impl OpenCADStudio {
         // line and boxed: this arm's locals would otherwise sit in
         // `apply_cmd_result`'s frame, which is on every click's stack.
         let placed_entity = two_lines_placed_entity(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             first_ends,
             first_pick,
             second_line,
@@ -927,9 +1115,7 @@ impl OpenCADStudio {
                 .parametric_constraint_set(scope)
                 .cloned()
                 .unwrap_or_else(|| {
-                    crate::scene::parametric_constraints::ParametricConstraintSet::new(
-                        scope,
-                    )
+                    crate::scene::parametric_constraints::ParametricConstraintSet::new(scope)
                 });
             let pending = self.begin_undo(i, "Parallel constraint", 1, true);
             if let Some(entity) = placed_entity {
@@ -944,17 +1130,18 @@ impl OpenCADStudio {
                 self.tabs[i].scene.note_parametric_constraint_applied(
                     scope,
                     id,
-                    self.constraint_bar_display,
+                    self.prefs.constraint_bar_display,
                 );
             }
             // Both lines' ends hold the placement; the solve only
             // settles whatever else is tied to them.
             let mut pins = first_ends.to_vec();
             pins.extend(second_ends);
-            self.tabs[i].scene.bump_entities_with_parametric_policy(
+            self.tabs[i].scene.bump_entities_after_constraint_added(
                 &[(second_line.entity, crate::scene::ChangeKind::Modified)],
                 &pins,
-                self.constraint_solve_mode,
+                self.prefs.constraint_solve_mode,
+                &[],
             );
             self.tabs[i].dirty = true;
             if let Some(pd) = pending {
@@ -962,7 +1149,7 @@ impl OpenCADStudio {
             }
         }
         let ends = {
-            let document = &self.tabs[i].scene.document;
+            let document = &self.tabs[i].scene.session.document;
             document.get_entity(second_line.entity).and_then(|entity| {
                 let world = |reference: crate::scene::parametric_constraints::ParametricRef| {
                     let point = resolve_point(entity, reference.marker?)?;
@@ -979,7 +1166,7 @@ impl OpenCADStudio {
         let result = self.tabs[i]
             .active_cmd
             .as_mut()
-            .map(|command| command.accept_parallel_line(ends));
+            .map(|command| command.constraint_pick_mut().map_or(crate::command::CmdResult::NeedPoint, |c| c.accept_parallel_line(ends)));
         match result {
             Some(result) => self.apply_cmd_result(result),
             None => Task::none(),
@@ -998,14 +1185,11 @@ impl OpenCADStudio {
         };
 
         let scope = self.tabs[i].current_parametric_scope();
-        let document = &self.tabs[i].scene.document;
-        let world =
-            codec::types::Vector3::new(pick.point.x, pick.point.y, pick.point.z);
+        let document = &self.tabs[i].scene.session.document;
+        let world = document::types::Vector3::new(pick.point.x, pick.point.y, pick.point.z);
         let resolved = match (pick.whole_curve, pick.handle) {
-            (true, Some(handle)) => {
-                parametric_curve_ref_for_pick(document, scope, handle, world)
-                    .ok_or(FixConstraintCommand::INVALID_OBJECT)
-            }
+            (true, Some(handle)) => parametric_curve_ref_for_pick(document, scope, handle, world)
+                .ok_or(FixConstraintCommand::INVALID_OBJECT),
             (true, None) => Err(FixConstraintCommand::NO_OBJECT),
             (false, Some(handle)) => {
                 nearest_parametric_point_on_entity(document, scope, handle, world)
@@ -1020,27 +1204,21 @@ impl OpenCADStudio {
             let supported = !pick.whole_curve
                 || self.tabs[i]
                     .scene
-                    .validate_parametric_constraint(
-                        ConstraintKind::Fixed,
-                        &[reference],
-                        None,
-                    )
+                    .validate_parametric_constraint(ConstraintKind::Fixed, &[reference], None)
                     .is_ok();
             supported
                 .then_some(reference)
                 .ok_or(FixConstraintCommand::INVALID_OBJECT)
         });
         match resolved {
-            Ok(reference) => self.apply_cmd_result(CmdResult::AddParametricConstraint {
+            Ok(reference) => self.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
                 kind: ConstraintKind::Fixed,
                 refs: vec![reference],
                 driving_param: None,
                 label: "Fixed constraint",
-            }),
+            })),
             // A miss re-prompts: `ReportError` keeps the command.
-            Err(message) => {
-                self.apply_cmd_result(CmdResult::ReportError(message.to_string()))
-            }
+            Err(message) => self.apply_cmd_result(CmdResult::ReportError(message.to_string())),
         }
     }
 
@@ -1057,9 +1235,9 @@ impl OpenCADStudio {
         // asks for it again; a hit moves on to the second point.
         let scope = self.tabs[i].current_parametric_scope();
         let found = nearest_parametric_point(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             scope,
-            codec::types::Vector3::new(pick.point.x, pick.point.y, pick.point.z),
+            document::types::Vector3::new(pick.point.x, pick.point.y, pick.point.z),
             None,
         )
         .is_some();
@@ -1075,14 +1253,17 @@ impl OpenCADStudio {
         Task::none()
     }
 
-    pub(super) fn handle_add_horizontal_constraint(&mut self, result: CmdResult) -> Option<Task<Message>> {
+    pub(super) fn handle_add_horizontal_constraint(
+        &mut self,
+        result: CmdResult,
+    ) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::AddHorizontalConstraint {
+        let CmdResult::Edit(DocumentEdit::AddHorizontalConstraint {
             kind,
             selection,
             direction,
             label,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -1096,9 +1277,8 @@ impl OpenCADStudio {
         let vertical = kind == ConstraintKind::Vertical;
         let axis = if vertical { "Vertical" } else { "Horizontal" };
         let scope = self.tabs[i].current_parametric_scope();
-        let to_world = |point: glam::DVec3| {
-            codec::types::Vector3::new(point.x, point.y, point.z)
-        };
+        let to_world =
+            |point: glam::DVec3| document::types::Vector3::new(point.x, point.y, point.z);
         let (refs, initial_fixed) = match selection {
             HorizontalConstraintSelection::Reference(reference) => {
                 // The reference turns the object about its first
@@ -1123,14 +1303,14 @@ impl OpenCADStudio {
                 let resolve = |pick: crate::command::CoincidentPick| {
                     if let Some(handle) = pick.handle {
                         nearest_parametric_point_on_entity(
-                            &self.tabs[i].scene.document,
+                            &self.tabs[i].scene.session.document,
                             scope,
                             handle,
                             to_world(pick.point),
                         )
                     } else {
                         nearest_parametric_point(
-                            &self.tabs[i].scene.document,
+                            &self.tabs[i].scene.session.document,
                             scope,
                             to_world(pick.point),
                             None,
@@ -1175,19 +1355,19 @@ impl OpenCADStudio {
             ));
             return Some(Task::none());
         }
-        let direction = codec::types::Vector3::new(
+        let direction = document::types::Vector3::new(
             direction.x / axis_length,
             direction.y / axis_length,
             0.0,
         );
-        if let Err(message) =
-            self.tabs[i].scene.validate_parametric_constraint(kind, &refs, None)
+        if let Err(message) = self.tabs[i]
+            .scene
+            .validate_parametric_constraint(kind, &refs, None)
         {
             self.command_line.push_error(message);
             return Some(Task::none());
         }
-        if self
-            .tabs[i]
+        if self.tabs[i]
             .scene
             .parametric_constraint_set(scope)
             .is_some_and(|set| set.contains_axis_constraint(kind, &refs, direction))
@@ -1215,6 +1395,19 @@ impl OpenCADStudio {
         self.tabs[i]
             .scene
             .record_undo_parametric_constraints_before(scope, constraints_before);
+        // Taken before the pre-alignment writes below so the published delta
+        // still names the object the reference turned onto the axis.
+        let pre_move: Vec<(Handle, EntityType)> = touched
+            .iter()
+            .filter_map(|handle| {
+                self.tabs[i]
+                    .scene
+                    .session.document
+                    .get_entity(*handle)
+                    .cloned()
+                    .map(|entity| (*handle, entity))
+            })
+            .collect();
         // Two points on different objects: the reference slides the
         // second object rigidly onto the axis through the first
         // point instead of re-solving its shape, so move it first
@@ -1224,7 +1417,7 @@ impl OpenCADStudio {
                 let position = |reference: &ParametricRef| {
                     self.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .get_entity(reference.entity)
                         .zip(reference.marker)
                         .and_then(|(entity, marker)| resolve_point(entity, marker))
@@ -1255,7 +1448,7 @@ impl OpenCADStudio {
         // constraint hold what already fits.
         if let Some((handle, anchor, end, vertex)) =
             crate::scene::parametric_constraints::axis_alignment_target(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 &refs,
             )
         {
@@ -1271,8 +1464,7 @@ impl OpenCADStudio {
             if length > 1.0e-9 && angle.abs() > 1.0e-9 {
                 match vertex {
                     Some(index) => {
-                        let moved =
-                            self.tabs[i].scene.document.get_entity(handle).cloned();
+                        let moved = self.tabs[i].scene.session.document.get_entity(handle).cloned();
                         if let Some(mut entity) = moved {
                             if crate::scene::parametric_constraints::set_polyline_vertex(
                                 &mut entity,
@@ -1302,16 +1494,17 @@ impl OpenCADStudio {
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
         let changes = touched
             .into_iter()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
             .collect::<Vec<_>>();
-        self.tabs[i].scene.bump_entities_with_parametric_policy(
+        self.tabs[i].scene.bump_entities_after_constraint_added(
             &changes,
             &initial_fixed,
-            self.constraint_solve_mode,
+            self.prefs.constraint_solve_mode,
+            &pre_move,
         );
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
@@ -1336,20 +1529,19 @@ impl OpenCADStudio {
         use crate::scene::parametric_constraints::ConstraintKind;
 
         let scope = self.tabs[i].current_parametric_scope();
-        let to_world = |point: glam::DVec3| {
-            codec::types::Vector3::new(point.x, point.y, point.z)
-        };
+        let to_world =
+            |point: glam::DVec3| document::types::Vector3::new(point.x, point.y, point.z);
         let resolve_point = |pick: crate::command::CoincidentPick| {
             if let Some(handle) = pick.handle {
                 crate::scene::parametric_constraints::nearest_parametric_point_on_entity(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     scope,
                     handle,
                     to_world(pick.point),
                 )
             } else {
                 crate::scene::parametric_constraints::nearest_parametric_point(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     scope,
                     to_world(pick.point),
                     None,
@@ -1359,8 +1551,7 @@ impl OpenCADStudio {
         let (first, second) = match selection {
             SymmetricConstraintSelection::Objects(first, second) => (first, second),
             SymmetricConstraintSelection::Points(first, second) => {
-                let (Some(first), Some(second)) =
-                    (resolve_point(first), resolve_point(second))
+                let (Some(first), Some(second)) = (resolve_point(first), resolve_point(second))
                 else {
                     self.command_line.push_error(
                         "Symmetric: select supported endpoints, centers, midpoints, or vertices.",
@@ -1370,10 +1561,7 @@ impl OpenCADStudio {
                 (first, second)
             }
         };
-        if first == second
-            || axis.entity == first.entity
-            || axis.entity == second.entity
-        {
+        if first == second || axis.entity == first.entity || axis.entity == second.entity {
             self.command_line
                 .push_error("Symmetric: select two different references and a separate line axis.");
             return Some(Task::none());
@@ -1432,17 +1620,15 @@ impl OpenCADStudio {
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
         let changes = touched
             .into_iter()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
             .collect::<Vec<_>>();
-        self.tabs[i].scene.bump_entities_with_initial_parametric_policy(
-            &changes,
-            &[first, axis],
-            false,
-        );
+        self.tabs[i]
+            .scene
+            .bump_entities_with_initial_parametric_policy(&changes, &[first, axis], false, &[]);
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
@@ -1455,15 +1641,18 @@ impl OpenCADStudio {
         None
     }
 
-    pub(super) fn handle_add_perpendicular_constraint(&mut self, result: CmdResult) -> Option<Task<Message>> {
+    pub(super) fn handle_add_perpendicular_constraint(
+        &mut self,
+        result: CmdResult,
+    ) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::AddPerpendicularConstraint {
+        let CmdResult::Edit(DocumentEdit::AddPerpendicularConstraint {
             first,
             second,
             first_fixed,
             second_start,
             label,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -1505,17 +1694,20 @@ impl OpenCADStudio {
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
         let changes = touched
             .into_iter()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
             .collect::<Vec<_>>();
-        self.tabs[i].scene.bump_entities_with_initial_parametric_policy(
-            &changes,
-            &[first_fixed, second_start],
-            true,
-        );
+        self.tabs[i]
+            .scene
+            .bump_entities_with_initial_parametric_policy(
+                &changes,
+                &[first_fixed, second_start],
+                true,
+                &[],
+            );
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
@@ -1537,11 +1729,11 @@ impl OpenCADStudio {
         use crate::scene::parametric_constraints::ConstraintKind;
 
         let refs = vec![first, second];
-        if let Err(message) = self.tabs[i].scene.validate_parametric_constraint(
-            ConstraintKind::Tangent,
-            &refs,
-            None,
-        ) {
+        if let Err(message) =
+            self.tabs[i]
+                .scene
+                .validate_parametric_constraint(ConstraintKind::Tangent, &refs, None)
+        {
             self.tabs[i].active_cmd = None;
             self.tabs[i].snap_result = None;
             self.command_line.push_error(message);
@@ -1572,17 +1764,22 @@ impl OpenCADStudio {
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
         let changes = touched
             .into_iter()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
             .collect::<Vec<_>>();
-        self.tabs[i].scene.bump_entities_with_initial_parametric_policy(
-            &changes,
-            &[first],
-            true,
-        );
+        // The prompt names the first object as the reference; a tangent solve
+        // from scratch is free to turn the moving line and carry it across
+        // the plane. Seed the smallest move before solving.
+        let pre_move: Vec<(Handle, EntityType)> = self
+            .slide_second_line_onto_tangent(first, second)
+            .into_iter()
+            .collect();
+        self.tabs[i]
+            .scene
+            .bump_entities_with_initial_parametric_policy(&changes, &[first], true, &pre_move);
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
@@ -1592,6 +1789,72 @@ impl OpenCADStudio {
             self.commit_undo_delta(i, pd);
         }
         None
+    }
+
+    /// Slide the second-picked line along its own normal until the datum
+    /// circle touches it. The direction and length stay put, so the seeded
+    /// state is exactly tangent and the solve has nothing left to project.
+    fn slide_second_line_onto_tangent(
+        &mut self,
+        datum: crate::scene::parametric_constraints::ParametricRef,
+        moving: crate::scene::parametric_constraints::ParametricRef,
+    ) -> Option<(Handle, EntityType)> {
+        let i = self.active_tab;
+        if datum.marker.is_some() || moving.marker.is_some() {
+            return None;
+        }
+        let (cx, cy, radius) = {
+            let document = &self.tabs[i].scene.session.document;
+            match document.get_entity(datum.entity)? {
+                document::EntityType::Circle(circle) => {
+                    (circle.center.x, circle.center.y, circle.radius)
+                }
+                document::EntityType::Arc(arc) => (arc.center.x, arc.center.y, arc.radius),
+                _ => return None,
+            }
+        };
+        let before = self.tabs[i].scene.session.document.get_entity_arc(moving.entity)?;
+        let document::EntityType::Line(line) = before.as_ref() else {
+            return None;
+        };
+        let (dx, dy) = (line.end.x - line.start.x, line.end.y - line.start.y);
+        let length = dx.hypot(dy);
+        if length <= 1.0e-12 {
+            return None;
+        }
+        let (mut nx, mut ny) = (-dy / length, dx / length);
+        let side = (cx - line.start.x) * nx + (cy - line.start.y) * ny;
+        // The normal points at the centre, and the slide is the distance the
+        // line still has to cover to reach the radius.
+        if side < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+        let shift = side.abs() - radius;
+        if shift.abs() <= 1.0e-12 {
+            return None;
+        }
+        let start = document::types::Vector3::new(
+            line.start.x + nx * shift,
+            line.start.y + ny * shift,
+            line.start.z,
+        );
+        let end = document::types::Vector3::new(
+            line.end.x + nx * shift,
+            line.end.y + ny * shift,
+            line.end.z,
+        );
+        self.tabs[i]
+            .scene
+            .record_undo_before(moving.entity, Some(before.clone()));
+        if let Some(document::EntityType::Line(line)) =
+            self.tabs[i].scene.session.document.get_entity_mut(moving.entity)
+        {
+            line.start = start;
+            line.end = end;
+        }
+        self.tabs[i].scene.mark_entity_dirty(moving.entity);
+        Some((moving.entity, before.as_ref().clone()))
     }
 
     pub(super) fn handle_add_concentric_constraint(
@@ -1658,17 +1921,15 @@ impl OpenCADStudio {
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
         let changes = touched
             .into_iter()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
             .collect::<Vec<_>>();
-        self.tabs[i].scene.bump_entities_with_initial_parametric_policy(
-            &changes,
-            &[first],
-            true,
-        );
+        self.tabs[i]
+            .scene
+            .bump_entities_with_initial_parametric_policy(&changes, &[first], true, &[]);
         self.tabs[i].dirty = true;
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
@@ -1680,25 +1941,27 @@ impl OpenCADStudio {
         None
     }
 
-    pub(super) fn handle_add_coincident_constraint(&mut self, result: CmdResult) -> Option<Task<Message>> {
+    pub(super) fn handle_add_coincident_constraint(
+        &mut self,
+        result: CmdResult,
+    ) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::AddCoincidentConstraint {
+        let CmdResult::Edit(DocumentEdit::AddCoincidentConstraint {
             first,
             second,
             multiple,
             label,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
         let scope = self.tabs[i].current_parametric_scope();
-        let to_world = |p: glam::DVec3| codec::types::Vector3::new(p.x, p.y, p.z);
-        let resolve = |pick: crate::command::CoincidentPick,
-                       exclude: Option<Handle>| {
+        let to_world = |p: glam::DVec3| document::types::Vector3::new(p.x, p.y, p.z);
+        let resolve = |pick: crate::command::CoincidentPick, exclude: Option<Handle>| {
             if pick.whole_curve {
                 pick.handle.and_then(|handle| {
                     crate::scene::parametric_constraints::parametric_curve_ref_for_pick(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         scope,
                         handle,
                         to_world(pick.point),
@@ -1706,14 +1969,14 @@ impl OpenCADStudio {
                 })
             } else if let Some(handle) = pick.handle {
                 crate::scene::parametric_constraints::nearest_parametric_point_on_entity(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     scope,
                     handle,
                     to_world(pick.point),
                 )
             } else {
                 crate::scene::parametric_constraints::nearest_parametric_point(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     scope,
                     to_world(pick.point),
                     exclude,
@@ -1721,8 +1984,8 @@ impl OpenCADStudio {
             }
         };
         let resolved_first = resolve(first, None);
-        let resolved_second = resolved_first
-            .and_then(|reference| resolve(second, Some(reference.entity)));
+        let resolved_second =
+            resolved_first.and_then(|reference| resolve(second, Some(reference.entity)));
         let (Some(first_ref), Some(second_ref)) = (resolved_first, resolved_second) else {
             self.command_line.push_error(
                 "Coincident: select a supported endpoint, center, midpoint, vertex, or curve.",
@@ -1774,24 +2037,31 @@ impl OpenCADStudio {
         self.tabs[i].scene.note_parametric_constraint_applied(
             scope,
             id,
-            self.constraint_bar_display,
+            self.prefs.constraint_bar_display,
         );
         let changes: Vec<_> = touched
             .iter()
             .copied()
             .map(|handle| (handle, crate::scene::ChangeKind::Modified))
             .collect();
-        self.tabs[i].scene.bump_entities_with_parametric_policy(
-            &changes,
-            &[first_ref],
-            self.constraint_solve_mode,
-        );
+        // Constraint creation is not an active drag. Preserve the
+        // first-picked reference and let an already satisfied chain take
+        // the fixpoint/no-op path instead of reprojecting fresh geometry.
+        self.tabs[i]
+            .scene
+            .bump_entities_with_initial_parametric_policy(
+                &changes,
+                &[first_ref],
+                self.prefs.constraint_solve_mode,
+                &[],
+            );
         self.tabs[i].dirty = true;
         self.tabs[i].snap_result = None;
         if !multiple {
             self.tabs[i].active_cmd = None;
         }
-        self.command_line.push_output("Coincident constraint applied.");
+        self.command_line
+            .push_output("Coincident constraint applied.");
         if multiple {
             if let Some(prompt) = self.tabs[i].active_cmd.as_ref().map(|cmd| cmd.prompt()) {
                 self.command_line.push_info(&prompt);
@@ -1825,23 +2095,22 @@ impl OpenCADStudio {
                 .parametric_constraint_set(scope)
                 .cloned()
                 .unwrap_or_else(|| {
-                    crate::scene::parametric_constraints::ParametricConstraintSet::new(
-                        scope,
-                    )
+                    crate::scene::parametric_constraints::ParametricConstraintSet::new(scope)
                 });
             let pending = self.begin_undo(i, "Coincident auto constrain", handles.len(), true);
             self.tabs[i]
                 .scene
                 .record_undo_parametric_constraints_before(scope, constraints_before);
             for refs in inferred {
-                let id = self.tabs[i]
-                    .scene
-                    .parametric_constraint_set_mut(scope)
-                    .add(ConstraintKind::Coincident, refs, None);
+                let id = self.tabs[i].scene.parametric_constraint_set_mut(scope).add(
+                    ConstraintKind::Coincident,
+                    refs,
+                    None,
+                );
                 self.tabs[i].scene.note_parametric_constraint_applied(
                     scope,
                     id,
-                    self.constraint_bar_display,
+                    self.prefs.constraint_bar_display,
                 );
             }
             let changes: Vec<_> = handles
@@ -1849,7 +2118,9 @@ impl OpenCADStudio {
                 .copied()
                 .map(|handle| (handle, crate::scene::ChangeKind::Modified))
                 .collect();
-            self.tabs[i].scene.bump_entities(&changes);
+            self.tabs[i]
+                .scene
+                .bump_entities_after_constraint_added(&changes, &[], false, &[]);
             self.tabs[i].dirty = true;
             self.refresh_properties();
             if let Some(pd) = pending {
@@ -1867,19 +2138,19 @@ impl OpenCADStudio {
         result: CmdResult,
     ) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::AddPointOnEntityConstraint {
+        let CmdResult::Edit(DocumentEdit::AddPointOnEntityConstraint {
             point,
             target,
             kind,
             label,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
         let scope = self.tabs[i].current_parametric_scope();
-        let to_world = |p: glam::DVec3| codec::types::Vector3::new(p.x, p.y, p.z);
+        let to_world = |p: glam::DVec3| document::types::Vector3::new(p.x, p.y, p.z);
         let resolved = crate::scene::parametric_constraints::nearest_parametric_point(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             scope,
             to_world(point),
             Some(target),
@@ -1897,12 +2168,12 @@ impl OpenCADStudio {
                 } else {
                     ParametricRef::whole(target)
                 };
-                return Some(self.apply_cmd_result(CmdResult::AddParametricConstraint {
+                return Some(self.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
                     kind,
                     refs: vec![point_ref, target_ref],
                     driving_param: None,
                     label,
-                }));
+                })));
             }
             None => {
                 self.command_line.push_error(
@@ -1922,11 +2193,11 @@ impl OpenCADStudio {
     ) -> Option<Task<Message>> {
         let i = self.active_tab;
         let scope = self.tabs[i].current_parametric_scope();
-        let to_world = |p: glam::DVec3| codec::types::Vector3::new(p.x, p.y, p.z);
+        let to_world = |p: glam::DVec3| document::types::Vector3::new(p.x, p.y, p.z);
         let mut refs = Vec::with_capacity(4);
         for p in points {
             let Some(r) = crate::scene::parametric_constraints::nearest_parametric_point(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 scope,
                 to_world(p),
                 None,
@@ -1937,12 +2208,12 @@ impl OpenCADStudio {
             refs.push(r);
         }
         if refs.len() == 4 {
-            return Some(self.apply_cmd_result(CmdResult::AddParametricConstraint {
+            return Some(self.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
                 kind: crate::scene::parametric_constraints::ConstraintKind::EqualDistance,
                 refs,
                 driving_param: None,
                 label,
-            }));
+            })));
         }
         self.command_line.push_error(
             "Equal Distance: a pick didn't land on a point (endpoint, center, or vertex) — enable an Endpoint/Center object snap and try again.",

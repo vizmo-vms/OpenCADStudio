@@ -56,7 +56,7 @@ fn prompt_button(label: &str, focused: bool, message: Message) -> Element<'stati
 
 /// The prompt, stacked over `base` as a modal.
 pub fn view<'a>(base: Element<'a, Message>, prompt: &'a Prompt) -> Element<'a, Message> {
-    let decline = Message::SecurePlan(Msg::TrustAnswer(false));
+    let decline = Message::from(Msg::TrustAnswer(false));
     let content = column![
         text("A website asked SecurePlan CAD to connect:").size(14),
         container(text(prompt.request.origin.as_str()).font(Font::MONOSPACE).size(16)).padding([6, 10]),
@@ -72,7 +72,7 @@ pub fn view<'a>(base: Element<'a, Message>, prompt: &'a Prompt) -> Element<'a, M
             prompt_button(
                 "Allow",
                 prompt.focus == PromptButton::Allow,
-                Message::SecurePlan(Msg::TrustAnswer(true)),
+                Message::from(Msg::TrustAnswer(true)),
             ),
         ]
         .spacing(12),

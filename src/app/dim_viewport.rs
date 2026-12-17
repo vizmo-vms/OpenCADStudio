@@ -5,9 +5,9 @@ use super::OpenCADStudio;
 use crate::command::{DimensionAssociationSource, DimensionPreview};
 use crate::entities::dim_override;
 use crate::scene::viewport_ref::{AcceptedSnap, MeasurementScale, SnapSourceRef, ViewportFrame};
-use codec::entities::Dimension;
-use codec::types::Handle;
-use codec::EntityType;
+use document::entities::Dimension;
+use document::types::Handle;
+use document::EntityType;
 use glam::DVec3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,10 +20,7 @@ pub(crate) enum DimensionMeasureSpace {
 impl OpenCADStudio {
     pub(crate) fn finish_command_click(&mut self, i: usize) {
         let mut selection = self.tabs[i].scene.selection.borrow_mut();
-        selection.left_down = false;
-        selection.left_press_pos = None;
-        selection.left_press_time = None;
-        selection.left_dragging = false;
+        selection.input.clear_left_buttons();
     }
 
     pub(crate) fn dimension_measure_space(&self, i: usize) -> DimensionMeasureSpace {
@@ -36,7 +33,7 @@ impl OpenCADStudio {
         candidate: Option<ViewportFrame>,
     ) -> DimensionMeasureSpace {
         let scene = &self.tabs[i].scene;
-        if scene.current_layout == "Model" || scene.active_viewport.is_some() {
+        if scene.session.current_layout == "Model" || scene.session.active_viewport.is_some() {
             return DimensionMeasureSpace::Direct;
         }
         let mut frame: Option<ViewportFrame> = None;
@@ -67,7 +64,7 @@ impl OpenCADStudio {
         if !self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|c| c.measures_through_viewports())
+            .is_some_and(|c| c.dimension_input().is_some_and(|c| c.measures_through_viewports()))
         {
             return true;
         }
@@ -90,10 +87,10 @@ impl OpenCADStudio {
         if let Some(cmd) = self.tabs[i]
             .active_cmd
             .as_ref()
-            .filter(|c| c.measures_through_viewports())
+            .filter(|c| c.dimension_input().is_some_and(|c| c.measures_through_viewports()))
         {
-            self.accepted_snaps
-                .truncate(cmd.dimension_acquired_points().len());
+            self.point_input.accepted_snaps
+                .truncate(cmd.dimension_input().map_or(Vec::new(), |c| c.dimension_acquired_points()).len());
         }
     }
 
@@ -109,12 +106,12 @@ impl OpenCADStudio {
         let Some(cmd) = self.tabs[i]
             .active_cmd
             .as_ref()
-            .filter(|c| c.measures_through_viewports())
+            .filter(|c| c.dimension_input().is_some_and(|c| c.measures_through_viewports()))
         else {
             return;
         };
-        let points = cmd.dimension_acquired_points();
-        for paper_point in points.into_iter().skip(self.accepted_snaps.len()) {
+        let points = cmd.dimension_input().map_or(Vec::new(), |c| c.dimension_acquired_points());
+        for paper_point in points.into_iter().skip(self.point_input.accepted_snaps.len()) {
             self.push_accepted_snap(AcceptedSnap {
                 paper_point,
                 model_point: frame.map_or(paper_point, |f| f.paper_to_model(paper_point)),
@@ -183,15 +180,15 @@ impl OpenCADStudio {
         cursor: DVec3,
     ) -> Option<Vec<EntityType>> {
         let command = self.tabs[i].active_cmd.as_ref()?;
-        let previews = command.dimension_preview(cursor)?;
+        let previews = command.dimension_input().and_then(|c| c.dimension_preview(cursor))?;
         let scene = &self.tabs[i].scene;
-        let measure_space = if command.measures_through_viewports() {
+        let measure_space = if command.dimension_input().is_some_and(|c| c.measures_through_viewports()) {
             // The hovered model snap supplies a provisional viewport only while
             // the second definition point is still being acquired.
-            let candidate = if command.dimension_placement_pending() {
+            let candidate = if command.dimension_input().is_some_and(|c| c.dimension_placement_pending()) {
                 None
             } else {
-                self.vp_snap_frame.filter(|frame| {
+                self.point_input.vp_snap_frame.filter(|frame| {
                     self.tabs[i]
                         .snap_result
                         .is_some_and(|hit| hit.viewport == Some(frame.viewport))
@@ -204,6 +201,10 @@ impl OpenCADStudio {
         if matches!(measure_space, DimensionMeasureSpace::ConflictingViewports) {
             return Some(Vec::new());
         }
+        let dynamic = !self.constraint_ui.constraint_form_annotational
+            && command
+                .dimension_input()
+                .is_some_and(|c| c.previews_a_constraint());
         let mut entities = Vec::with_capacity(previews.len());
         for DimensionPreview {
             mut entity,
@@ -212,9 +213,12 @@ impl OpenCADStudio {
         {
             if !preserve_base_style {
                 crate::scene::creation_style::apply_current_creation_styles(
-                    &scene.document,
+                    &scene.session.document,
                     &mut entity,
                 );
+            }
+            if dynamic {
+                scene.size_as_dynamic_dimension(&mut entity);
             }
             entity.common_mut().owner_handle = scene.current_layout_block_handle_pub();
             if let DimensionMeasureSpace::Viewport(frame) = measure_space {
@@ -245,8 +249,10 @@ impl OpenCADStudio {
         let mut wires = self.tabs[i].scene.wires_for_entities(&entities);
         for wire in &mut wires {
             wire.color = crate::scene::WireModel::CYAN;
-            for vertex in &mut wire.text_verts {
-                vertex.color = crate::scene::WireModel::CYAN;
+            if !wire.text_verts.is_empty() {
+                for vertex in &mut wire.text_verts {
+                    vertex.color = crate::scene::WireModel::CYAN;
+                }
             }
         }
         Some(wires)
@@ -265,7 +271,7 @@ impl OpenCADStudio {
             return Some(crate::command::CmdResult::NeedPoint);
         }
         let command = self.tabs[i].active_cmd.as_mut()?;
-        command.inject_picked_entity(pick.paper_entity);
+        if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(pick.paper_entity) }
         let result = command.on_entity_pick(pick.entity_handle, pick.paper_point);
         self.record_dimension_entity_points(
             i,
@@ -280,6 +286,12 @@ impl OpenCADStudio {
         let EntityType::Dimension(dimension) = entity else {
             return 1.0;
         };
+        // A dimension continued from one measured through a viewport carries
+        // that one's DIMLFAC, which already holds the viewport's scale: its
+        // user part is the factor, or the scale is applied twice (#3806).
+        if let Some(scale) = MeasurementScale::read(&dimension.base().common.extended_data) {
+            return scale.user_lfac;
+        }
         dim_override::real(
             &dimension.base().common.extended_data,
             dim_override::DIMLFAC,
@@ -287,7 +299,7 @@ impl OpenCADStudio {
         .or_else(|| {
             self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .dim_styles
                 .iter()
                 .find(|s| s.name.eq_ignore_ascii_case(&dimension.base().style_name))
@@ -355,7 +367,7 @@ impl OpenCADStudio {
 
 fn is_angular_dimension(entity: &EntityType) -> bool {
     matches!(
-        entity,
-        EntityType::Dimension(Dimension::Angular2Ln(_) | Dimension::Angular3Pt(_))
+        crate::entities::dimension::as_dimension(entity),
+        Some(Dimension::Angular2Ln(_) | Dimension::Angular3Pt(_))
     )
 }

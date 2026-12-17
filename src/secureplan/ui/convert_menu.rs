@@ -73,10 +73,10 @@ impl OpenCADStudio {
                 apply_first: true,
             });
         }
-        if self.tabs[index].scene.current_layout != "Model" {
+        if self.tabs[index].scene.session.current_layout != "Model" {
             return Err(Blocked::new("Switch to model space and select the lines to convert."));
         }
-        if self.tabs[index].scene.selected.is_empty() {
+        if self.tabs[index].scene.session.selection_set.selected.is_empty() {
             return Err(Blocked::new("Select the lines or curves to convert first."));
         }
         Ok(())
@@ -106,7 +106,7 @@ impl OpenCADStudio {
         match kind {
             Some(kind) => self.secureplan_convert(tab.id, kind),
             None => {
-                self.secureplan.dialog = Some(menu(tab.id, tab.scene.selected.len()));
+                self.secureplan.dialog = Some(menu(tab.id, tab.scene.session.selection_set.selected.len()));
                 iced::Task::none()
             }
         }
@@ -133,9 +133,9 @@ impl OpenCADStudio {
         // assembly run on a worker, within their budgets.
         let tab = &self.tabs[self.active_tab];
         let snapshot = convert::Snapshot {
-            document: tab.scene.document.clone(),
-            annotation_scale: tab.scene.annotation_scale,
-            selected: tab.scene.selected.iter().copied().collect(),
+            document: tab.scene.session.document.clone(),
+            annotation_scale: tab.scene.display_settings.annotation_scale,
+            selected: tab.scene.session.selection_set.selected.iter().copied().collect(),
             mapping,
         };
         self.secureplan.next_job += 1;
@@ -316,10 +316,10 @@ mod tests {
         let index = h.app.active_tab;
         let scene = &mut h.app.tabs[index].scene;
         let handles: Vec<_> = scene
-            .document
+            .session.document
             .entities()
             .filter(|entity| match entity {
-                codec::EntityType::Line(line) => {
+                document::EntityType::Line(line) => {
                     (line.start.y == 0.0 && line.end.y == 0.0) || (line.start.x == 30000.0 && line.end.x == 30000.0)
                 }
                 _ => false,
@@ -538,13 +538,13 @@ mod tests {
         let index = h.app.active_tab;
         let scene = &mut h.app.tabs[index].scene;
         let handles: Vec<_> = scene
-            .document
+            .session.document
             .entities()
-            .filter(|e| matches!(e, codec::EntityType::Line(l) if (l.start.y == 0.0 && l.end.y == 0.0) || l.start.x == 12345.6))
+            .filter(|e| matches!(e, document::EntityType::Line(l) if (l.start.y == 0.0 && l.end.y == 0.0) || l.start.x == 12345.6))
             .map(|e| e.common().handle)
             .collect();
         scene.select_entities(&handles);
-        let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::Convert(h.tab_id(), crate::app::secureplan::convert::Kind::Route))));
+        let _ = h.app.update(Message::from(Msg::Action(Action::Convert(h.tab_id(), crate::app::secureplan::convert::Kind::Route))));
         let Some(Dialog::Choice { title, lines, .. }) = &h.app.secureplan.dialog else { panic!("no notice") };
         assert_eq!(title, "Not converted");
         assert!(lines.iter().any(|line| line.contains("drawing coordinates")), "{lines:?}");

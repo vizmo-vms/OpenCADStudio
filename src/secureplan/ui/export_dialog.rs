@@ -36,7 +36,7 @@ pub struct ExportDialog {
     pub form: Form,
     /// The applied drawing with the design added, but for the devices, which
     /// are added with the chosen symbols when it is written.
-    pub document: Arc<codec::CadDocument>,
+    pub document: Arc<document::Document>,
     pub composition: Arc<export::Composition>,
     /// Damaged items the reader dropped from the applied drawing.
     pub lost_entities: usize,
@@ -54,7 +54,7 @@ pub struct ExportDialog {
 impl ExportDialog {
     pub fn new(tab_id: u64, key: JobKey, request_id: String, composed: Composed) -> Self {
         let default = export::default_choice(composed.format, &composed.version);
-        let version_note = codec::DxfVersion::parse(&composed.version)
+        let version_note = document::DxfVersion::parse(&composed.version)
             .filter(|&version| !export::writable(composed.format, version))
             .map(|version| {
                 let (format, nearest) = export::choice(default);
@@ -88,7 +88,7 @@ impl ExportDialog {
     }
 
     /// The chosen format and version.
-    pub fn choice(&self) -> (Format, codec::DxfVersion) {
+    pub fn choice(&self) -> (Format, document::DxfVersion) {
         export::choice(self.form.selected(FORMAT))
     }
 
@@ -106,7 +106,7 @@ impl ExportDialog {
 
     /// Choose `format` (and `version`, else the newest); `false` if the
     /// writer offers no such choice.
-    pub fn select(&mut self, format: Format, version: Option<codec::DxfVersion>) -> bool {
+    pub fn select(&mut self, format: Format, version: Option<document::DxfVersion>) -> bool {
         let found = (0..export::choices().len())
             .filter(|&i| export::choice(i).0 == format && version.is_none_or(|v| export::choice(i).1 == v))
             .max_by_key(|&i| export::choice(i).1);
@@ -146,7 +146,7 @@ impl ExportDialog {
     }
 
     /// The format and version to write, or why not yet.
-    pub fn plan(&self) -> Result<(Format, codec::DxfVersion), String> {
+    pub fn plan(&self) -> Result<(Format, document::DxfVersion), String> {
         if self.loss.1 > 0 && self.form.selected(ACKNOWLEDGE) != 1 {
             return Err(format!("Choose Yes for \"Export without the objects listed\" to export without {} object(s).", self.loss.1));
         }
@@ -429,7 +429,7 @@ impl OpenCADStudio {
                     .await
                     .map(|handle| crate::sys::handle_path(&handle))
             },
-            move |path: Option<std::path::PathBuf>| Message::SecurePlan(Msg::ExportPicked(tab_id, key, path.map(Into::into))),
+            move |path: Option<std::path::PathBuf>| Message::from(Msg::ExportPicked(tab_id, key, path.map(Into::into))),
         )
     }
 
@@ -485,7 +485,7 @@ impl OpenCADStudio {
         &mut self,
         path: std::path::PathBuf,
         format: Option<Format>,
-        version: Option<codec::DxfVersion>,
+        version: Option<document::DxfVersion>,
         accept_loss: bool,
     ) -> Result<Task<Message>, String> {
         self.secureplan_show_waiting_export();
@@ -557,7 +557,7 @@ mod tests {
         let mut h = exporting("export_view", "view");
         request(&mut h, &testutil::synthetic_dxf(), &full());
         let Some(Dialog::Export(dialog)) = &h.app.secureplan.dialog else { panic!("no export dialog") };
-        assert_eq!(dialog.choice(), (Format::Dxf, codec::DxfVersion::AC1032), "the applied drawing's format by default");
+        assert_eq!(dialog.choice(), (Format::Dxf, document::DxfVersion::AC1032), "the applied drawing's format by default");
         assert!(dialog.lines().iter().any(|line| line.contains("may overlap")));
         assert!(dialog.lines().iter().any(|line| line.starts_with("Devices are drawn as in SecurePlan")));
         let state = h.state_where(|s| s["busy"]["operation"] == "export");
@@ -577,7 +577,7 @@ mod tests {
         assert!(h.app.secureplan.dialog.is_none());
         let _ = h.state_where(|s| s["busy"].is_null());
         // The open drawing is untouched: export works on the snapshot's copy.
-        assert!(h.app.tabs[h.app.active_tab].scene.document.layers.iter().all(|l| !l.name.starts_with("SECUREPLAN")));
+        assert!(h.app.tabs[h.app.active_tab].scene.session.document.layers.iter().all(|l| !l.name.starts_with("SECUREPLAN")));
     }
 
     /// Press **Export…** from the keyboard: to the button, then Enter.
@@ -591,26 +591,16 @@ mod tests {
     }
 
     #[test]
-    fn damaged_items_the_reader_dropped_need_the_acknowledgement() {
+    fn a_damaged_item_in_the_applied_drawing_is_kept() {
         let mut h = exporting("export_damage", "edit");
-        // The applied drawing itself has a damaged item: reading it drops it.
+        // The applied drawing itself has a damaged item: the reader keeps it,
+        // so there is nothing to acknowledge.
         request(&mut h, &crate::app::secureplan::session::tests::damaged_dxf(), &sample_payload());
         let Some(Dialog::Export(dialog)) = &h.app.secureplan.dialog else { panic!("no export dialog") };
-        assert_eq!(dialog.lost_entities, 1, "the reader's count reaches the dialog");
-        assert_eq!(dialog.known_loss(), 1);
-        assert!(dialog.form.fields[ACKNOWLEDGE].enabled);
-        assert!(dialog.lines().iter().any(|line| line.contains("1 damaged item(s)")));
-        // Export… without Yes writes nothing.
+        assert_eq!(dialog.lost_entities, 0, "the reader dropped an item");
+        assert!(!dialog.lines().iter().any(|line| line.contains("damaged item")));
         let file = h.dir().join("damaged.dxf");
-        if let Some(job) = h.app.secureplan.sessions.bound[0].export.as_mut() {
-            job.target = Some(file.clone());
-        }
-        press_export(&mut h);
-        assert!(!file.exists());
-        assert!(matches!(&h.app.secureplan.dialog, Some(Dialog::Export(d)) if !d.writing), "still choosing");
-        assert!(h.app.command_line.last_error.clone().unwrap_or_default().contains("Choose Yes"));
-        // Yes, then Export…: written.
-        let _ = h.app.secureplan_export_to(file.clone(), None, None, true).unwrap();
+        let _ = h.app.secureplan_export_to(file.clone(), None, None, false).unwrap();
         let (result, _) = h.receive("exportResult");
         assert_eq!(result["status"], "written");
         assert!(file.exists());
@@ -636,14 +626,14 @@ mod tests {
         let handle = document.allocate_handle();
         document.objects.insert(
             handle,
-            codec::objects::ObjectType::Unknown {
+            document::objects::ObjectType::Unknown {
                 type_name: "SYNTHETIC_R13_OBJECT".into(),
                 handle,
-                owner: codec::Handle::NULL,
+                owner: document::Handle::NULL,
                 raw_dxf_codes: None,
                 raw_dwg_data: Some(vec![0u8; 4]),
                 raw_dwg_handle_bits: 0,
-                raw_dwg_version: Some(codec::DxfVersion::AC1012),
+                raw_dwg_version: Some(document::DxfVersion::AC1012),
             },
         );
         let composed = export::Composed {
@@ -656,7 +646,7 @@ mod tests {
         };
         let key = JobKey { session: 1, serial: 1 };
         let dialog = ExportDialog::new(1, key, "x1".into(), composed);
-        assert_eq!(dialog.choice(), (Format::Dwg, codec::DxfVersion::AC1014), "the nearest version the writer offers");
+        assert_eq!(dialog.choice(), (Format::Dwg, document::DxfVersion::AC1014), "the nearest version the writer offers");
         let lines = dialog.lines();
         assert!(
             lines.iter().any(|line| line.contains("cannot write DWG R13 (AC1012)") && line.contains("defaults to DWG R14 (AC1014)")),
@@ -701,9 +691,10 @@ mod tests {
         let acknowledge = pick_rendered(view(&dialog), "Export without the objects listed", 1);
         app.secureplan.dialog = Some(Dialog::Export(Box::new(dialog)));
         for (messages, field) in [(format, FORMAT), (symbols, SYMBOLS), (acknowledge, ACKNOWLEDGE)] {
-            let [Message::SecurePlan(chosen @ Msg::FormSelect(index, 1))] = messages.as_slice() else { panic!("{messages:?}") };
-            assert_eq!(*index, field);
-            let _ = app.update(Message::SecurePlan(chosen.clone()));
+            let [chosen @ Message::SecurePlan(sp)] = messages.as_slice() else { panic!("{messages:?}") };
+            let Some(Msg::FormSelect(index, 1)) = sp.downcast::<Msg>() else { panic!("{messages:?}") };
+            assert_eq!(index, field);
+            let _ = app.update(chosen.clone());
             let Some(Dialog::Export(dialog)) = &app.secureplan.dialog else { panic!("the dialog closed") };
             assert_eq!((dialog.form.selected(field), dialog.form.focus), (1, field));
             assert!(shows_focus(view(dialog), dialog.form.fields[field].label));
@@ -728,7 +719,7 @@ mod tests {
         assert_eq!(dialog.known_loss(), 0);
         assert!(!dialog.form.fields[ACKNOWLEDGE].enabled);
         // DWG 2018 cannot hold it: the loss is counted and must be acknowledged.
-        assert!(dialog.select(Format::Dwg, Some(codec::DxfVersion::AC1032)));
+        assert!(dialog.select(Format::Dwg, Some(document::DxfVersion::AC1032)));
         assert_eq!(dialog.known_loss(), 1);
         assert!(dialog.lines().iter().any(|line| line.contains("1 object(s) DWG AC1032 cannot hold")), "{:?}", dialog.lines());
         let file = h.dir().join("lossy.dwg");
@@ -741,11 +732,11 @@ mod tests {
         let Some(Dialog::Export(dialog)) = h.app.secureplan.dialog.as_mut() else { panic!("no export dialog") };
         dialog.acknowledge();
         assert!(dialog.select(Format::Dxf, None));
-        assert!(dialog.select(Format::Dwg, Some(codec::DxfVersion::AC1032)));
+        assert!(dialog.select(Format::Dwg, Some(document::DxfVersion::AC1032)));
         assert!(dialog.plan().is_err(), "a new choice needs its own Yes");
-        let _ = h.app.secureplan_export_to(file.clone(), Some(Format::Dwg), Some(codec::DxfVersion::AC1032), true).unwrap();
+        let _ = h.app.secureplan_export_to(file.clone(), Some(Format::Dwg), Some(document::DxfVersion::AC1032), true).unwrap();
         let (result, _) = h.receive("exportResult");
-        assert_eq!((result["status"].as_str(), result["format"].as_str()), (Some("written"), Some("dwg")));
+        assert_eq!((result["status"].as_str(), result["format"].as_str()), (Some("written"), Some("dwg")), "{result}");
         assert!(file.exists());
     }
 
@@ -817,7 +808,7 @@ mod tests {
             // The old worker or Save dialog finishes now: nothing happens.
             match stage {
                 "saving" => {
-                    let _ = h.app.update(Message::SecurePlan(Msg::ExportPicked(h.tab_id(), old_key, Some(old_file.clone().into()))));
+                    let _ = h.app.update(Message::from(Msg::ExportPicked(h.tab_id(), old_key, Some(old_file.clone().into()))));
                 }
                 _ => h.release(0),
             }
@@ -922,11 +913,11 @@ mod tests {
         request(&mut h, &testutil::synthetic_dxf(), &sample_payload());
         assert!(matches!(&h.app.secureplan.dialog, Some(Dialog::Choice { .. })), "the other dialog stays");
         h.key(DialogKey::Activate);
-        let _ = h.app.update(Message::SecurePlan(Msg::Tick));
+        let _ = h.app.update(Message::from(Msg::Tick));
         assert!(matches!(&h.app.secureplan.dialog, Some(Dialog::Export(_))), "shown once the other closed");
         // Another dialog replaces it (a plan change, say): it comes back after.
         h.app.secureplan.dialog = Some(Dialog::notice("The plan changed", vec![]));
-        let _ = h.app.update(Message::SecurePlan(Msg::Tick));
+        let _ = h.app.update(Message::from(Msg::Tick));
         assert!(matches!(&h.app.secureplan.dialog, Some(Dialog::Choice { .. })));
         h.key(DialogKey::Activate);
         assert!(matches!(&h.app.secureplan.dialog, Some(Dialog::Export(_))), "the export is still asked");

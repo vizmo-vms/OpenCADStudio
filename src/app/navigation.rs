@@ -18,8 +18,8 @@ impl SelectionCache {
         let mut cache = self.0.borrow_mut();
         if let Some((stamp, geometry, selection, bounds)) = cache.as_ref() {
             if stamp.same_context(target)
-                && *geometry == scene.geometry_epoch
-                && *selection == scene.selection_generation
+                && *geometry == scene.epochs.geometry_epoch
+                && *selection == scene.session.selection_set.selection_generation
             {
                 return *bounds;
             }
@@ -27,8 +27,8 @@ impl SelectionCache {
         let bounds = scene.navigation_selection_bounds();
         *cache = Some((
             target.clone(),
-            scene.geometry_epoch,
-            scene.selection_generation,
+            scene.epochs.geometry_epoch,
+            scene.session.selection_set.selection_generation,
             bounds,
         ));
         bounds
@@ -51,30 +51,30 @@ impl OpenCADStudio {
         let tab = &self.tabs[self.active_tab];
         Target {
             tab: tab.id,
-            layout: format!("{}:{:?}", tab.scene.current_layout, tab.active_block_edit),
-            viewport: tab.scene.active_viewport.map(|h| h.value()),
-            tile: tab.scene.active_model_tile.get(),
-            generation: tab.scene.camera_generation,
+            layout: format!("{}:{:?}", tab.scene.session.current_layout, tab.active_block_edit),
+            viewport: tab.scene.session.active_viewport.map(|h| h.value()),
+            tile: tab.scene.view_state.active_model_tile.get(),
+            generation: tab.scene.epochs.camera_generation,
         }
     }
     pub(super) fn spacemouse_sheet(&self) -> bool {
         let scene = &self.tabs[self.active_tab].scene;
-        scene.current_layout != "Model" && scene.active_viewport.is_none()
+        scene.session.current_layout != "Model" && scene.session.active_viewport.is_none()
     }
     pub(super) fn spacemouse_label(&self) -> String {
-        if !self.spacemouse_preferences.enabled {
+        if !self.prefs.spacemouse.enabled {
             return crate::t!("Disabled").into_owned();
         }
-        if self.spacemouse_paused {
+        if self.space_mouse.spacemouse_paused {
             return crate::t!("Paused").into_owned();
         }
-        if self.tabs[self.active_tab].scene.navigation_locked() {
+        if self.tabs[self.active_tab].scene.session.navigation_locked() {
             return crate::t!("Viewport locked").into_owned();
         }
-        if self.spacemouse.status() != crate::input::spacemouse::Status::Ready {
-            return crate::t!(self.spacemouse.status().label()).into_owned();
+        if self.space_mouse.spacemouse.status() != crate::input::spacemouse::Status::Ready {
+            return crate::t!(self.space_mouse.spacemouse.status().label()).into_owned();
         }
-        let mode = self.spacemouse_preferences.mode;
+        let mode = self.prefs.spacemouse.mode;
         let effective = if self.spacemouse_sheet() && mode.allows_zoom() {
             NavigationMode::PanZoom
         } else if mode == NavigationMode::Auto {
@@ -87,24 +87,24 @@ impl OpenCADStudio {
     pub(super) fn sync_spacemouse(&self) {
         let tab = &self.tabs[self.active_tab];
         let scene = &tab.scene;
-        let available = self.spacemouse_preferences.enabled
+        let available = self.prefs.spacemouse.enabled
             && !tab.is_start
-            && self.opening.is_none()
-            && self.spacemouse.status() == crate::input::spacemouse::Status::Ready;
+            && self.file_jobs.opening.is_none()
+            && self.space_mouse.spacemouse.status() == crate::input::spacemouse::Status::Ready;
         if !available {
-            self.spacemouse.sync(None, false);
+            self.space_mouse.spacemouse.sync(None, false);
             return;
         }
         // The driver's settings dialog must still be able to query this view
         // after it takes keyboard focus. Gate input separately from its metadata.
-        let allowed = self.spacemouse_focused && self.active_modal.is_none();
+        let allowed = self.space_mouse.spacemouse_focused && self.active_modal.is_none();
         let camera = scene.navigation_camera();
-        let (w, h) = scene.selection.borrow().vp_size;
+        let (w, h) = scene.selection.borrow().view.vp_size;
         let bounds = scene.active_model_tile_bounds(w, h);
         let aspect = scene
-            .active_viewport
-            .and_then(|handle| match scene.document.get_entity(handle) {
-                Some(codec::EntityType::Viewport(vp)) => Some(vp.width / vp.height.max(1e-6)),
+            .session.active_viewport
+            .and_then(|handle| match scene.session.document.get_entity(handle) {
+                Some(document::EntityType::Viewport(vp)) => Some(vp.width / vp.height.max(1e-6)),
                 _ => None,
             })
             .unwrap_or((bounds.width / bounds.height.max(1.)).max(0.01) as f64);
@@ -119,11 +119,11 @@ impl OpenCADStudio {
             })
             .unwrap_or((center - span, center + span));
         let target = self.navigation_target();
-        let selected = self.spacemouse_selection.bounds(scene, &target);
+        let selected = self.space_mouse.spacemouse_selection.bounds(scene, &target);
         let pivot = selected
             .map(|(min, max)| (min + max) * 0.5)
             .or_else(|| {
-                self.spacemouse_pivot
+                self.space_mouse.spacemouse_pivot
                     .as_ref()
                     .filter(|(stamp, _)| stamp.same_context(&target))
                     .map(|(_, point)| *point)
@@ -131,7 +131,7 @@ impl OpenCADStudio {
             .unwrap_or(center);
         let selection_bounds =
             selected.map(|(min, max)| [min.x, min.y, min.z, max.x, max.y, max.z]);
-        self.spacemouse.sync(
+        self.space_mouse.spacemouse.sync(
             Some(View {
                 target,
                 eye: camera.eye(),
@@ -144,20 +144,20 @@ impl OpenCADStudio {
                 selection_bounds,
                 pointer: tab.last_cursor_world,
                 pivot,
-                pivot_visible: self.spacemouse_pivot.is_some(),
+                pivot_visible: self.space_mouse.spacemouse_pivot.is_some(),
                 rotate: self
-                    .spacemouse_preferences
+                    .prefs.spacemouse
                     .mode
-                    .allows_rotation(self.spacemouse_sheet()),
-                zoom: self.spacemouse_preferences.mode.allows_zoom(),
-                motion_enabled: !self.spacemouse_paused && !scene.navigation_locked(),
+                    .allows_rotation(self.spacemouse_sheet() || self.plan_locked(self.active_tab)),
+                zoom: self.prefs.spacemouse.mode.allows_zoom(),
+                motion_enabled: !self.space_mouse.spacemouse_paused && !scene.session.navigation_locked(),
                 units_to_meters: super::properties::insunits_to_mm(
-                    scene.document.header.insertion_units,
+                    scene.session.document.header.insertion_units,
                 )
                 .unwrap_or(1000.)
                     / 1000.,
-                pan_speed: self.spacemouse_preferences.pan_speed.clamp(10, 300) as f64 / 100.
-                    * if self.spacemouse_preferences.pan_reversed {
+                pan_speed: self.prefs.spacemouse.pan_speed.clamp(10, 300) as f64 / 100.
+                    * if self.prefs.spacemouse.pan_reversed {
                         -1.
                     } else {
                         1.
@@ -167,31 +167,31 @@ impl OpenCADStudio {
         );
     }
     pub(super) fn on_spacemouse_wake(&mut self) -> Task<Message> {
-        let (view, commands) = self.spacemouse.drain();
-        if !self.spacemouse_focused
+        let (view, commands) = self.space_mouse.spacemouse.drain();
+        if !self.space_mouse.spacemouse_focused
             || self.active_modal.is_some()
-            || !self.spacemouse_preferences.enabled
+            || !self.prefs.spacemouse.enabled
             || self.tabs[self.active_tab].is_start
         {
-            self.spacemouse_was_moving = false;
-            self.spacemouse_pivot = None;
+            self.space_mouse.spacemouse_was_moving = false;
+            self.space_mouse.spacemouse_pivot = None;
             return Task::none();
         }
         let target = self.navigation_target();
         let mut tasks = Vec::new();
-        let moving = self.spacemouse.moving() && !self.spacemouse_paused;
-        if moving && !self.spacemouse_was_moving {
+        let moving = self.space_mouse.spacemouse.moving() && !self.space_mouse.spacemouse_paused;
+        if moving && !self.space_mouse.spacemouse_was_moving {
             self.tabs[self.active_tab].scene.remember_current_view();
             self.clear_navigation_hover(self.active_tab);
         }
-        if !moving && self.spacemouse_was_moving {
+        if !moving && self.space_mouse.spacemouse_was_moving {
             self.arm_hover_after_navigation(self.active_tab);
         }
-        self.spacemouse_was_moving = moving;
+        self.space_mouse.spacemouse_was_moving = moving;
         if !moving {
-            self.spacemouse_pivot = None;
+            self.space_mouse.spacemouse_pivot = None;
         }
-        if let Some(view) = view.filter(|view| view.target == target && !self.spacemouse_paused) {
+        if let Some(view) = view.filter(|view| view.target == target && !self.space_mouse.spacemouse_paused) {
             let i = self.active_tab;
             let mut camera = self.tabs[i].scene.navigation_camera();
             if view.rotate {
@@ -207,21 +207,21 @@ impl OpenCADStudio {
                 view.eye - (camera.rotation * glam::Vec3::Z).as_dvec3() * camera.distance as f64;
             let started = iced::time::Instant::now();
             if self.tabs[i].scene.apply_navigation_camera(camera) {
-                self.spacemouse
+                self.space_mouse.spacemouse
                     .acknowledge(&view.target, &self.navigation_target());
-                self.spacemouse_pivot = (view.pivot_visible && moving)
+                self.space_mouse.spacemouse_pivot = (view.pivot_visible && moving)
                     .then_some((self.navigation_target(), view.pivot));
-                let (w, h) = self.tabs[i].scene.selection.borrow().vp_size;
+                let (w, h) = self.tabs[i].scene.selection.borrow().view.vp_size;
                 self.reproject_box_anchor(i, w, h);
                 // The pointer may be stationary while the left hand navigates.
                 // Refresh the active command's snap/preview against the new
                 // camera, using the existing pointer path without a click.
                 let cursor = {
                     let selection = self.tabs[i].scene.selection.borrow();
-                    (!selection.left_down
-                        && !selection.middle_down
+                    (!selection.input.left_down
+                        && !selection.input.middle_down
                         && self.tabs[i].active_cmd.is_some())
-                    .then_some(selection.last_move_pos)
+                    .then_some(selection.input.last_move_pos)
                     .flatten()
                 };
                 if let Some(cursor) = cursor {
@@ -241,14 +241,14 @@ impl OpenCADStudio {
     }
 
     pub(super) fn spacemouse_pivot_overlay(&self) -> Option<iced::Element<'_, Message>> {
-        let (target, point) = self.spacemouse_pivot.as_ref()?;
+        let (target, point) = self.space_mouse.spacemouse_pivot.as_ref()?;
         if target != &self.navigation_target() || self.active_modal.is_some() {
             return None;
         }
         let scene = &self.tabs[self.active_tab].scene;
-        let (w, h) = scene.selection.borrow().vp_size;
+        let (w, h) = scene.selection.borrow().view.vp_size;
         let rect = scene
-            .active_viewport
+            .session.active_viewport
             .and_then(|handle| scene.viewport_screen_rect(handle, (w, h)))
             .unwrap_or_else(|| scene.active_model_tile_bounds(w, h));
         let p = scene.navigation_camera().project(*point, rect)?;
@@ -273,7 +273,7 @@ impl OpenCADStudio {
         )
     }
     pub(super) fn open_spacemouse_preferences(&mut self) {
-        self.options_tab = crate::ui::window::options::OptionsTab::UserPreferences;
+        self.prefs.options_tab = crate::ui::window::options::OptionsTab::UserPreferences;
         self.active_modal = Some(ModalKind::Options);
     }
     pub(super) fn open_spacemouse_driver_settings(&self) -> Task<Message> {
@@ -289,19 +289,36 @@ impl OpenCADStudio {
                         async move {
                             let _ = std::process::Command::new(path).spawn();
                         },
-                        |_| Message::SpaceMouseWake,
+                        |_| Message::SpaceMouse(crate::ui::messages::SpaceMouseMsg::Wake),
                     );
                 }
             }
         }
-        crate::sys::open_url("https://3dconnexion.com/drivers/", self.main_window)
+        #[cfg(target_os = "macos")]
+        {
+            let path = std::path::Path::new("/Applications/3DconnexionSettings.app");
+            if path.is_dir() {
+                return Task::perform(
+                    async move {
+                        let _ = std::process::Command::new("open").arg(path).spawn();
+                    },
+                    |_| Message::SpaceMouse(crate::ui::messages::SpaceMouseMsg::Wake),
+                );
+            }
+        }
+        let url = if cfg!(target_os = "linux") {
+            "https://spacenav.sourceforge.net/"
+        } else {
+            "https://3dconnexion.com/drivers/"
+        };
+        crate::sys::open_url(url, self.windows.main_window)
     }
 }
 
 pub(super) fn actions() -> Vec<Action> {
     use crate::modules::IconKind;
     use std::collections::BTreeMap;
-    let mut names = crate::command::all_registered_command_names();
+    let mut names = crate::app::commands::command_names().to_vec();
     names.extend([
         "UNDO",
         "REDO",
@@ -367,9 +384,10 @@ mod tests {
             .scene
             .selection
             .borrow_mut()
+            .view
             .vp_size = (800., 600.);
-        app.spacemouse_focused = true;
-        app.spacemouse.test_connect();
+        app.space_mouse.spacemouse_focused = true;
+        app.space_mouse.spacemouse.test_connect();
         app.sync_spacemouse();
         app
     }
@@ -387,15 +405,15 @@ mod tests {
         }
         let i = app.active_tab;
         let before = app.tabs[i].scene.navigation_camera();
-        let epoch = app.tabs[i].scene.geometry_epoch;
+        let epoch = app.tabs[i].scene.epochs.geometry_epoch;
         app.sync_spacemouse();
-        app.spacemouse.test_propose(|v| v.eye.x += 3.);
+        app.space_mouse.spacemouse.test_propose(|v| v.eye.x += 3.);
         let _ = app.on_spacemouse_wake();
         assert_eq!(
             app.tabs[i].scene.navigation_camera().target.x,
             before.target.x + 3.
         );
-        assert_eq!(app.tabs[i].scene.geometry_epoch, epoch);
+        assert_eq!(app.tabs[i].scene.epochs.geometry_epoch, epoch);
         assert!(app.tabs[i].active_cmd.is_some());
         let _ = app.run_action("UNDO");
         assert!(app.tabs[i].active_cmd.is_some());
@@ -403,10 +421,10 @@ mod tests {
         let _ = app.feed_command(crate::command::StepInput::Enter);
         let polyline = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|e| {
-                if let codec::EntityType::LwPolyline(p) = e {
+                if let document::EntityType::LwPolyline(p) = e {
                     Some(p)
                 } else {
                     None
@@ -422,20 +440,20 @@ mod tests {
         app.snapper.snap_enabled = false;
         app.snapper.grid_snap_on = false;
         app.snapper.otrack_enabled = false;
-        app.ortho_mode = false;
-        app.polar_mode = false;
+        app.drafting_settings.ortho_mode = false;
+        app.prefs.polar = false;
         let _ = app.dispatch_command("LINE");
         let _ = app.feed_command(crate::command::StepInput::Point(DVec3::ZERO));
         let _ = app.on_viewport_move(iced::Point::new(480., 300.));
         let i = app.active_tab;
         let before = app.tabs[i].last_cursor_world;
-        let count = app.tabs[i].scene.document.entities().count();
+        let count = app.tabs[i].scene.session.document.entities().count();
         app.sync_spacemouse();
-        app.spacemouse.test_propose(|v| v.eye.x += 3.);
+        app.space_mouse.spacemouse.test_propose(|v| v.eye.x += 3.);
         let _ = app.on_spacemouse_wake();
         assert!((app.tabs[i].last_cursor_world.x - before.x - 3.).abs() < 1e-4);
         assert!(app.tabs[i].active_cmd.is_some());
-        assert_eq!(app.tabs[i].scene.document.entities().count(), count);
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), count);
     }
 
     #[test]
@@ -443,12 +461,12 @@ mod tests {
         for guard in ["camera", "modal", "pause", "focus"] {
             let mut app = app();
             let before = app.tabs[app.active_tab].scene.navigation_camera().target;
-            app.spacemouse.test_propose(|v| v.eye.x += 30.);
+            app.space_mouse.spacemouse.test_propose(|v| v.eye.x += 30.);
             match guard {
-                "camera" => app.tabs[app.active_tab].scene.camera_generation += 1,
+                "camera" => app.tabs[app.active_tab].scene.epochs.camera_generation += 1,
                 "modal" => app.active_modal = Some(ModalKind::Options),
-                "pause" => app.spacemouse_paused = true,
-                _ => app.spacemouse_focused = false,
+                "pause" => app.space_mouse.spacemouse_paused = true,
+                _ => app.space_mouse.spacemouse_focused = false,
             }
             let _ = app.on_spacemouse_wake();
             assert_eq!(
@@ -463,22 +481,22 @@ mod tests {
     fn spacemouse_settings_dialog_retains_view_metadata_without_accepting_motion() {
         for modal in [false, true] {
             let mut app = app();
-            app.spacemouse_preferences.mode = NavigationMode::Full3D;
+            app.prefs.spacemouse.mode = NavigationMode::Full3D;
             app.sync_spacemouse();
             let before = app.tabs[app.active_tab].scene.navigation_camera();
             if modal {
                 app.active_modal = Some(ModalKind::Options);
             } else {
-                app.spacemouse_focused = false;
+                app.space_mouse.spacemouse_focused = false;
             }
             app.sync_spacemouse();
             let snapshot = app
-                .spacemouse
+                .space_mouse.spacemouse
                 .test_view()
                 .expect("driver can describe the inactive view");
             assert!(snapshot.rotate);
             assert_eq!(snapshot.distance, before.distance as f64);
-            app.spacemouse.test_propose(|v| v.eye.x += 10.);
+            app.space_mouse.spacemouse.test_propose(|v| v.eye.x += 10.);
             let _ = app.on_spacemouse_wake();
             assert_eq!(
                 app.tabs[app.active_tab].scene.navigation_camera().target,
@@ -491,13 +509,13 @@ mod tests {
     fn spacemouse_floating_camera_round_trip_and_lock() {
         let mut app = app();
         let scene = &mut app.tabs[app.active_tab].scene;
-        let paper_camera = scene.camera.borrow().clone();
-        let mut vp = codec::entities::Viewport::default();
+        let paper_camera = scene.view_state.camera.borrow().clone();
+        let mut vp = document::entities::Viewport::default();
         vp.width = 200.;
         vp.height = 100.;
         vp.view_height = 50.;
-        let handle = scene.add_entity(codec::EntityType::Viewport(vp));
-        scene.active_viewport = Some(handle);
+        let handle = scene.add_entity(document::EntityType::Viewport(Box::new(vp)));
+        scene.session.active_viewport = Some(handle);
         let mut camera = scene.navigation_camera();
         camera.target = DVec3::new(120., 30., 8.);
         camera.rotation = glam::Quat::from_euler(glam::EulerRot::XYZ, 0.7, 0.3, 0.2);
@@ -507,9 +525,9 @@ mod tests {
         assert!(round_trip.target.distance(camera.target) < 1e-6);
         assert!(round_trip.rotation.abs_diff_eq(camera.rotation, 1e-5));
         assert!((round_trip.distance - camera.distance).abs() < 1e-4);
-        assert_eq!(scene.camera.borrow().target, paper_camera.target);
-        assert_eq!(scene.camera.borrow().distance, paper_camera.distance);
-        if let Some(codec::EntityType::Viewport(vp)) = scene.document.get_entity_mut(handle) {
+        assert_eq!(scene.view_state.camera.borrow().target, paper_camera.target);
+        assert_eq!(scene.view_state.camera.borrow().distance, paper_camera.distance);
+        if let Some(document::EntityType::Viewport(vp)) = scene.session.document.get_entity_mut(handle) {
             vp.status.locked = true;
         }
         camera.target.x += 100.;
@@ -533,11 +551,11 @@ mod tests {
                         ([0, 0, 0, 350, 0, 0], glam::Vec2::Y),
                     ] {
                         let mut app = app();
-                        app.spacemouse_preferences.mode = mode;
-                        app.spacemouse_preferences.pan_reversed = reversed;
+                        app.prefs.spacemouse.mode = mode;
+                        app.prefs.spacemouse.pan_reversed = reversed;
                         let i = app.active_tab;
                         {
-                            let mut camera = app.tabs[i].scene.camera.borrow_mut();
+                            let mut camera = app.tabs[i].scene.view_state.camera.borrow_mut();
                             camera.rotation =
                                 glam::Quat::from_euler(glam::EulerRot::XYZ, 0.7, 0.4, 0.2);
                             camera.projection = projection;
@@ -550,8 +568,8 @@ mod tests {
                         let direction = direction * if reversed { -1. } else { 1. };
                         let mut last = glam::Vec2::new(screen.x, screen.y);
                         for frame in 0..20 {
-                            app.spacemouse.test_pan_report(axes);
-                            app.spacemouse.frame(frame as f64 * 16.);
+                            app.space_mouse.spacemouse.test_pan_report(axes);
+                            app.space_mouse.spacemouse.frame(frame as f64 * 16.);
                             let _ = app.on_spacemouse_wake();
                             app.sync_spacemouse();
                             let camera = app.tabs[i].scene.navigation_camera();
@@ -565,8 +583,8 @@ mod tests {
                             last = moved;
                         }
                         let stopped = app.tabs[i].scene.navigation_camera().target;
-                        app.spacemouse.test_pan_report([0, 0, 0, 0, 0, 350]);
-                        app.spacemouse.frame(400.);
+                        app.space_mouse.spacemouse.test_pan_report([0, 0, 0, 0, 0, 350]);
+                        app.space_mouse.spacemouse.frame(400.);
                         let _ = app.on_spacemouse_wake();
                         assert_eq!(app.tabs[i].scene.navigation_camera().target, stopped);
                     }
@@ -581,10 +599,10 @@ mod tests {
             for mode in [NavigationMode::PanOnly, NavigationMode::PanZoom] {
                 for pressure in [-350, 350] {
                     let mut app = app();
-                    app.spacemouse_preferences.mode = mode;
+                    app.prefs.spacemouse.mode = mode;
                     let i = app.active_tab;
                     {
-                        let mut camera = app.tabs[i].scene.camera.borrow_mut();
+                        let mut camera = app.tabs[i].scene.view_state.camera.borrow_mut();
                         camera.rotation =
                             glam::Quat::from_euler(glam::EulerRot::XYZ, 0.7, 0.4, 0.2);
                         camera.projection = projection;
@@ -593,8 +611,8 @@ mod tests {
                     let before = app.tabs[i].scene.navigation_camera();
                     let mut distance = before.distance;
                     for frame in 0..20 {
-                        app.spacemouse.test_pan_report([0, 0, pressure, 0, 0, 0]);
-                        app.spacemouse.frame(frame as f64 * 16.);
+                        app.space_mouse.spacemouse.test_pan_report([0, 0, pressure, 0, 0, 0]);
+                        app.space_mouse.spacemouse.frame(frame as f64 * 16.);
                         let _ = app.on_spacemouse_wake();
                         app.sync_spacemouse();
                         let camera = app.tabs[i].scene.navigation_camera();
@@ -607,11 +625,11 @@ mod tests {
                         }
                         distance = camera.distance;
                     }
-                    app.spacemouse.test_pan_report([0; 6]);
-                    app.spacemouse.frame(400.);
+                    app.space_mouse.spacemouse.test_pan_report([0; 6]);
+                    app.space_mouse.spacemouse.frame(400.);
                     let _ = app.on_spacemouse_wake();
                     assert_eq!(app.tabs[i].scene.navigation_camera().distance, distance);
-                    assert!(!app.spacemouse.moving());
+                    assert!(!app.space_mouse.spacemouse.moving());
                 }
             }
         }
@@ -625,17 +643,17 @@ mod tests {
             crate::input::spacemouse::Preferences::default()
         );
         let mut app = app();
-        app.spacemouse_preferences.mode = NavigationMode::PanOnly;
-        app.spacemouse_preferences.pan_speed = 170;
-        app.spacemouse_preferences.pan_reversed = true;
+        app.prefs.spacemouse.mode = NavigationMode::PanOnly;
+        app.prefs.spacemouse.pan_speed = 170;
+        app.prefs.spacemouse.pan_reversed = true;
         let encoded = serde_json::to_string(&app.current_settings()).unwrap();
         let restored: super::super::settings::UserSettings =
             serde_json::from_str(&encoded).unwrap();
-        app.spacemouse_preferences.mode = NavigationMode::Auto;
+        app.prefs.spacemouse.mode = NavigationMode::Auto;
         app.apply_settings(&restored);
-        assert_eq!(app.spacemouse_preferences.mode, NavigationMode::PanOnly);
-        assert_eq!(app.spacemouse_preferences.pan_speed, 170);
-        assert!(app.spacemouse_preferences.pan_reversed);
+        assert_eq!(app.prefs.spacemouse.mode, NavigationMode::PanOnly);
+        assert_eq!(app.prefs.spacemouse.pan_speed, 170);
+        assert!(app.prefs.spacemouse.pan_reversed);
     }
 
     #[test]

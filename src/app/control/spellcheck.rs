@@ -102,6 +102,10 @@ impl SystemSpeller {
     ///
     /// Returns `(is_correct, suggestions)`.
     /// When `is_correct` is false, `suggestions` contains system-suggested corrections.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
+        allow(unused_variables)
+    )]
     pub fn check_word(&self, word: &str, want_suggestions: bool) -> (bool, Vec<String>) {
         if word.trim().is_empty() {
             return (true, Vec::new());
@@ -156,8 +160,70 @@ fn normalize_language_tag(input: Option<&str>) -> String {
         "de" | "german" | "deutsch" => "de-DE".to_string(),
         "es" | "spanish" | "espanol" | "español" => "es-ES".to_string(),
         "it" | "italian" | "italiano" => "it-IT".to_string(),
-        _ => raw.to_string(),
+        _ if is_language_tag(&raw) => raw.to_string(),
+        // The tag names dictionary files (`<tag>.dic` in the system
+        // dictionary folders) and is handed to `hunspell -d`, so a path
+        // (`/home/x/notes`, `../../etc/passwd`) or an option must never get
+        // that far: anything that is not a tag falls back.
+        _ => "en-US".to_string(),
     }
+}
+
+/// A language tag as BCP-47 and locale names write it (`en-US`, `de_DE`,
+/// `sr-Latn-RS`): a letter, then letters, digits, `-` or `_`.
+fn is_language_tag(tag: &str) -> bool {
+    tag.len() <= 35
+        && tag.starts_with(|c: char| c.is_ascii_alphabetic())
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::normalize_language_tag;
+
+    #[test]
+    fn only_language_tags_reach_the_dictionaries() {
+        assert_eq!(normalize_language_tag(Some("nl-NL")), "nl-NL");
+        assert_eq!(normalize_language_tag(Some(" de_DE ")), "de_DE");
+        assert_eq!(normalize_language_tag(Some("french")), "fr-FR");
+        for odd in [
+            "/etc/passwd",
+            "../../etc/passwd",
+            "-d",
+            "en US",
+            "nl/../x",
+            "C:\\dict",
+        ] {
+            assert_eq!(normalize_language_tag(Some(odd)), "en-US", "{odd}");
+        }
+    }
+}
+
+/// Validate and normalize a Hunspell dictionary tag to `[A-Za-z0-9_]{1,32}`
+/// (rejecting empty values, leading `-` flags, path traversal, and control chars).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sanitize_hunspell_lang(lang: &str) -> Option<String> {
+    if lang.is_empty() || lang.len() > 32 || lang.starts_with('-') {
+        return None;
+    }
+    if !lang
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(lang.replace('-', "_"))
+}
+
+/// Strip control characters (`\r`, `\n`, `\0`, etc.) from a word before sending
+/// it over the line-oriented Hunspell pipe protocol.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sanitize_hunspell_word(word: &str) -> Option<String> {
+    let cleaned: String = word.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 // ============================================================================
@@ -195,17 +261,21 @@ pub(crate) mod windows_impl {
 
     #[repr(C)]
     struct ISpellCheckerFactoryVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
-        get_supported_languages: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+        get_supported_languages:
+            unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
         is_supported: unsafe extern "system" fn(*mut c_void, *const u16, *mut BOOL) -> HRESULT,
-        create_spell_checker: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> HRESULT,
+        create_spell_checker:
+            unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> HRESULT,
     }
 
     #[repr(C)]
     struct ISpellCheckerVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
         get_language_tag: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT,
@@ -222,7 +292,8 @@ pub(crate) mod windows_impl {
 
     #[repr(C)]
     struct IEnumSpellingErrorVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
         next: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
@@ -230,7 +301,8 @@ pub(crate) mod windows_impl {
 
     #[repr(C)]
     struct ISpellingErrorVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
         get_start_index: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
@@ -241,7 +313,8 @@ pub(crate) mod windows_impl {
 
     #[repr(C)]
     struct IEnumStringVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
         next: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16, *mut u32) -> HRESULT,
@@ -250,6 +323,7 @@ pub(crate) mod windows_impl {
     #[link(name = "ole32")]
     extern "system" {
         fn CoInitializeEx(pv_reserved: *const c_void, dw_co_init: u32) -> HRESULT;
+        fn CoUninitialize();
         fn CoCreateInstance(
             rclsid: *const GUID,
             p_unk_outer: *mut c_void,
@@ -266,15 +340,19 @@ pub(crate) mod windows_impl {
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
     }
 
     unsafe fn from_wide_ptr(ptr: *mut u16) -> String {
+        const MAX_WIDE_LEN: usize = 4096;
         if ptr.is_null() {
             return String::new();
         }
         let mut len = 0;
-        while *ptr.add(len) != 0 {
+        while len < MAX_WIDE_LEN && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
@@ -286,16 +364,28 @@ pub(crate) mod windows_impl {
     pub struct WindowsSpeller {
         checker_obj: *mut c_void,
         language: String,
+        com_initialized: bool,
     }
-
-    // Windows COM objects created with CLSCTX_INPROC_SERVER are safe to invoke from our control thread.
-    unsafe impl Send for WindowsSpeller {}
-    unsafe impl Sync for WindowsSpeller {}
 
     impl WindowsSpeller {
         pub fn new(lang_tag: &str) -> Option<Self> {
+            const COINIT_MULTITHREADED: u32 = 0;
+            const S_OK: HRESULT = 0;
+            const S_FALSE: HRESULT = 1;
+            const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+            // SAFETY: COM initialization, factory creation, and interface cleanup
+            // follow Windows COM lifetime rules; every non-null interface pointer
+            // is checked and released on all paths.
             unsafe {
-                CoInitializeEx(std::ptr::null(), 0);
+                // COINIT_MULTITHREADED (0): the spell-checker can be used from
+                // worker threads. Each successful initialization is balanced
+                // after its COM interfaces are released; the shared MTA remains
+                // alive while another initialized thread still uses it.
+                let hr_init = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED);
+                if hr_init != S_OK && hr_init != S_FALSE && hr_init != RPC_E_CHANGED_MODE {
+                    return None;
+                }
+                let com_initialized = hr_init == S_OK || hr_init == S_FALSE;
 
                 let mut factory_obj: *mut c_void = std::ptr::null_mut();
                 let hr = CoCreateInstance(
@@ -306,6 +396,13 @@ pub(crate) mod windows_impl {
                     &mut factory_obj,
                 );
                 if hr != 0 || factory_obj.is_null() {
+                    if !factory_obj.is_null() {
+                        let factory_vtbl = *(factory_obj as *const *const ISpellCheckerFactoryVtbl);
+                        ((*factory_vtbl).release)(factory_obj);
+                    }
+                    if com_initialized {
+                        CoUninitialize();
+                    }
                     return None;
                 }
 
@@ -345,10 +442,19 @@ pub(crate) mod windows_impl {
 
                 ((*factory_vtbl).release)(factory_obj);
 
-                chosen_checker.map(|obj| Self {
-                    checker_obj: obj,
-                    language: chosen_lang,
-                })
+                match chosen_checker {
+                    Some(checker_obj) => Some(Self {
+                        checker_obj,
+                        language: chosen_lang,
+                        com_initialized,
+                    }),
+                    None => {
+                        if com_initialized {
+                            CoUninitialize();
+                        }
+                        None
+                    }
+                }
             }
         }
 
@@ -367,8 +473,8 @@ pub(crate) mod windows_impl {
 
                 let has_err_exact = has_spelling_error(checker_vtbl, self.checker_obj, &wide_text);
 
-                let is_all_caps = word.chars().any(char::is_alphabetic)
-                    && word == word.to_uppercase();
+                let is_all_caps =
+                    word.chars().any(char::is_alphabetic) && word == word.to_uppercase();
 
                 let mut is_misspelled = has_err_exact;
 
@@ -393,7 +499,11 @@ pub(crate) mod windows_impl {
                         wide_text.clone()
                     };
 
-                    if ((*checker_vtbl).suggest)(self.checker_obj, target_wide.as_ptr(), &mut enum_str) == 0
+                    if ((*checker_vtbl).suggest)(
+                        self.checker_obj,
+                        target_wide.as_ptr(),
+                        &mut enum_str,
+                    ) == 0
                         && !enum_str.is_null()
                     {
                         let enum_vtbl = *(enum_str as *const *const IEnumStringVtbl);
@@ -454,6 +564,9 @@ pub(crate) mod windows_impl {
                     ((*vtbl).release)(self.checker_obj);
                 }
             }
+            if self.com_initialized {
+                unsafe { CoUninitialize() };
+            }
         }
     }
 }
@@ -464,45 +577,61 @@ pub(crate) mod windows_impl {
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_impl {
     use objc2::msg_send;
+    use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::NSString;
 
     pub struct MacSpeller {
-        checker: *mut AnyObject,
+        checker: Retained<AnyObject>,
         language: String,
     }
 
-    unsafe impl Send for MacSpeller {}
-    unsafe impl Sync for MacSpeller {}
+    fn as_nsstring(obj: *mut AnyObject, ns_string_cls: Option<&AnyClass>) -> Option<String> {
+        let cls = ns_string_cls?;
+        if obj.is_null() {
+            return None;
+        }
+        // SAFETY: `obj` is non-null inside an active autorelease pool; we verify
+        // its runtime Objective-C class via `isKindOfClass:` before casting.
+        let is_str: bool = unsafe { msg_send![obj, isKindOfClass: cls] };
+        if !is_str {
+            return None;
+        }
+        // SAFETY: Checked `isKindOfClass: NSString` above.
+        let ns: &NSString = unsafe { &*(obj.cast::<NSString>()) };
+        Some(ns.to_string())
+    }
 
     impl MacSpeller {
         pub fn new(lang_tag: &str) -> Option<Self> {
-            unsafe {
+            autoreleasepool(|_| {
                 let cls = AnyClass::get("NSSpellChecker")?;
-                let checker: *mut AnyObject = msg_send![cls, sharedSpellChecker];
-                if checker.is_null() {
+                // SAFETY: `sharedSpellChecker` returns the singleton `NSSpellChecker`
+                // object (or null), retained via `Retained::retain` below.
+                let checker_raw: *mut AnyObject = unsafe { msg_send![cls, sharedSpellChecker] };
+                if checker_raw.is_null() {
                     return None;
                 }
+                // SAFETY: `checker_raw` is a non-null Objective-C object inside the pool.
+                let checker = unsafe { Retained::retain(checker_raw) }?;
 
                 let ns_lang = NSString::from_str(lang_tag);
-                let ok: bool = msg_send![checker, setLanguage: &*ns_lang];
+                // SAFETY: `checker` is a retained `NSSpellChecker` and `ns_lang` is valid.
+                let ok: bool = unsafe { msg_send![&*checker, setLanguage: &*ns_lang] };
                 let actual_lang = if ok {
                     lang_tag.to_string()
                 } else {
-                    let cur_lang: *mut AnyObject = msg_send![checker, language];
-                    if !cur_lang.is_null() {
-                        let cur: &NSString = &*(cur_lang as *const NSString);
-                        cur.to_string()
-                    } else {
-                        lang_tag.to_string()
-                    }
+                    // SAFETY: `checker` returns an `NSString*` or null for `language`.
+                    let cur_lang: *mut AnyObject = unsafe { msg_send![&*checker, language] };
+                    as_nsstring(cur_lang, AnyClass::get("NSString"))
+                        .unwrap_or_else(|| lang_tag.to_string())
                 };
 
                 Some(Self {
                     checker,
                     language: actual_lang,
                 })
-            }
+            })
         }
 
         pub fn language(&self) -> &str {
@@ -510,24 +639,27 @@ pub(crate) mod macos_impl {
         }
 
         pub fn check_word(&self, word: &str, want_suggestions: bool) -> (bool, Vec<String>) {
-            if self.checker.is_null() || word.is_empty() {
+            if word.is_empty() {
                 return (true, Vec::new());
             }
 
-            unsafe {
-                let is_all_caps = word.chars().any(char::is_alphabetic)
-                    && word == word.to_uppercase();
+            autoreleasepool(|_| {
+                let is_all_caps =
+                    word.chars().any(char::is_alphabetic) && word == word.to_uppercase();
 
                 let ns_word = NSString::from_str(word);
-                let range: objc2_foundation::NSRange = msg_send![
-                    self.checker,
-                    checkSpellingOfString: &*ns_word,
-                    startingAt: 0isize,
-                    language: std::ptr::null::<AnyObject>(),
-                    wrap: false,
-                    inSpellDocumentWithTag: 0isize,
-                    wordCount: std::ptr::null_mut::<isize>()
-                ];
+                // SAFETY: `self.checker` is a retained `NSSpellChecker`; `ns_word` is valid.
+                let range: objc2_foundation::NSRange = unsafe {
+                    msg_send![
+                        &*self.checker,
+                        checkSpellingOfString: &*ns_word,
+                        startingAt: 0isize,
+                        language: std::ptr::null::<AnyObject>(),
+                        wrap: false,
+                        inSpellDocumentWithTag: 0isize,
+                        wordCount: std::ptr::null_mut::<isize>()
+                    ]
+                };
 
                 let mut is_misspelled = range.length > 0;
 
@@ -535,15 +667,18 @@ pub(crate) mod macos_impl {
                 if !is_misspelled && is_all_caps {
                     let lower = word.to_lowercase();
                     let ns_lower = NSString::from_str(&lower);
-                    let range_lower: objc2_foundation::NSRange = msg_send![
-                        self.checker,
-                        checkSpellingOfString: &*ns_lower,
-                        startingAt: 0isize,
-                        language: std::ptr::null::<AnyObject>(),
-                        wrap: false,
-                        inSpellDocumentWithTag: 0isize,
-                        wordCount: std::ptr::null_mut::<isize>()
-                    ];
+                    // SAFETY: Same retained `NSSpellChecker` receiver and valid `NSString`.
+                    let range_lower: objc2_foundation::NSRange = unsafe {
+                        msg_send![
+                            &*self.checker,
+                            checkSpellingOfString: &*ns_lower,
+                            startingAt: 0isize,
+                            language: std::ptr::null::<AnyObject>(),
+                            wrap: false,
+                            inSpellDocumentWithTag: 0isize,
+                            wordCount: std::ptr::null_mut::<isize>()
+                        ]
+                    };
                     if range_lower.length > 0 {
                         is_misspelled = true;
                     }
@@ -551,27 +686,36 @@ pub(crate) mod macos_impl {
 
                 let mut suggestions = Vec::new();
                 if is_misspelled && want_suggestions {
-                    let target_str = if is_all_caps { word.to_lowercase() } else { word.to_string() };
+                    let target_str = if is_all_caps {
+                        word.to_lowercase()
+                    } else {
+                        word.to_string()
+                    };
                     let ns_target = NSString::from_str(&target_str);
                     let word_len = target_str.encode_utf16().count();
                     let r = objc2_foundation::NSRange {
                         location: 0,
                         length: word_len,
                     };
-                    let arr: *mut AnyObject = msg_send![
-                        self.checker,
-                        guessesForWordRange: r,
-                        inString: &*ns_target,
-                        language: std::ptr::null::<AnyObject>(),
-                        inSpellDocumentWithTag: 0isize
-                    ];
+                    // SAFETY: `guessesForWordRange:inString:...` returns an `NSArray*`
+                    // of `NSString*` objects scoped to the enclosing autorelease pool.
+                    let arr: *mut AnyObject = unsafe {
+                        msg_send![
+                            &*self.checker,
+                            guessesForWordRange: r,
+                            inString: &*ns_target,
+                            language: std::ptr::null::<AnyObject>(),
+                            inSpellDocumentWithTag: 0isize
+                        ]
+                    };
                     if !arr.is_null() {
-                        let count: usize = msg_send![arr, count];
+                        let ns_string_cls = AnyClass::get("NSString");
+                        // SAFETY: `arr` is non-null `NSArray` scoped to the pool.
+                        let count: usize = unsafe { msg_send![arr, count] };
                         for i in 0..count.min(5) {
-                            let item: *mut AnyObject = msg_send![arr, objectAtIndex: i];
-                            if !item.is_null() {
-                                let ns_item: &NSString = &*(item as *const NSString);
-                                let mut s = ns_item.to_string();
+                            // SAFETY: `i < count`.
+                            let item: *mut AnyObject = unsafe { msg_send![arr, objectAtIndex: i] };
+                            if let Some(mut s) = as_nsstring(item, ns_string_cls) {
                                 if is_all_caps {
                                     s = s.to_uppercase();
                                 }
@@ -582,7 +726,7 @@ pub(crate) mod macos_impl {
                 }
 
                 (!is_misspelled, suggestions)
-            }
+            })
         }
     }
 }
@@ -613,15 +757,16 @@ pub(crate) mod linux_impl {
 
     impl LinuxSpeller {
         pub fn new(lang_tag: &str) -> Option<Self> {
+            let safe_lang = super::sanitize_hunspell_lang(lang_tag)?;
             let mut words = HashSet::new();
             let mut found_any = false;
 
-            // Search system directories for .dic or wordlist files matching the requested language
-            let short_lang = lang_tag.split('-').next().unwrap_or(lang_tag);
+            // Search system directories for .dic or wordlist files matching the validated language tag
+            let short_lang = safe_lang.split('_').next().unwrap_or(&safe_lang);
             let candidates = [
-                format!("{}.dic", lang_tag.replace('-', "_")),
-                format!("{}.dic", lang_tag),
-                format!("{}.dic", short_lang),
+                format!("{safe_lang}.dic"),
+                format!("{lang_tag}.dic"),
+                format!("{short_lang}.dic"),
                 "words".to_string(),
                 short_lang.to_string(),
             ];
@@ -654,7 +799,7 @@ pub(crate) mod linux_impl {
 
             Some(Self {
                 words,
-                language: lang_tag.to_string(),
+                language: safe_lang,
                 has_cli_tool: has_cli,
             })
         }
@@ -679,7 +824,8 @@ pub(crate) mod linux_impl {
 
             // If CLI hunspell is available, fallback to pipe check
             if self.has_cli_tool {
-                if let Some((valid, suggs)) = check_via_cli(word, &self.language, want_suggestions) {
+                if let Some((valid, suggs)) = check_via_cli(word, &self.language, want_suggestions)
+                {
                     return (valid, suggs);
                 }
             }
@@ -691,7 +837,9 @@ pub(crate) mod linux_impl {
     }
 
     fn load_wordlist(path: &Path, words: &mut HashSet<String>) -> bool {
-        let Ok(file) = File::open(path) else { return false };
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
         let reader = BufReader::new(file);
         for line in reader.lines().flatten() {
             let entry = line.trim();
@@ -718,11 +866,16 @@ pub(crate) mod linux_impl {
         false
     }
 
-    fn check_via_cli(word: &str, lang: &str, want_suggestions: bool) -> Option<(bool, Vec<String>)> {
+    fn check_via_cli(
+        word: &str,
+        lang: &str,
+        want_suggestions: bool,
+    ) -> Option<(bool, Vec<String>)> {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        let lang_param = lang.replace('-', "_");
+        let lang_param = super::sanitize_hunspell_lang(lang)?;
+        let clean_word = super::sanitize_hunspell_word(word)?;
         let mut child = Command::new("hunspell")
             .arg("-d")
             .arg(&lang_param)
@@ -734,7 +887,7 @@ pub(crate) mod linux_impl {
             .ok()?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "^{word}");
+            let _ = writeln!(stdin, "^{clean_word}");
         }
 
         let output = child.wait_with_output().ok()?;
@@ -767,4 +920,79 @@ pub(crate) mod linux_impl {
 // ============================================================================
 mod fallback_impl {
     pub struct FallbackSpeller;
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::SystemSpeller;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    thread_local! {
+        static HELD: RefCell<Option<SystemSpeller>> = const { RefCell::new(None) };
+    }
+
+    // The editor keeps its speller in a thread-local, so the checker is
+    // released as its thread exits. The speller lives in the process-wide
+    // MTA, so thread exit must not unload the spell-checker DLL out from
+    // under the next thread that uses it.
+    #[test]
+    fn speller_survives_com_unload_reload_cycles() {
+        const ROUNDS: usize = 64;
+        let completed = Arc::new(AtomicUsize::new(0));
+        for _ in 0..ROUNDS {
+            let completed = Arc::clone(&completed);
+            let handle = std::thread::spawn(move || {
+                HELD.with(|cell| {
+                    let mut cell = cell.borrow_mut();
+                    *cell = Some(SystemSpeller::new(None));
+                    let speller = cell.as_ref().expect("speller just made");
+                    let (ok, _) = speller.check_word("house", false);
+                    assert!(ok, "'house' must be judged correct");
+                    // Release the interface while its COM apartment is still
+                    // initialized; TLS destructors run after Windows tears
+                    // down the thread's COM state.
+                    *cell = None;
+                });
+                completed.fetch_add(1, Ordering::Relaxed);
+            });
+            handle.join().expect("speller thread panicked");
+        }
+        assert_eq!(completed.load(Ordering::Relaxed), ROUNDS);
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::{sanitize_hunspell_lang, sanitize_hunspell_word};
+
+    #[test]
+    fn hunspell_lang_allows_bcp47_and_blocks_traversal_and_flags() {
+        assert_eq!(sanitize_hunspell_lang("en-US").as_deref(), Some("en_US"));
+        assert_eq!(sanitize_hunspell_lang("tr_TR").as_deref(), Some("tr_TR"));
+        assert_eq!(sanitize_hunspell_lang("C").as_deref(), Some("C"));
+
+        assert_eq!(sanitize_hunspell_lang(""), None);
+        assert_eq!(sanitize_hunspell_lang("-d"), None);
+        assert_eq!(sanitize_hunspell_lang("--version"), None);
+        assert_eq!(sanitize_hunspell_lang("../../etc/passwd"), None);
+        assert_eq!(sanitize_hunspell_lang("en US"), None);
+        assert_eq!(sanitize_hunspell_lang("en\0US"), None);
+        assert_eq!(sanitize_hunspell_lang("en\nUS"), None);
+        assert_eq!(sanitize_hunspell_lang(&"a".repeat(33)), None);
+        let max_valid = "a".repeat(32);
+        assert_eq!(sanitize_hunspell_lang(&max_valid), Some(max_valid));
+    }
+
+    #[test]
+    fn hunspell_word_strips_newlines_and_control_bytes() {
+        assert_eq!(sanitize_hunspell_word("house").as_deref(), Some("house"));
+        assert_eq!(
+            sanitize_hunspell_word("foo\n*inject\r\0").as_deref(),
+            Some("foo*inject")
+        );
+        assert_eq!(sanitize_hunspell_word("\r\n\0 "), None);
+        assert_eq!(sanitize_hunspell_word(""), None);
+    }
 }

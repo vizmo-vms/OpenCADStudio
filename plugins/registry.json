@@ -5,14 +5,9 @@
     "description": "Reference dynamically-loaded add-on (ribbon tab + EX_HELLO command)."
   },
   {
-    "repo": "mf4633/opencad-storm-sewer-plugin",
-    "name": "Storm Sewer",
-    "description": "Gravity storm-drain network design and analysis (Rational + Manning + HGL, LandXML import). Free to draw and analyze; Pro ($29/yr) adds HTML reports, pipe sizing, multi-RP."
-  },
-  {
-    "repo": "mf4633/opencad-hydrocomplete-plugin",
-    "name": "HydroComplete",
-    "description": "Full stormwater hydrology and hydraulics — mirrors HydroComplete for Civil 3D (HC_ANALYZE, HC_REVIEW, KaTeX HTML reports, Atlas 14, BMP/WQV, LandXML)."
+    "repo": "OpenAEC-Foundation/Open-Infra-Studio",
+    "name": "Open Infra Studio",
+    "description": "GIS and civil design for infrastructure: project location in any coordinate system, 600+ WMS/WFS/tile services worldwide, OpenStreetMap, CityGML/CityJSON, alignments, profiles and corridors, plus Dutch base data (BGT, BRK, KLIC, AHN) to NLCS."
   },
   {
     "repo": "KevinGriffin-new/opencad-landsurvey-plugin",
@@ -28,5 +23,30 @@
     "repo": "schoeller/ocs_python_repl",
     "name": "Python REPL Plugin",
     "description": "Out-of-process V4 plugin for Open CAD Studio that opens an IPython REPL in an OS terminal window bound to the active document tab. Python code reads the live document through a zero-copy shared-memory snapshot and mutates it through the plugin API. Limited to entity types Point, Line, Circle, Arc, Ellipse, Polyline, Polyline2D, Polyline3D, LwPolyline, Spline, MText and XData"
+  },
+  {
+    "repo": "pabloxbezx/teren-ocs-plugin",
+    "name": "Terén",
+    "description": "Survey points and TIN surfaces: point import with format detection (PNEZD, PYXZD, S-JTSK), breaklines, boundaries and holes, manual triangle edits, contours, point and surface styles, 3D viewer, LandXML/DXF export. Czech and English."
+  },
+  {
+    "repo": "BeeBeeSix/OCS_Plugin_RasterTools",
+    "name": "Raster Tools",
+    "description": "Raster images: insert by size, width, DPI, pixel or World File; clip with a rectangle, polygon or closed object, inverted clips and splitting; resize by dragging or to an exact size; pick a colour to make transparent or use alpha channel; relink and find moved image files. Add OpenStreetMap Basemaps to EPSG codes. English and Italian."
+  },
+  {
+    "repo": "Macchecaspita/opencad-rilievo-plugin",
+    "name": "Rilievo",
+    "description": "Architectural survey from tape and laser measures: draw rooms by eye as closed polylines, type the measured sides, diagonals and wall thicknesses, and a least-squares adjustment recomputes the true shape with the residual of every measure. Dimensions, a table and a CSV measure book. English and Italian."
+  },
+  {
+    "repo": "AwayZz20/Property-Lines",
+    "name": "Property Lines",
+    "description": "Property boundaries from survey distances, quadrant bearings, arcs, and sketching, with segment tags, area labels, North block, and Rumbos y Distancias tables."
+  },
+  {
+    "repo": "jespinolao/steerline",
+    "name": "Steerline",
+    "description": "Vehicle swept paths: drive a bus, truck or machine over the plan with clicks and draw the area it sweeps, from a library of vehicles with sourced dimensions (design vehicles of road standards from the Americas, Europe and Asia, and manufacturers' data), trailers, articulated and rear-steered machines, simulation at speed, speed profile and 3D. English, Spanish, French, German, Italian, simplified Chinese, Japanese and Korean."
   }
 ]

@@ -4,17 +4,27 @@
 // attached so eprintln! / panics stay visible while developing.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use OpenCADStudio::app;
+// The system heap is slow for the millions of small allocations a large
+// drawing makes (wire models, index entries), above all when freeing.
 #[cfg(not(target_arch = "wasm32"))]
-use OpenCADStudio::{cli, io, mcp, rest};
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use OpenCADStudio::app;
 #[cfg(target_arch = "wasm32")]
 use OpenCADStudio::sys;
+#[cfg(not(target_arch = "wasm32"))]
+use OpenCADStudio::{cli, io, mcp, mcp_http};
 
 /// SecurePlan CAD cannot hold its one-window lock or serve other launches.
 #[cfg(feature = "secureplan")]
 const UNAVAILABLE: &str = "SecurePlan CAD cannot use its settings folder, so it cannot make sure only one copy is open. Check that your user account can write to its application settings folder, then start SecurePlan CAD again.";
 
 fn main() -> iced::Result {
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenCADStudio::sys::startup_times::mark("main entry");
+    // Before any picker, drop or drawing load asks `image` about a .jp2.
+    OpenCADStudio::media::image_source::register_jpeg2000();
     // Web (wasm) uses the single-window entry; native uses the multi-window
     // daemon. Trunk calls `main` from its generated JS bootstrap. The web build
     // takes no CLI args, so it skips parsing entirely.
@@ -36,14 +46,28 @@ fn main() -> iced::Result {
             std::process::exit(code);
         }
         use clap::Parser;
-        let args = cli::Cli::parse();
+        // `/b script.scr`, the startup switch shortcuts carry, is `--script`.
+        let args = cli::Cli::parse_from(std::env::args_os().map(|arg| {
+            if arg == "/b" || arg == "/B" {
+                "--script".into()
+            } else {
+                arg
+            }
+        }));
 
         // SecurePlan CAD runs no automation listener and loads no plugins
         // (DSK-02): refuse those modes before anything else starts.
         #[cfg(feature = "secureplan")]
         {
             use OpenCADStudio::app::secureplan::hardening;
-            if let Some(refusal) = hardening::headless_automation_refusal(args.mcp, args.serve, args.http.is_some(), args.sync_mcp_schemas) {
+            if let Some(refusal) = hardening::headless_automation_refusal(hardening::AutomationModes {
+                mcp: args.mcp,
+                serve: args.serve,
+                http: args.http.is_some(),
+                sync_mcp_schemas: args.sync_mcp_schemas,
+                headless_session: args.headless_session,
+                batch: args.batch.is_some() || args.each.is_some(),
+            }) {
                 eprintln!("{refusal}");
                 std::process::exit(2);
             }
@@ -105,6 +129,8 @@ fn main() -> iced::Result {
         // line on success and exit 0/1. This must run before any logging/GUI
         // setup; the parent interprets any non-zero exit (including a driver
         // abort) as "this backend is unusable".
+        #[cfg(not(target_arch = "wasm32"))]
+        OpenCADStudio::sys::startup_times::mark("cli parsed");
         if let Some(which) = &args.gpu_probe {
             OpenCADStudio::gpu_backend::run_probe_child(which);
         }
@@ -130,7 +156,15 @@ fn main() -> iced::Result {
         // `--dwg-thumbnail <in> <out> <size>`. Extract the DWG's embedded
         // preview to a PNG and exit — never touch the GUI.
         if let Some(a) = &args.dwg_thumbnail {
-            let size = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(256);
+            if a.len() < 2 {
+                eprintln!("--dwg-thumbnail expects <in> <out> [size]");
+                std::process::exit(1);
+            }
+            let size = a
+                .get(2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(256)
+                .clamp(1, dwg_thumbnailer::MAX_THUMBNAIL_DIM);
             let ok = io::thumbnail::extract_to_png(
                 std::path::Path::new(&a[0]),
                 std::path::Path::new(&a[1]),
@@ -144,7 +178,9 @@ fn main() -> iced::Result {
             if synced {
                 println!("Successfully synchronized OpenCADStudio MCP schemas to ~/.gemini/antigravity/mcp/opencadstudio/");
             } else {
-                eprintln!("Antigravity MCP directory ~/.gemini/antigravity/mcp/ not found; skipped sync.");
+                eprintln!(
+                    "Antigravity MCP directory ~/.gemini/antigravity/mcp/ not found; skipped sync."
+                );
             }
             return Ok(());
         }
@@ -153,7 +189,16 @@ fn main() -> iced::Result {
         // stdout and the authenticated GUI bridge, so it must run before any
         // logging or graphics setup can write to the protocol stream.
         if args.mcp {
-            mcp::run();
+            if args.headless {
+                mcp::set_headless();
+            }
+            if args.read_only {
+                mcp::set_headless_read_only();
+            }
+            match &args.http {
+                Some(addr) => std::process::exit(mcp_http::run(addr.host.as_deref(), addr.port)),
+                None => mcp::run(),
+            }
             return Ok(());
         }
 
@@ -176,6 +221,22 @@ fn main() -> iced::Result {
             let _ = env_logger::try_init();
         }
 
+        // A headless control bridge for `--mcp --headless`: no window, no GPU.
+        if args.headless_session {
+            app::serve_headless_session(args.read_only);
+            return Ok(());
+        }
+
+        // Unattended script runs need no window, so no GPU either.
+        if let Some(script) = args.batch.as_ref().or(args.each.as_ref()) {
+            let files = if args.each.is_some() {
+                &args.files[..]
+            } else {
+                &[]
+            };
+            std::process::exit(app::run_batch(script, files, args.read_only));
+        }
+
         // GPU backend selection. Explicit `--backend` wins; `--safe-mode`
         // forces GL for flaky drivers. On Windows the preference order starts
         // with DX12/Vulkan so the AMD OpenGL ICD (atio6axx.dll) is never
@@ -191,27 +252,41 @@ fn main() -> iced::Result {
         // survives a real offscreen render; a crash sentinel skips backends
         // that died with the previous run.
         let gpu = OpenCADStudio::gpu_backend::resolve_gpu(args.backend.as_deref(), args.safe_mode);
+        #[cfg(not(target_arch = "wasm32"))]
+        OpenCADStudio::sys::startup_times::mark("gpu resolved");
 
         // Headless modes exit without ever creating a window.
-        if let Some(port) = args.http {
+        if let Some(addr) = &args.http {
+            if addr.host.is_some() {
+                eprintln!(
+                    "--http HOST:PORT is for --mcp; the REST API listens on 127.0.0.1, so give only the port"
+                );
+                std::process::exit(2);
+            }
+            let port = addr.port;
             if args.files.is_empty() {
-                rest::serve(port);
+                app::rest_host::serve_rest(port, args.read_only);
                 return Ok(());
             }
             // Files + --http: boot the GUI and host the loopback REST channel
             // on this very process, so a client can open a drawing, let the
             // person pick sample entities, and read them back with
             // get_selection (see app::control::http_bridge).
-            rest::set_gui_http_port(port);
+            app::rest_host::set_gui_http_port(port);
         }
         if args.serve {
             // `app::serve` reads --port itself from the raw args.
-            app::serve();
+            app::serve(args.read_only);
             return Ok(());
         }
         if let Some(io) = &args.export {
             // clap enforces exactly two values for --export.
-            let code = app::export_headless(&io[0], &io[1], args.target_version.as_deref());
+            let code = app::export_headless(
+                &io[0],
+                &io[1],
+                args.target_version.as_deref(),
+                args.allow_lossy,
+            );
             std::process::exit(code);
         }
 
@@ -312,12 +387,14 @@ fn main() -> iced::Result {
         // The probe enables the packed renderer automatically on GPUs without
         // shader storage buffers; an explicit `--compat-renderer` does the
         // same without the notice.
-        let compat_renderer = args.compat_renderer || gpu.compat_renderer;
-        let gpu_compat_auto = !args.compat_renderer && gpu.compat_renderer;
+        let saved_compat = OpenCADStudio::gpu_backend::load_prefs().compat_renderer;
+        let compat_renderer = args.compat_renderer || saved_compat || gpu.compat_renderer;
+        let gpu_compat_auto = !args.compat_renderer && !saved_compat && gpu.compat_renderer;
         let _ = cli::GUI_CONFIG.set(cli::GuiConfig {
             files: if args.new { Vec::new() } else { args.files },
             new: args.new,
             read_only: args.read_only,
+            low_memory: args.low_memory,
             compat_renderer,
             script_lines,
             gpu_fallback_notice,
@@ -334,6 +411,8 @@ fn main() -> iced::Result {
         // backend. A stale file at the next launch means this run aborted, so
         // the resolver skips those backends instead of crashing again.
         // Inactive on macOS/wasm, where the resolver leaves the env alone.
+        #[cfg(not(target_arch = "wasm32"))]
+        OpenCADStudio::sys::startup_times::mark("entering app::run");
         if OpenCADStudio::gpu_backend::gpu_guard_active() {
             OpenCADStudio::gpu_backend::arm_sentinel(
                 gpu.backend_value.as_deref().unwrap_or("auto"),

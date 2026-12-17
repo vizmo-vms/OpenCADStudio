@@ -21,8 +21,8 @@
 //! viewport. Paper-space entities (the title block) and any other viewports
 //! are drawn through the paper → world mapping; they contribute no snaps.
 
-use codec::types::Handle;
-use codec::EntityType;
+use document::types::Handle;
+use document::EntityType;
 
 use super::publish::{place_page, Mapping, PageTransform, PlacementError, MAX_AREA_PT2, MAX_SIDE_PT};
 
@@ -207,7 +207,7 @@ fn hex(handle: Handle) -> String {
     format!("{:X}", handle.value())
 }
 
-fn rect_of(viewport: &codec::entities::Viewport) -> [f64; 4] {
+fn rect_of(viewport: &document::entities::Viewport) -> [f64; 4] {
     let (hw, hh) = (viewport.width.abs() / 2.0, viewport.height.abs() / 2.0);
     [viewport.center.x - hw, viewport.center.y - hh, viewport.center.x + hw, viewport.center.y + hh]
 }
@@ -237,7 +237,7 @@ fn crosses([x0, y0]: [f64; 2], [x1, y1]: [f64; 2], rect: [f64; 4]) -> bool {
 }
 
 /// Whether the viewport looks straight down on the plan (+Z).
-fn looks_down(viewport: &codec::entities::Viewport) -> bool {
+fn looks_down(viewport: &document::entities::Viewport) -> bool {
     let direction = viewport.view_direction;
     let length = (direction.x * direction.x + direction.y * direction.y + direction.z * direction.z).sqrt();
     length > 0.0 && direction.z > 0.0 && direction.x.abs() <= 1e-9 * length && direction.y.abs() <= 1e-9 * length
@@ -311,7 +311,7 @@ fn shows_geometry(
 /// A viewport's model → paper map as it saves it, exactly, when the renderer
 /// shows that saved view (it fits a stale view to the drawing instead):
 /// `(to_paper, model_per_paper, twist)`.
-fn saved_view(viewport: &codec::entities::Viewport, frame: &crate::scene::viewport_ref::ViewportFrame) -> Option<([f64; 6], f64, f64)> {
+fn saved_view(viewport: &document::entities::Viewport, frame: &crate::scene::viewport_ref::ViewportFrame) -> Option<([f64; 6], f64, f64)> {
     use std::f64::consts::TAU;
     // The renderer turns the model by ±twist; take the sign it uses.
     let apart = |a: f64, b: f64| ((a - b).rem_euclid(TAU)).min((b - a).rem_euclid(TAU));
@@ -346,11 +346,11 @@ pub fn references(scene: &crate::scene::Scene) -> Vec<(String, Result<LayoutRefe
     // The layout-dependent reads (its block, sheet and viewports) need a scene
     // on that layout; the model is read from `scene` itself.
     let mut paper = crate::scene::Scene::new();
-    paper.document = scene.document.clone();
+    paper.session.document = scene.session.document.clone();
     names
         .into_iter()
         .map(|name| {
-            paper.current_layout = name.clone();
+            paper.session.current_layout = name.clone();
             let found = reference(&paper, scene, &name);
             (name, found)
         })
@@ -364,11 +364,11 @@ pub fn reference(paper: &crate::scene::Scene, model: &crate::scene::Scene, name:
     if name.chars().count() > MAX_NAME_CHARS {
         return Err(format!("Layout names longer than {MAX_NAME_CHARS} characters cannot be published."));
     }
-    let viewports: Vec<&codec::entities::Viewport> = paper
+    let viewports: Vec<&document::entities::Viewport> = paper
         .layout_content_viewports()
         .iter()
-        .filter_map(|handle| match paper.document.get_entity(*handle) {
-            Some(EntityType::Viewport(viewport)) if viewport.status.is_on => Some(viewport),
+        .filter_map(|handle| match paper.session.document.get_entity(*handle) {
+            Some(EntityType::Viewport(viewport)) if viewport.status.is_on => Some(viewport.as_ref()),
             _ => None,
         })
         .collect();
@@ -499,7 +499,7 @@ pub fn reference(paper: &crate::scene::Scene, model: &crate::scene::Scene, name:
             return refuse(format!("viewport {} {}.", hex(handle), Problem::NoGeometry.text()));
         };
         let boundary = (!other.clip_boundary_handle.is_null()).then_some(other.clip_boundary_handle);
-        if boundary.is_some_and(|b| !matches!(paper.document.get_entity(b), Some(EntityType::Circle(_) | EntityType::LwPolyline(_) | EntityType::Polyline2D(_) | EntityType::Ellipse(_) | EntityType::Spline(_)))) {
+        if boundary.is_some_and(|b| !matches!(paper.session.document.get_entity(b), Some(EntityType::Circle(_) | EntityType::LwPolyline(_) | EntityType::Polyline2D(_) | EntityType::Ellipse(_) | EntityType::Spline(_)))) {
             return refuse(format!("viewport {} is clipped by a boundary SecurePlan cannot read.", hex(handle)));
         }
         others.push(SheetView { viewport: handle, rect: *other_rect, boundary, to_paper, model_per_paper });
@@ -538,8 +538,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::app::secureplan::publish::{self, Mapping};
     use crate::app::secureplan::snap::{self, SnapGeometry};
-    use codec::entities::{Line, Viewport};
-    use codec::types::Vector3;
+    use document::entities::{Line, Viewport};
+    use document::types::Vector3;
     use crate::scene::Scene;
 
     use crate::app::secureplan::testutil::{self, plan_viewport, LAYOUT};
@@ -552,8 +552,8 @@ pub(crate) mod tests {
     /// the paper layout of [`testutil::add_layout`] with `viewports`.
     pub(crate) fn layout_scene(viewports: Vec<Viewport>) -> (Scene, Vec<Handle>) {
         let mut scene = Scene::new();
-        scene.document = testutil::synthetic_document();
-        scene.document.add_entity(line(100000.0, 100000.0, 101000.0, 100000.0)).unwrap();
+        scene.session.document = testutil::synthetic_document();
+        scene.session.document.add_entity(line(100000.0, 100000.0, 101000.0, 100000.0)).unwrap();
         let handles = testutil::add_layout(&mut scene, viewports);
         (scene, handles)
     }
@@ -708,8 +708,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_viewport_showing_only_a_solid_fill_shows_the_drawing() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
-        use codec::types::Vector2;
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
+        use document::types::Vector2;
         // A 1:10 viewport onto a solid hatch far from everything else.
         let mut viewport = plan_viewport((420.0, 300.0), 0.0);
         viewport.view_target = Vector3::new(61000.0, 1000.0, 0.0);
@@ -722,7 +722,7 @@ pub(crate) mod tests {
         let mut hatch = Hatch::new();
         hatch.is_solid = true;
         hatch.paths.push(path);
-        scene.add_entity(EntityType::Hatch(hatch));
+        scene.add_entity(EntityType::Hatch(Box::new(hatch)));
         scene.rebuild_derived_caches();
         // The fill covers the whole viewport: no edge is in view.
         assert!(found(&scene).is_ok(), "{:?}", found(&scene));
@@ -731,8 +731,8 @@ pub(crate) mod tests {
     #[test]
     fn a_sheet_beyond_the_page_limits_is_refused() {
         let (mut scene, _) = layout_scene(vec![plan_viewport((420.0, 300.0), 0.0)]);
-        for object in scene.document.objects.values_mut() {
-            if let codec::objects::ObjectType::Layout(layout) = object {
+        for object in scene.session.document.objects.values_mut() {
+            if let document::objects::ObjectType::Layout(layout) = object {
                 if layout.name == LAYOUT {
                     layout.paper_width = 6000.0;
                 }
@@ -762,16 +762,16 @@ pub(crate) mod tests {
     fn a_layout_publishes_its_sheet_and_snaps_only_to_model_geometry_in_its_viewport() {
         let mut viewport = plan_viewport((420.0, 300.0), 0.0);
         // Furniture is frozen in this viewport only.
-        let mut furniture = codec::tables::Layer::new("FURNITURE");
+        let mut furniture = document::tables::Layer::new("FURNITURE");
         furniture.handle = Handle::new(0x9000);
         viewport.frozen_layers = vec![furniture.handle];
         let (mut scene, _) = layout_scene(vec![viewport]);
-        scene.document.layers.add(furniture).unwrap();
+        scene.session.document.layers.add(furniture).unwrap();
         let mut chair = line(9000.0, 3000.0, 9500.0, 3000.0);
         chair.common_mut().layer = "FURNITURE".into();
-        scene.document.add_entity(chair).unwrap();
+        scene.session.document.add_entity(chair).unwrap();
         // A wall running out of the viewport's left edge.
-        scene.document.add_entity(line(-5000.0, 5000.0, 5000.0, 5000.0)).unwrap();
+        scene.session.document.add_entity(line(-5000.0, 5000.0, 5000.0, 5000.0)).unwrap();
         scene.rebuild_derived_caches();
         let reference = found(&scene).unwrap();
         let mapping = reference.at_origin(&mm_mapping());
@@ -898,8 +898,8 @@ pub(crate) mod tests {
     #[test]
     fn paper_space_drawn_last_is_outside_the_viewport_clip() {
         let (mut scene, _) = layout_scene(vec![plan_viewport((420.0, 300.0), 0.0)]);
-        for object in scene.document.objects.values_mut() {
-            if let codec::objects::ObjectType::Layout(layout) = object {
+        for object in scene.session.document.objects.values_mut() {
+            if let document::objects::ObjectType::Layout(layout) = object {
                 if layout.name == LAYOUT {
                     layout.plot_flags.draw_viewports_first = true;
                 }
@@ -919,17 +919,17 @@ pub(crate) mod tests {
 
     #[test]
     fn the_viewport_annotation_scale_places_annotative_blocks() {
-        use codec::entities::Insert;
-        use codec::xdata::ExtendedDataRecord;
+        use document::entities::Insert;
+        use document::xdata::ExtendedDataRecord;
         let (mut scene, _) = layout_scene(vec![plan_viewport((420.0, 300.0), 0.0)]);
         // The drawing's own annotation scale is 1:1; the 1:100 viewport's is 1:100.
         scene.set_annotation_scale_named("1:100").unwrap();
         scene.set_annotation_scale_named("1:1").unwrap();
         // A 10-unit annotative symbol at (15000, 3000): 1000 units at 1:100.
-        snap::tests::block(&mut scene.document, "SYMBOL", vec![line(0.0, 0.0, 10.0, 0.0)]);
+        snap::tests::block(&mut scene.session.document, "SYMBOL", vec![line(0.0, 0.0, 10.0, 0.0)]);
         let mut insert = Insert::new("SYMBOL", Vector3::new(15000.0, 3000.0, 0.0));
         insert.common.extended_data.add_record(ExtendedDataRecord::new("AcAnnotativeData"));
-        scene.document.add_entity(EntityType::Insert(insert)).unwrap();
+        scene.session.document.add_entity(EntityType::Insert(insert)).unwrap();
         scene.rebuild_derived_caches();
         let reference = found(&scene).unwrap();
         let mapping = mm_mapping();
@@ -952,9 +952,9 @@ pub(crate) mod tests {
 
     #[test]
     fn annotative_fills_follow_the_viewport_annotation_scale() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, Hatch, Insert, PolylineEdge, Wipeout};
-        use codec::types::Vector2;
-        use codec::xdata::ExtendedDataRecord;
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, Insert, PolylineEdge, Wipeout};
+        use document::types::Vector2;
+        use document::xdata::ExtendedDataRecord;
         let mut scene = annotation_scene();
         // A symbol: a line, a 10 × 10 solid hatch and a 10 × 10 wipeout below it.
         let mut path = BoundaryPath::new();
@@ -964,10 +964,10 @@ pub(crate) mod tests {
         hatch.is_solid = true;
         hatch.paths.push(path);
         let wipeout = Wipeout::polygonal(&square(-20.0), 0.0);
-        snap::tests::block(&mut scene.document, "SYMBOL", vec![line(0.0, 0.0, 10.0, 0.0), EntityType::Hatch(hatch), EntityType::Wipeout(wipeout)]);
+        snap::tests::block(&mut scene.session.document, "SYMBOL", vec![line(0.0, 0.0, 10.0, 0.0), EntityType::Hatch(Box::new(hatch)), EntityType::Wipeout(wipeout)]);
         let mut insert = Insert::new("SYMBOL", Vector3::new(15000.0, 3000.0, 0.0));
         insert.common.extended_data.add_record(ExtendedDataRecord::new("AcAnnotativeData"));
-        scene.document.add_entity(EntityType::Insert(insert)).unwrap();
+        scene.session.document.add_entity(EntityType::Insert(insert)).unwrap();
         scene.rebuild_derived_caches();
         let reference = found(&scene).unwrap();
         let mapping = mm_mapping();
@@ -984,7 +984,7 @@ pub(crate) mod tests {
 
     #[test]
     fn objects_of_other_annotation_scales_are_tessellated_and_snapped_as_drawn() {
-        use codec::entities::{Circle, Insert};
+        use document::entities::{Circle, Insert};
         let mut scene = annotation_scene();
         // A block of the 1:50 scale only, with a circle: the layout shows
         // every scale's objects, so it is drawn through the 1:100 viewport.
@@ -992,9 +992,14 @@ pub(crate) mod tests {
         scene.set_annotation_scale_named("1:1").unwrap();
         let mut circle = Circle::new();
         circle.radius = 750.0;
-        snap::tests::block(&mut scene.document, "ROUND", vec![EntityType::Circle(circle)]);
-        let insert = scene.document.add_entity(EntityType::Insert(Insert::new("ROUND", Vector3::new(22000.0, 14000.0, 0.0)))).unwrap();
-        assert!(crate::scene::annotative::create_annotation_context(&mut scene.document, insert, fifty));
+        snap::tests::block(&mut scene.session.document, "ROUND", vec![EntityType::Circle(circle)]);
+        let insert = scene.session.document.add_entity(EntityType::Insert(Insert::new("ROUND", Vector3::new(22000.0, 14000.0, 0.0)))).unwrap();
+        assert!(crate::scene::annotative::create_annotation_context(&mut scene.session.document, insert, fifty));
+        // The layout shows every scale (a paper layout keeps that itself and
+        // is off without it).
+        scene.set_current_layout(LAYOUT.into());
+        scene.set_annotation_all_visible(true);
+        scene.set_current_layout("Model".into());
         scene.rebuild_derived_caches();
         let reference = found(&scene).unwrap();
         assert!(reference.annotation_all_visible);
@@ -1013,15 +1018,15 @@ pub(crate) mod tests {
 
     #[test]
     fn paper_space_is_tessellated_at_its_own_annotation_scale() {
-        use codec::entities::{Circle, Insert};
-        use codec::xdata::ExtendedDataRecord;
+        use document::entities::{Circle, Insert};
+        use document::xdata::ExtendedDataRecord;
         let (mut scene, _) = layout_scene(vec![plan_viewport((420.0, 300.0), 0.0)]);
         // The drawing's scale is 10:1, but paper space draws at 1:1: an
         // annotative paper symbol keeps its size.
         scene.set_annotation_scale_named("10:1").unwrap();
         let mut circle = Circle::new();
         circle.radius = 20.0;
-        snap::tests::block(&mut scene.document, "STAMP", vec![EntityType::Circle(circle)]);
+        snap::tests::block(&mut scene.session.document, "STAMP", vec![EntityType::Circle(circle)]);
         scene.set_current_layout(LAYOUT.into());
         let mut insert = Insert::new("STAMP", Vector3::new(100.0, 500.0, 0.0));
         insert.common.extended_data.add_record(ExtendedDataRecord::new("AcAnnotativeData"));
@@ -1047,7 +1052,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_viewport_render_mode_decides_whether_3d_faces_are_filled() {
-        use codec::entities::{Face3D, ViewportRenderMode};
+        use document::entities::{Face3D, ViewportRenderMode};
         let publish_with = |face: bool, mode: ViewportRenderMode| {
             let mut viewport = plan_viewport((420.0, 300.0), 0.0);
             viewport.render_mode = mode;
@@ -1055,7 +1060,7 @@ pub(crate) mod tests {
             if face {
                 let corner = |x: f64, y: f64| Vector3::new(x, y, 0.0);
                 let face = Face3D::new(corner(15000.0, 5000.0), corner(16000.0, 5000.0), corner(16000.0, 6000.0), corner(15000.0, 6000.0));
-                scene.document.add_entity(EntityType::Face3D(face)).unwrap();
+                scene.session.document.add_entity(EntityType::Face3D(face)).unwrap();
                 scene.rebuild_derived_caches();
             }
             let reference = found(&scene).unwrap();
@@ -1068,46 +1073,55 @@ pub(crate) mod tests {
 
     #[test]
     fn psltscale_keeps_dashes_the_same_on_paper_in_every_viewport() {
-        use codec::tables::LineType;
+        use document::tables::LineType;
+        // The strokes the dashed wall adds to the page (its dashes).
         let dashes = |psltscale: bool| {
-            let (mut scene, _) = layout_scene(vec![plan_viewport((420.0, 300.0), 0.0)]);
-            scene.document.line_types.add(LineType::dashed()).unwrap();
-            // PSLTSCALE is the layout's own setting.
-            for object in scene.document.objects.values_mut() {
-                if let codec::objects::ObjectType::Layout(layout) = object {
-                    if layout.name == LAYOUT {
-                        layout.flags = if psltscale { layout.flags | 1 } else { layout.flags & !1 };
+            let strokes = |with_wall: bool| {
+                let (mut scene, _) = layout_scene(vec![plan_viewport((420.0, 300.0), 0.0)]);
+                scene.session.document.line_types.add(LineType::dashed()).unwrap();
+                // PSLTSCALE is the layout's own setting.
+                for object in scene.session.document.objects.values_mut() {
+                    if let document::objects::ObjectType::Layout(layout) = object {
+                        if layout.name == LAYOUT {
+                            layout.flags = if psltscale { layout.flags | 1 } else { layout.flags & !1 };
+                        }
                     }
                 }
+                scene.session.document.header.paper_space_linetype_scaling = !psltscale;
+                // A dashed wall seen by the 1:100 plan and the 1:10 detail.
+                if with_wall {
+                    let mut wall = line(4800.0, 5100.0, 5200.0, 5100.0);
+                    wall.common_mut().linetype = "Dashed".into();
+                    wall.common_mut().linetype_scale = 2.0;
+                    scene.session.document.add_entity(wall).unwrap();
+                }
+                with_detail(&mut scene);
+                let reference = found(&scene).unwrap();
+                let pdf = publish_layout(&scene, &reference, &mm_mapping()).0;
+                let mut lengths: Vec<i64> = publish::tests::stroke_lengths(&pdf).iter().map(|l| (l * 1000.0).round() as i64).collect();
+                lengths.sort_unstable();
+                lengths
+            };
+            let mut without = strokes(false).into_iter().peekable();
+            let mut added = Vec::new();
+            for length in strokes(true) {
+                while without.next_if(|other| *other < length).is_some() {}
+                if without.next_if_eq(&length).is_none() {
+                    added.push(length as f64 / 1000.0);
+                }
             }
-            scene.document.header.paper_space_linetype_scaling = !psltscale;
-            // A dashed wall seen by the 1:100 plan and the 1:10 detail.
-            let mut wall = line(4800.0, 5100.0, 5200.0, 5100.0);
-            wall.common_mut().linetype = "Dashed".into();
-            wall.common_mut().linetype_scale = 200.0;
-            scene.document.add_entity(wall).unwrap();
-            with_detail(&mut scene);
-            let reference = found(&scene).unwrap();
-            let pdf = publish_layout(&scene, &reference, &mm_mapping()).0;
-            let number = |o: &lopdf::Object| o.as_float().map(f64::from).or_else(|_| o.as_i64().map(|v| v as f64)).unwrap();
-            let mut arrays: Vec<Vec<f64>> = publish::tests::operations(&pdf)
-                .iter()
-                .filter(|op| op.operator == "d")
-                .map(|op| op.operands[0].as_array().unwrap().iter().map(number).collect::<Vec<f64>>())
-                .filter(|dash| !dash.is_empty())
-                .collect();
-            arrays.sort_by(|a, b| a[0].total_cmp(&b[0]));
-            arrays.dedup();
-            arrays
+            added
         };
-        // PSLTSCALE: 0.5 × 200 = 100 paper mm dashes in both viewports.
+        // PSLTSCALE: 0.5 × 2 = 1 paper mm dashes in both viewports, a few on
+        // the 4 mm wall of the plan and many on the 40 mm one of the detail.
+        let dash = 72.0 / 25.4;
         let on = dashes(true);
-        assert_eq!(on.len(), 1, "{on:?}");
-        assert!((on[0][0] - (100.0 * 72.0 / 25.4_f64).round()).abs() <= 1.0, "{on:?}");
-        // Without it, dashes scale with each viewport: 1 mm at 1:100, 10 mm at 1:10.
+        assert!(on.iter().all(|length| *length <= dash + 0.01), "{on:?}");
+        assert!(on.iter().filter(|length| (*length - dash).abs() < 0.01).count() > 20, "{on:?}");
+        // Without it, the dashes scale with each viewport: 0.01 mm at 1:100 and
+        // 0.1 mm at 1:10, too fine to plot, so the wall is solid in both.
         let off = dashes(false);
         assert_eq!(off.len(), 2, "{off:?}");
-        assert!(off[1][0] > 5.0 * off[0][0], "{off:?}");
     }
 
     /// A circular 1:10 detail viewport onto the column at (5000, 5000), beside
@@ -1120,7 +1134,7 @@ pub(crate) mod tests {
     /// `view_height` model units across its 200 mm height.
     fn detail_at(scene: &mut Scene, target: (f64, f64), view_height: f64) -> Handle {
         scene.set_current_layout(LAYOUT.into());
-        let mut outline = codec::entities::Circle::new();
+        let mut outline = document::entities::Circle::new();
         outline.center = Vector3::new(720.0, 470.0, 0.0);
         outline.radius = 100.0;
         let outline = scene.add_entity(EntityType::Circle(outline));
@@ -1129,7 +1143,7 @@ pub(crate) mod tests {
         (detail.width, detail.height, detail.view_height) = (200.0, 200.0, view_height);
         detail.view_target = Vector3::new(target.0, target.1, 0.0);
         detail.clip_boundary_handle = outline;
-        let detail = scene.add_entity(EntityType::Viewport(detail));
+        let detail = scene.add_entity(EntityType::Viewport(Box::new(detail)));
         scene.set_current_layout("Model".into());
         scene.rebuild_derived_caches();
         detail
@@ -1137,10 +1151,10 @@ pub(crate) mod tests {
 
     /// A circular solid hatch of `radius` about `(x, y)` in model space.
     fn round_fill(scene: &mut Scene, (x, y): (f64, f64), radius: f64) {
-        use codec::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
+        use document::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
         let mut path = BoundaryPath::new();
         path.add_edge(BoundaryEdge::CircularArc(CircularArcEdge {
-            center: codec::types::Vector2::new(x, y),
+            center: document::types::Vector2::new(x, y),
             radius,
             start_angle: 0.0,
             end_angle: std::f64::consts::TAU,
@@ -1149,7 +1163,7 @@ pub(crate) mod tests {
         let mut hatch = Hatch::new();
         hatch.is_solid = true;
         hatch.paths.push(path);
-        scene.add_entity(EntityType::Hatch(hatch));
+        scene.add_entity(EntityType::Hatch(Box::new(hatch)));
         scene.rebuild_derived_caches();
     }
 
@@ -1206,7 +1220,7 @@ pub(crate) mod tests {
         assert!(chords > 300);
         let column_polyline = publication
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 EntityType::LwPolyline(p) if p.vertices.iter().all(|v| ((v.location.x - 5000.0).hypot(v.location.y - 5000.0) - 300.0).abs() < 1e-6) => Some(p.clone()),
@@ -1230,11 +1244,11 @@ pub(crate) mod tests {
         assert!(fill_chords > 200 && fill_error <= tolerance + 2.0 * r_pt, "round fill: {fill_chords} chords, error {fill_error} pt > {tolerance} pt");
         let fill_boundary: Vec<[f64; 2]> = publication
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 EntityType::Hatch(hatch) => Some(hatch.paths[0].edges.iter().flat_map(|edge| match edge {
-                    codec::entities::BoundaryEdge::Polyline(p) => p.vertices.iter().map(|v| [v.x, v.y]).collect(),
+                    document::entities::BoundaryEdge::Polyline(p) => p.vertices.iter().map(|v| [v.x, v.y]).collect(),
                     _ => Vec::new(),
                 }).collect()),
                 _ => None,
@@ -1264,8 +1278,8 @@ pub(crate) mod tests {
 
     #[test]
     fn fill_vertices_far_from_the_fills_centre_stay_exact() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch, PolylineEdge};
-        use codec::types::Vector2;
+        use document::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch, PolylineEdge};
+        use document::types::Vector2;
         let (mut scene, _) = layout_scene(vec![plan_viewport((420.0, 300.0), 0.0)]);
         // A slab over the whole plan with a round hole (radius 100) at
         // (5000, 5000): the hole is ~10 m from the fill's centre, where an
@@ -1284,7 +1298,7 @@ pub(crate) mod tests {
         let mut slab = Hatch::new();
         slab.is_solid = true;
         slab.paths = vec![outer, hole];
-        scene.add_entity(EntityType::Hatch(slab));
+        scene.add_entity(EntityType::Hatch(Box::new(slab)));
         // A 1:1 detail onto the hole's edge.
         detail_at(&mut scene, (5100.0, 5000.0), 200.0);
         let reference = found(&scene).unwrap();
@@ -1299,7 +1313,7 @@ pub(crate) mod tests {
         };
         let hole: Vec<[f64; 2]> = publication
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 EntityType::Hatch(hatch) => Some(hatch.paths[1].edges.iter().flat_map(|edge| match edge {
@@ -1361,9 +1375,9 @@ pub(crate) mod tests {
         let (scene, _) = layout_scene(vec![plan_viewport((420.0, 300.0), 90.0)]);
         let expected = found(&scene).unwrap();
         for format in ["dxf", "dwg"] {
-            let bytes = crate::io::save_to_bytes(&scene.document, format, codec::DxfVersion::AC1032).unwrap();
+            let bytes = crate::io::save_to_bytes(&scene.session.document, format, document::DxfVersion::AC1032).unwrap();
             let mut loaded = Scene::new();
-            loaded.document = crate::io::load_bytes(&format!("layout.{format}"), bytes).unwrap();
+            loaded.session.document = crate::io::load_bytes(&format!("layout.{format}"), bytes).unwrap();
             loaded.rebuild_derived_caches();
             let reference = found(&loaded).unwrap_or_else(|reason| panic!("{format}: {reason}"));
             assert_eq!((reference.sheet, reference.basis, reference.model_center), (expected.sheet, expected.basis, expected.model_center), "{format}");
@@ -1374,7 +1388,7 @@ pub(crate) mod tests {
     #[test]
     fn model_space_only_drawings_have_no_layouts() {
         let mut scene = Scene::new();
-        scene.document = crate::app::secureplan::testutil::synthetic_document();
+        scene.session.document = crate::app::secureplan::testutil::synthetic_document();
         scene.rebuild_derived_caches();
         let layouts = references(&scene);
         assert!(layouts.iter().all(|(_, found)| found.is_err()), "{layouts:?}");
