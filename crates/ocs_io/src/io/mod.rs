@@ -38,9 +38,9 @@ pub mod pdf_publish;
 pub mod picture_import;
 pub use crate::catalog::plot_style;
 pub mod recovery;
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "secureplan")]
 pub mod secureplan;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod single_instance;
 pub mod step;
 pub mod step_import;

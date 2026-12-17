@@ -52,6 +52,14 @@ pub fn config_dir() -> Option<PathBuf> {
     // user's alias file holding a single line. Every store routes through here,
     // so one per-process scratch folder isolates them all.
     if cfg!(any(test, feature = "test-isolation")) {
+        // SecurePlan CAD's process tests start the built binary, which this
+        // feature reaches too, with their own XDG_CONFIG_HOME: several
+        // launches must share that one folder, so they ask for the real
+        // lookup. Shipped builds have no test-isolation and never read this.
+        #[cfg(feature = "secureplan")]
+        if std::env::var_os("SECUREPLAN_TEST_REAL_CONFIG").is_some() {
+            return user_config_dir();
+        }
         return Some(std::env::temp_dir().join(format!("ocs-test-config-{}", std::process::id())));
     }
     user_config_dir()

@@ -16,6 +16,8 @@ import release
 
 
 class ReleaseTests(unittest.TestCase):
+    # SecurePlan CAD publishes no web build, so the fork has no pages.yml.
+    @unittest.skipUnless((Path(__file__).resolve().parents[1] / ".github/workflows/pages.yml").exists(), "no pages.yml (SecurePlan CAD has no web build)")
     def test_web_source_selection(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pages.yml").read_text()
         source = workflow.split("      - name: Resolve release source\n", 1)[1]

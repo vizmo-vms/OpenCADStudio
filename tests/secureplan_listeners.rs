@@ -218,6 +218,7 @@ fn secureplan_a_second_launch_shows_the_running_window_and_exits() {
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env("XDG_CONFIG_HOME", &dir)
+            .env("SECUREPLAN_TEST_REAL_CONFIG", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -256,6 +257,8 @@ fn start_in(dir: &std::path::Path, args: &[&str]) -> std::process::Child {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env("XDG_CONFIG_HOME", dir)
+        // The binary is built with test-isolation: use XDG_CONFIG_HOME.
+        .env("SECUREPLAN_TEST_REAL_CONFIG", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
