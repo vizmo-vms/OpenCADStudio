@@ -8577,6 +8577,7 @@ mod layer0_inherit_tests {
     }
 
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn backgrounds_and_light_files_on_a_server_wait_until_it_is_allowed() {
         let folder = tempfile::tempdir().unwrap();
         let picture = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));

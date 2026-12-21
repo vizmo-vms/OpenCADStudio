@@ -2210,6 +2210,10 @@ impl OpenCADStudio {
 
     /// Detaches drawing tab `tab_id` into its own top-level peer OS window.
     pub(crate) fn detach_tab(&mut self, tab_id: u64, at: Option<Point>) -> Task<Message> {
+        // SecurePlan CAD keeps its drawings in its one window (DSK-04).
+        if cfg!(feature = "secureplan") {
+            return Task::none();
+        }
         let Some(idx) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return Task::none();
         };
@@ -3527,6 +3531,7 @@ pub(in crate::app) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD detaches no tab
     fn drawing_tab_detaches_into_peer_window_and_reattaches() {
         use crate::ui::messages::{DocumentFileMsg, ViewportMsg};
         let mut app = OpenCADStudio::new_for_test();
@@ -3596,6 +3601,7 @@ pub(in crate::app) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD detaches no tab
     fn closing_detached_document_window_closes_clean_tab() {
         use crate::ui::messages::WindowMsg;
         let mut app = OpenCADStudio::new_for_test();
@@ -3619,6 +3625,7 @@ pub(in crate::app) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD detaches no tab
     fn wayland_drag_reattaches_detached_document_tab_on_tab_bar_drop() {
         use crate::ui::messages::WindowMsg;
         let mut app = OpenCADStudio::new_for_test();
@@ -3654,6 +3661,7 @@ pub(in crate::app) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD detaches no tab
     fn switching_between_detached_and_main_window_cancels_active_command() {
         use crate::ui::messages::ViewportMsg;
         let mut app = OpenCADStudio::new_for_test();
@@ -3711,6 +3719,7 @@ pub(in crate::app) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD detaches no tab
     fn detached_window_viewport_moves_are_coalesced_not_flushed() {
         use crate::ui::messages::ViewportMsg;
         let mut app = OpenCADStudio::new_for_test();

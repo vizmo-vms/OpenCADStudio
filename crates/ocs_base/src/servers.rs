@@ -34,7 +34,9 @@ fn servers() -> MutexGuard<'static, Servers> {
 /// Whether the app may open `raw`, a path or web address from a drawing. A
 /// local path always may.
 pub fn allowed(raw: &str) -> bool {
-    server_of(raw).is_none_or(|server| allowed_server(&server))
+    // SecurePlan CAD opens no file on another machine, whatever the user
+    // allowed (DSK-02).
+    crate::secureplan::reference_is_local(raw) && server_of(raw).is_none_or(|server| allowed_server(&server))
 }
 
 /// Whether the user allowed `server`, in the form that [`server_of`] gives.

@@ -454,6 +454,7 @@ mod title_bar_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD detaches no tab
     fn detached_document_custom_title_bar_moves_maximizes_and_renders() {
         use crate::ui::messages::TabMsg;
         let mut app = app();

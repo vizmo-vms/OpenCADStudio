@@ -339,6 +339,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn a_node_reads_a_file_on_a_server_only_after_allow() {
         use crate::app::ModalKind;
         use crate::ui::window::server_prompt::ServerMsg;
@@ -365,6 +366,7 @@ mod tests {
     /// A graph makes its objects in the active drawing, so the graph of
     /// another drawing runs after Allow when the user goes there.
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn allow_does_not_run_the_graph_of_another_drawing() {
         use crate::ui::messages::TabMsg;
         use crate::ui::window::server_prompt::ServerMsg;

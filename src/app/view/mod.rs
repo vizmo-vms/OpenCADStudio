@@ -5646,9 +5646,10 @@ fn doc_tab_context_menu(
 ) -> Element<'static, Message> {
     use crate::ui::kit::menu::Item;
     let mut items = vec![
-        #[cfg(not(target_arch = "wasm32"))]
+        // SecurePlan CAD keeps its drawings in its one window (DSK-04).
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "secureplan")))]
         Item::new(t!("Move to New Window"), Message::Tab(TabMsg::Detach(tab_id))),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "secureplan")))]
         Item::Separator,
         Item::new(t!("Save All"), Message::DocTab(DocTabMsg::SaveAll)),
         Item::new(t!("Close All"), Message::DocTab(DocTabMsg::CloseAll)),

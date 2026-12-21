@@ -637,6 +637,7 @@ mod tests {
     /// The list asks before it uses a server. After Don't allow, the other
     /// sheets are still published.
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn a_sheet_list_asks_before_it_uses_a_server() {
         use crate::app::{Message, ModalKind};
         use crate::ui::window::server_prompt::ServerMsg;
@@ -681,6 +682,7 @@ mod tests {
     /// The output can name a server too: after Don't allow, nothing is
     /// written there.
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn a_sheet_list_writes_nothing_to_a_refused_server() {
         use crate::app::Message;
         use crate::ui::window::server_prompt::ServerMsg;
@@ -716,6 +718,7 @@ mod tests {
     /// With nobody to answer, the list is published in the same step, without
     /// the sheets on the server.
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn a_sheet_list_does_not_wait_when_nobody_can_answer() {
         let (own, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let Some(share) = crate::servers::for_tests::Share::of(other.path()) else {
@@ -748,6 +751,7 @@ mod tests {
     /// A page setup can name the drawing that it comes from. A server in it
     /// is not contacted to compare the two.
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn a_page_setup_on_a_refused_server_is_not_looked_up() {
         let folder = tempfile::tempdir().unwrap();
         let Some(share) = crate::servers::for_tests::Share::of(folder.path()) else {

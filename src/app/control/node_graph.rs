@@ -1096,6 +1096,7 @@ mod data_node_tests {
     /// A graph can come from another person: no node uses a server that is
     /// not allowed.
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn nodes_use_a_server_only_after_it_is_allowed() {
         let folder = tempfile::tempdir().unwrap();
         let Some(share) = crate::servers::for_tests::Share::of(folder.path()) else {

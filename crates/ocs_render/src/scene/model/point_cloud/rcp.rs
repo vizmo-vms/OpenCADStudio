@@ -144,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn a_scan_that_the_project_names_on_a_server_waits_until_it_is_allowed() {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a.rcs"), b"scan").unwrap();

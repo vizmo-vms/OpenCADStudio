@@ -58,7 +58,14 @@
 //!   (`secureplan_page_pdf`), drawn in drawing units through its own map
 //!   with the published vertices and no fitted curves (CON-05);
 //! - `src/app/update/undo_record_guard_known.txt` (tests only): SecurePlan's
-//!   plan loads and replacements, which reset history as an open does.
+//!   plan loads and replacements, which reset history as an open does;
+//! - `crates/ocs_base/src/servers.rs`, `src/app/server_prompt.rs`,
+//!   `crates/ocs_ui/src/ui/window/options.rs`: no file on another machine
+//!   even on a server the user allowed, no question about servers and no
+//!   servers setting (DSK-02);
+//! - `src/app/tool_windows.rs`, `src/app/view/mod.rs`,
+//!   `crates/ocs_ui/src/ui/wrap_bar.rs`: no drawing tab detached into a
+//!   window of its own (DSK-04).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

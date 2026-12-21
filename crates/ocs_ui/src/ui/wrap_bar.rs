@@ -1392,7 +1392,8 @@ impl<'a> Widget<Message, Theme, Renderer> for ReorderTab<'a> {
                 if let Some(start) = state.pressed_at {
                     let dx = position.x - start.x;
                     let dy = position.y - start.y;
-                    #[cfg(not(target_arch = "wasm32"))]
+                    // SecurePlan CAD keeps its drawings in its one window (DSK-04).
+                    #[cfg(all(not(target_arch = "wasm32"), not(feature = "secureplan")))]
                     if let ReorderSource::Document { from, .. } = &self.source {
                         const TEAR_OUT_VERTICAL_PX: f32 = 28.0;
                         if dy.abs() >= TEAR_OUT_VERTICAL_PX {

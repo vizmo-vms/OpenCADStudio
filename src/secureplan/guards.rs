@@ -397,4 +397,28 @@ pub(crate) mod tests {
         assert!(!matches!(Face::resolve(&resolved.font_name), Face::Shx { .. }));
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// Open CAD Studio 2026.52 lets the user allow a server for a drawing's
+    /// files; SecurePlan CAD still opens none on another machine (DSK-02).
+    #[test]
+    fn a_server_the_user_allowed_is_still_refused() {
+        crate::servers::allow([r"\\secureplan-test-srv".to_string(), "secureplan-test.example".to_string()]);
+        assert!(!crate::servers::allowed(r"\\secureplan-test-srv\share\a.png"));
+        assert!(!crate::servers::allowed("//secureplan-test-srv/share/a.png"));
+        assert!(!crate::servers::allowed("https://secureplan-test.example/a.png"));
+        assert!(crate::servers::allowed("a.png"));
+        crate::servers::forget(r"\\secureplan-test-srv");
+        crate::servers::forget("secureplan-test.example");
+    }
+
+    /// SecurePlan CAD keeps its drawings in its one window (DSK-04).
+    #[test]
+    fn a_drawing_tab_is_never_detached() {
+        let mut app = crate::app::OpenCADStudio::new_for_test();
+        let _ = app.update_root(crate::app::Message::Tab(crate::ui::messages::TabMsg::New));
+        let id = app.tabs[app.active_tab].id;
+        let _ = app.update_root(crate::app::Message::Tab(crate::ui::messages::TabMsg::Detach(id)));
+        assert!(!app.is_tab_detached(id));
+        assert!(app.windows.os_windows.is_empty());
+    }
 }

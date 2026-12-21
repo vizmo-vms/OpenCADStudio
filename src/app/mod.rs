@@ -40,7 +40,8 @@ mod plan_lock;
 #[cfg(test)]
 mod plan_lock_tests;
 mod server_prompt;
-#[cfg(test)]
+// SecurePlan CAD never asks about servers: it refuses them (DSK-02).
+#[cfg(all(test, not(feature = "secureplan")))]
 mod server_prompt_tests;
 #[doc(hidden)]
 pub use block_actions::{BlockBenchClipboard, BlockBenchHarness};
