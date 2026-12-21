@@ -36,6 +36,9 @@ pub const REFUSED_COMMANDS: &[&str] = &[
     "IMAGEATTACH", "ATTACH", "PDFATTACH", "DWFATTACH", "DGNATTACH", "EXTERNALREFERENCES", "EATTEXT", "ATTEXT",
     "DATALINKUPDATE", "POINTCLOUDATTACH", "PDFIMPORT", "PDFIMPORTFILE", "XREFSHOW", "XREFATTACHFILE",
     "XREFOVERLAYFILE",
+    // Open CAD Studio 2026.52: the block open in the Block Editor to a file,
+    // and DXFOUT's internal steps, which take their path in the command.
+    "BSAVEFILE", "DXFOUTOBJECTS", "DXFOUTWRITE",
 ];
 
 /// The mode the web grants (BRG-08). Only `Edit` may Apply.
@@ -601,8 +604,14 @@ impl OpenCADStudio {
                 | Message::ModelExchange(crate::ui::messages::ModelExchangeMsg::StlExportPath(Some(_)))
                 | Message::ModelExchange(crate::ui::messages::ModelExchangeMsg::StepExportPath(Some(_)))
         );
+        // BSAVEFILE's picked file, for the drawing whose Block Editor it is.
+        let editor_tab = match message {
+            Message::Wblock(crate::ui::window::wblock::WblockMsg::EditedBlockFile(id, _, Some(_))) => self.tab_by_id(*id),
+            _ => None,
+        };
+        let active = active || editor_tab.is_some_and(|i| self.secureplan_is_bound(i));
         let every_tab = matches!(message, Message::Print(crate::ui::window::print_all::PrintMsg::AllOpen) | Message::Print(crate::ui::window::print_all::PrintMsg::AllPdfPath(Some(_))));
-        let refused = (active && self.secureplan_is_bound(self.active_tab))
+        let refused = (active && (editor_tab.is_some() || self.secureplan_is_bound(self.active_tab)))
             || (every_tab && !self.secureplan.sessions.bound.is_empty());
         if refused {
             self.command_line.push_error("This is not available for a SecurePlan drawing. Use Apply to send it to SecurePlan.");
@@ -2276,6 +2285,11 @@ pub(crate) mod tests {
             Message::Print(crate::ui::window::print_all::PrintMsg::ToPrinter),
             Message::Wblock(crate::ui::window::wblock::WblockMsg::Apply),
             Message::Graph(crate::ui::node_graph::GraphMsg::Save),
+            Message::Wblock(crate::ui::window::wblock::WblockMsg::EditedBlockFile(
+                h.app.tabs[index].id,
+                "B".into(),
+                Some(h.dir().join("block.dwg")),
+            )),
         ] {
             let label = format!("{message:?}");
             h.app.command_line.last_error = None;
@@ -2284,7 +2298,8 @@ pub(crate) mod tests {
         }
         for command in [
             "PLOT", "WBLOCK", "WB", "_saveas", "QSAVE", "XATTACH", "XRELOAD", "EXPORTPDF", "DXFOUT", "XREFSHOW",
-            "XREFATTACHFILE inner.dwg", "-POINTCLOUDATTACH", "PDFIMPORT", "_PDFIMPORTFILE plan.pdf",
+            "XREFATTACHFILE inner.dwg", "-POINTCLOUDATTACH", "PDFIMPORT", "_PDFIMPORTFILE plan.pdf", "BSAVEFILE",
+            "_DXFOUTOBJECTS {\"path\":\"out.dxf\"}", "_DXFOUTWRITE {\"path\":\"out.dxf\"}",
         ] {
             h.app.command_line.last_error = None;
             let _ = h.app.dispatch_command(command);
