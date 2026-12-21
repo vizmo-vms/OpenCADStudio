@@ -1329,6 +1329,21 @@ impl HostApi for V4PluginHostApi {
         }
     }
 
+    fn set_plugin_grips_based(
+        &mut self,
+        _plugin_id: &str,
+        grips: Vec<crate::host::PluginGripBased>,
+    ) -> Result<(), String> {
+        // The plugin id rides the transport, never the frame, as for the v11
+        // and v52 batches.
+        match self.request(PluginRequest::SetPluginGripsBased { grips }) {
+            Ok(PluginResponse::SetPluginGripsResult(result)) => result,
+            Ok(PluginResponse::Error(error)) => Err(error),
+            Ok(other) => Err(format!("unexpected plugin-grips response: {other:?}")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn entities_batch(
         &self,
         handles: &[document::Handle],
@@ -1719,6 +1734,31 @@ impl HostApi for V4PluginHostApi {
             }),
             Ok(PluginResponse::StatusTextSet(true))
         )
+    }
+
+    fn set_draw_order(
+        &mut self,
+        handles: &[document::Handle],
+        placement: crate::host::DrawOrderPlacement,
+    ) -> Result<(), String> {
+        match self.request(PluginRequest::SetDrawOrder {
+            handles: handles.to_vec(),
+            placement,
+        }) {
+            Ok(PluginResponse::SetDrawOrderResult(result)) => result,
+            Ok(PluginResponse::Error(error)) => Err(error),
+            Ok(other) => Err(format!("unexpected SetDrawOrder response: {other:?}")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn plot_media_names(&mut self, device: &str) -> Result<Vec<String>, String> {
+        match self.request(PluginRequest::PlotMediaNames { device: device.to_owned() }) {
+            Ok(PluginResponse::PlotMediaNames(result)) => result,
+            Ok(PluginResponse::Error(error)) => Err(error),
+            Ok(other) => Err(format!("unexpected PlotMediaNames response: {other:?}")),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn xrefs(&mut self) -> Result<Vec<crate::host::XrefInfo>, String> {

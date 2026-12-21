@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +12,7 @@ use crate::error::LispError;
 
 enum FileStream {
     Reader(BufReader<File>),
-    Writer(File),
+    Writer(BufWriter<File>),
 }
 
 /// Text as a file opened in text mode stores it: on Windows every line feed
@@ -42,7 +42,23 @@ where
 
 fn close_fd(fd: usize) {
     with_file_table(|table| {
-        table.remove(&fd);
+        if let Some(FileStream::Writer(mut w)) = table.remove(&fd) {
+            let _ = w.flush();
+        }
+    });
+}
+
+/// Flushes every currently open buffered file writer to the OS.
+/// Called when a top-level evaluation finishes and before `open` opens a file
+/// so routines that omit `(close f)` or read back an unclosed file never see
+/// truncated or empty output.
+pub fn flush_open_writers() {
+    with_file_table(|table| {
+        for stream in table.values_mut() {
+            if let FileStream::Writer(w) = stream {
+                let _ = w.flush();
+            }
+        }
     });
 }
 
@@ -63,23 +79,76 @@ fn decode_cp1252_or_utf8(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
-    // 0x80..=0x9F in Windows-1252; the five undefined slots map to the C1 control of the same value.
-    const CP1252_HIGH: [char; 32] = [
-        '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}', '\u{017D}', '\u{8F}',
-        '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{017E}', '\u{0178}',
-    ];
-    bytes
-        .iter()
-        .map(|&b| match b {
-            0x80..=0x9F => CP1252_HIGH[(b - 0x80) as usize],
-            _ => b as char,
-        })
-        .collect()
+    ansi_encoding().decode_without_bom_handling(bytes).0.into_owned()
 }
 
-/// Decode `.lsp` source bytes as UTF-8 (stripping an optional UTF-8 BOM), falling back to Windows-1252.
+/// The system's ANSI code page, which a file saved as "ANSI" (Notepad and
+/// similar editors) is written in: Windows-1253 on a Greek system,
+/// Windows-1251 on a Russian one. Windows-1252 when it is not known.
+pub fn ansi_encoding() -> &'static encoding_rs::Encoding {
+    static ENCODING: std::sync::OnceLock<&'static encoding_rs::Encoding> = std::sync::OnceLock::new();
+    ENCODING.get_or_init(|| code_page_encoding(system_code_page()).unwrap_or(encoding_rs::WINDOWS_1252))
+}
+
+#[cfg(windows)]
+fn system_code_page() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetACP() -> u32;
+    }
+    // SAFETY: GetACP takes no arguments and only reads process state.
+    unsafe { GetACP() }
+}
+
+/// Elsewhere there is no ANSI code page: the one Windows would use for the
+/// locale's language.
+#[cfg(not(windows))]
+fn system_code_page() -> u32 {
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    let lang = locale.split(['_', '.', '@', '-']).next().unwrap_or("").to_ascii_lowercase();
+    match lang.as_str() {
+        "el" => 1253,
+        "ru" | "uk" | "be" | "bg" | "sr" | "mk" => 1251,
+        "pl" | "cs" | "sk" | "hu" | "sl" | "hr" | "ro" => 1250,
+        "tr" | "az" => 1254,
+        "he" => 1255,
+        "ar" | "fa" | "ur" => 1256,
+        "lt" | "lv" | "et" => 1257,
+        "vi" => 1258,
+        "th" => 874,
+        "ja" => 932,
+        "zh" if locale.contains("TW") || locale.contains("HK") => 950,
+        "zh" => 936,
+        "ko" => 949,
+        _ => 1252,
+    }
+}
+
+fn code_page_encoding(code_page: u32) -> Option<&'static encoding_rs::Encoding> {
+    Some(match code_page {
+        874 => encoding_rs::WINDOWS_874,
+        932 => encoding_rs::SHIFT_JIS,
+        936 => encoding_rs::GBK,
+        949 => encoding_rs::EUC_KR,
+        950 => encoding_rs::BIG5,
+        1250 => encoding_rs::WINDOWS_1250,
+        1251 => encoding_rs::WINDOWS_1251,
+        1252 => encoding_rs::WINDOWS_1252,
+        1253 => encoding_rs::WINDOWS_1253,
+        1254 => encoding_rs::WINDOWS_1254,
+        1255 => encoding_rs::WINDOWS_1255,
+        1256 => encoding_rs::WINDOWS_1256,
+        1257 => encoding_rs::WINDOWS_1257,
+        1258 => encoding_rs::WINDOWS_1258,
+        _ => return None,
+    })
+}
+
+/// Decode `.lsp` source bytes as UTF-8 (stripping an optional UTF-8 BOM), falling back to the system's ANSI code page.
 pub fn decode_lsp_bytes(bytes: &[u8]) -> String {
     let s = decode_cp1252_or_utf8(bytes);
     s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string()
@@ -112,8 +181,6 @@ fn write_to_dest(file_arg: Option<&Value>, text: &str, bytes_when_file: &[u8], o
                 if let Some(FileStream::Writer(file)) = table.get_mut(&fd) {
                     file.write_all(bytes_when_file)
                         .map_err(|e| LispError::Io(format!("{op} error: {e}")))?;
-                    file.flush()
-                        .map_err(|e| LispError::Io(format!("{op} flush error: {e}")))?;
                     Ok(())
                 } else {
                     Err(LispError::Io(format!("Invalid file descriptor for writing: {fd}")))
@@ -211,10 +278,18 @@ pub fn register(env: &mut Env) {
             other => return Err(LispError::TypeError { expected: "mode string (\"r\", \"w\", \"a\")", actual: other.to_string() }),
         };
 
+        // Flush any open buffered writers first so reading back an unclosed
+        // file written earlier in the same routine sees all buffered bytes.
+        flush_open_writers();
+
         let opened = match mode.as_str() {
             "r" => File::open(filename).map(|file| FileStream::Reader(BufReader::new(file))),
-            "w" => File::create(filename).map(FileStream::Writer),
-            "a" => OpenOptions::new().create(true).append(true).open(filename).map(FileStream::Writer),
+            "w" => File::create(filename).map(|f| FileStream::Writer(BufWriter::new(f))),
+            "a" => OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(filename)
+                .map(|f| FileStream::Writer(BufWriter::new(f))),
             other => return Err(LispError::Eval(format!("Unknown open mode: '{}' (must be \"r\", \"w\", or \"a\")", other))),
         };
         // A file that cannot be opened (missing, missing folder, no access) gives nil.
@@ -237,9 +312,14 @@ pub fn register(env: &mut Env) {
         match &args[0] {
             Value::File(fh) => {
                 let fd = fh.id();
-                with_file_table(|table| {
-                    table.remove(&fd);
+                let flush_res = with_file_table(|table| {
+                    if let Some(FileStream::Writer(mut w)) = table.remove(&fd) {
+                        w.flush()
+                    } else {
+                        Ok(())
+                    }
                 });
+                flush_res.map_err(|e| LispError::Io(format!("close flush error: {e}")))?;
                 Ok(Value::Nil)
             }
             other => Err(LispError::TypeError { expected: "file descriptor", actual: other.to_string() }),
@@ -516,4 +596,14 @@ pub fn register(env: &mut Env) {
             Err(_) => Value::Nil,
         })
     });
+}
+
+#[cfg(test)]
+mod ansi_tests {
+    #[test]
+    fn greek_ansi_source_decodes_with_its_code_page() {
+        // "Δώσε" saved as ANSI on a Greek system (#5188).
+        let text = super::code_page_encoding(1253).unwrap().decode_without_bom_handling(b"\xC4\xFE\xF3\xE5").0;
+        assert_eq!(text, "Δώσε");
+    }
 }

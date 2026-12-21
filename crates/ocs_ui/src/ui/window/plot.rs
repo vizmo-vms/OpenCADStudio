@@ -129,6 +129,16 @@ pub enum PlotMsg {
     StylePanelSelectAci(u8),
     /// The panel's ACI list was scrolled.
     StyleListScrolled(crate::ui::list_keys::ListView),
+    /// Select a style of a named (STB) table in the panel.
+    StylePanelSelectNamed(String),
+    /// The name typed for a new named style.
+    StylePanelNewNameBuf(String),
+    /// Add a named style with the typed name, a copy of Normal.
+    StylePanelAddNamed,
+    /// Delete the selected named style.
+    StylePanelDeleteNamed,
+    /// Edit one property of the selected style.
+    StylePanelEntryEdit(crate::ui::style::plotstyle::PlotStyleEdit),
     /// Edit buffers changed.
     StylePanelColorBuf(String),
     StylePanelLwBuf(String),
@@ -268,6 +278,7 @@ pub enum PlotFlag {
     /// SVG only: tag each drawn item with its drawing layer (`data-layer`),
     /// letting SVG consumers toggle layers dynamically.
     LayerAttributes,
+    PdfLayers,
     /// PDF file only: register an orthographic model-space plot frame in ISO
     /// GeoPDF metadata. Never affects preview or ordinary printing.
     GeoPdf,
@@ -328,6 +339,8 @@ pub enum PlotDlgMsg {
     PreviewClose,
     /// Plot Preview: plot the sheet shown.
     PreviewPlot,
+    /// Plot Preview: fit the sheet back to the window after zooming.
+    PreviewFit,
     PrinterProperties,
     /// The driver options of a printer arrived (or failed to), for the
     /// in-line properties editor; carries the printer's name so a late
@@ -631,6 +644,8 @@ pub struct PlotDialogState {
     #[serde(default)]
     pub text_as_outlines: bool,
     pub layer_attributes: bool,
+    /// PDF-only: each drawing layer becomes a PDF layer; off plots a flat PDF.
+    pub pdf_layers: bool,
     /// PDF-only ISO geospatial metadata for an eligible model plot frame.
     #[serde(default)]
     pub geopdf: bool,
@@ -759,6 +774,7 @@ impl Default for PlotDialogState {
             text_as_outlines: false,
             non_scaling_stroke: false,
             layer_attributes: false,
+            pdf_layers: true,
             geopdf: false,
             paper: paper_catalog::default_paper().canonical.to_string(),
             paper_width_mm: 297.0,
@@ -822,6 +838,7 @@ impl PlotDialogState {
         self.text_as_outlines = o.text_as_outlines;
         self.non_scaling_stroke = o.non_scaling_stroke;
         self.layer_attributes = o.layer_attributes;
+        self.pdf_layers = o.pdf_layers;
         self.geopdf = o.geopdf;
         self.paper = o.paper.clone();
         self.paper_width_mm = o.paper_width_mm;
@@ -2000,6 +2017,17 @@ pub fn view_window(
         } else {
             Space::new().height(0).into()
         };
+    let pdf_layers_option: Element<'_, Message> = if to_file
+        && (!(s.file_svg || s.file_dwf || s.file_image) || cfg!(target_arch = "wasm32"))
+    {
+        check(
+            crate::tr!("plot", "pdf-layers").into(),
+            s.pdf_layers,
+            PlotFlag::PdfLayers,
+        )
+    } else {
+        Space::new().height(0).into()
+    };
     let pdf_geopdf_option: Element<'_, Message> = if to_file
         && (!(s.file_svg || s.file_dwf || s.file_image) || cfg!(target_arch = "wasm32"))
         && !s.paper_space
@@ -2048,6 +2076,7 @@ pub fn view_window(
                         s.merge_lines,
                         PlotFlag::MergeLines
                     ),
+                    pdf_layers_option,
                     pdf_geopdf_option,
                     svg_layer_option,
                     svg_text_option,
@@ -2312,25 +2341,28 @@ mod sidebar_layout_tests {
 }
 
 /// The Plot Preview window: the sheet as it will plot, fitted to the window,
-/// with Plot and Close (back to the Plot dialog).
+/// with Plot and Close (back to the Plot dialog). The wheel zooms about the
+/// cursor, dragging pans, and a double click or Fit (which raises
+/// `fit_epoch`) fits the sheet back.
 pub fn view_preview<'a>(
     page: &'a iced::widget::image::Handle,
+    fit_epoch: u64,
     sizing: crate::ui::modal::ModalSizing,
 ) -> Element<'a, Message> {
-    let picture = container(
-        iced::widget::image(page.clone())
-            .content_fit(iced::ContentFit::Contain)
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .padding(8)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(|theme: &Theme| container::Style {
-        background: Some(Background::Color(theme.palette().background.weak.color)),
-        ..Default::default()
-    });
+    let picture = container(crate::ui::zoom_image::zoom_image(page.clone(), fit_epoch))
+        .padding(8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|theme: &Theme| container::Style {
+            background: Some(Background::Color(theme.palette().background.weak.color)),
+            ..Default::default()
+        });
     let footer = row![
+        form::dialog_button_styled_opt(
+            t!("Fit"),
+            Some(Message::Plot(PlotMsg::Dlg(PlotDlgMsg::PreviewFit))),
+            button::secondary
+        ),
         Space::new().width(Length::Fill),
         form::dialog_button_styled_opt(
             t!("Close"),

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::wire_model::{TangentGeom, WireModel};
+use super::wire_model::{TangentGeom, WireModel, WireStyle};
 
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -25,6 +25,11 @@ pub struct InstanceStub {
     pub prototype: Arc<Vec<WireModel>>,
     pub delta: [f64; 3],
     pub depth_delta: f32,
+    /// A turn, scale or mirror applied before `delta`, as matrix rows: the
+    /// copy is `linear * point + delta`. Only a prototype of plain lines in
+    /// its own block coordinates takes one (a highlighted solid's outline,
+    /// #1872); `None` is a plain move.
+    pub linear: Option<[[f64; 3]; 3]>,
 }
 
 /// Whether a prototype wire may be represented by a stub: one the block
@@ -36,7 +41,7 @@ pub fn stubbable(wire: &WireModel, analytical: bool) -> bool {
     if *OFF.get_or_init(|| std::env::var("OCS_NO_BLOCK_STUBS").is_ok()) {
         return false;
     }
-    wire.stub.is_some()
+    wire.stub().is_some()
         || ((wire.render_instance.is_some() || analytical)
             && wire.fill_tris.is_empty()
             && !wire.fill_is_3d
@@ -73,11 +78,16 @@ pub fn stub_wire(
 ) -> WireModel {
     WireModel {
         aabb: translated_aabb(prototype_aabb, delta),
-        stub: Some(Arc::new(InstanceStub {
-            prototype,
-            delta,
-            depth_delta,
-        })),
+        style: WireStyle {
+            stub: Some(Arc::new(InstanceStub {
+                prototype,
+                delta,
+                depth_delta,
+                linear: None,
+            })),
+            ..Default::default()
+        }
+        .into_optional(),
         ..Default::default()
     }
 }
@@ -99,12 +109,12 @@ pub fn translated_aabb(aabb: [f32; 4], delta: [f64; 3]) -> [f32; 4] {
 /// Every wire `wires` stands for, stubs expanded into translated copies
 /// named and selected like the stub that holds them.
 pub fn expand_stubs(wires: &[WireModel]) -> std::borrow::Cow<'_, [WireModel]> {
-    if !wires.iter().any(|wire| wire.stub.is_some()) {
+    if !wires.iter().any(|wire| wire.stub().is_some()) {
         return std::borrow::Cow::Borrowed(wires);
     }
     let mut out = Vec::with_capacity(wires.len());
     for wire in wires {
-        if wire.stub.is_some() {
+        if wire.stub().is_some() {
             expand_stub_into(wire, &mut out);
         } else {
             out.push(wire.clone());
@@ -113,18 +123,26 @@ pub fn expand_stubs(wires: &[WireModel]) -> std::borrow::Cow<'_, [WireModel]> {
     std::borrow::Cow::Owned(out)
 }
 
-/// `wires` without the ones shown on a layer `hidden` names, through stubs:
-/// a stub whose prototype holds such a wire is expanded and filtered, the
-/// others are kept as they are. `None` when no wire is on such a layer.
+/// Whether `wire` shows on a layer `hidden` names, or is drawn through a
+/// block reference or dimension on one: a viewport freezing the layer of a
+/// reference inside a block hides all it draws.
+fn shown_on_a_hidden_layer(wire: &WireModel, hidden: &impl Fn(&str) -> bool) -> bool {
+    wire.effective_layer_str().is_some_and(|layer| hidden(layer))
+        || wire
+            .container_layers()
+            .iter()
+            .any(|layer| hidden(layer.as_ref()))
+}
+
+/// `wires` without the ones shown on a layer `hidden` names, or drawn through
+/// a reference on one, through stubs: a stub whose prototype holds such a wire
+/// is expanded and filtered, the others are kept as they are. `None` when no
+/// wire is on such a layer.
 pub fn without_layers(
     wires: &[WireModel],
     hidden: impl Fn(&str) -> bool,
 ) -> Option<Vec<WireModel>> {
-    let own = |wire: &WireModel| {
-        wire.effective_layer
-            .as_deref()
-            .is_some_and(|layer| hidden(layer))
-    };
+    let own = |wire: &WireModel| shown_on_a_hidden_layer(wire, &hidden);
     // A prototype is shared by every copy of its block: decide it once.
     let mut checked: std::collections::HashMap<*const Vec<WireModel>, bool> =
         std::collections::HashMap::new();
@@ -133,7 +151,7 @@ pub fn without_layers(
         own: &dyn Fn(&WireModel) -> bool,
         checked: &mut std::collections::HashMap<*const Vec<WireModel>, bool>,
     ) -> bool {
-        let Some(stub) = wire.stub.as_ref() else {
+        let Some(stub) = wire.stub() else {
             return own(wire);
         };
         let key = Arc::as_ptr(&stub.prototype);
@@ -158,7 +176,7 @@ pub fn without_layers(
     for (wire, touched) in wires.iter().zip(touched) {
         if !touched {
             kept.push(wire.clone());
-        } else if wire.stub.is_some() {
+        } else if wire.stub().is_some() {
             let mut copies = Vec::new();
             expand_stub_into(wire, &mut copies);
             kept.extend(copies.into_iter().filter(|copy| !own(copy)));
@@ -177,11 +195,7 @@ pub fn without_objects_and_layers(
     hidden: impl Fn(&str) -> bool,
 ) -> Option<Vec<WireModel>> {
     use ocs_base::par::prelude::*;
-    let own = |wire: &WireModel| {
-        wire.effective_layer
-            .as_deref()
-            .is_some_and(|layer| hidden(layer))
-    };
+    let own = |wire: &WireModel| shown_on_a_hidden_layer(wire, &hidden);
     let mut checked: std::collections::HashMap<*const Vec<WireModel>, bool> =
         std::collections::HashMap::new();
     fn holds(
@@ -189,7 +203,7 @@ pub fn without_objects_and_layers(
         own: &dyn Fn(&WireModel) -> bool,
         checked: &mut std::collections::HashMap<*const Vec<WireModel>, bool>,
     ) -> bool {
-        let Some(stub) = wire.stub.as_ref() else {
+        let Some(stub) = wire.stub() else {
             return own(wire);
         };
         let key = Arc::as_ptr(&stub.prototype);
@@ -211,7 +225,7 @@ pub fn without_objects_and_layers(
             if skip {
                 1
             } else if holds(wire, &own, &mut checked) {
-                if wire.stub.is_some() { 2 } else { 1 }
+                if wire.stub().is_some() { 2 } else { 1 }
             } else {
                 0
             }
@@ -271,7 +285,7 @@ pub fn expand_stub_near_into(
     near: Option<[f64; 4]>,
     out: &mut Vec<WireModel>,
 ) {
-    let Some(_) = stub_wire.stub.as_ref() else {
+    let Some(_) = stub_wire.stub() else {
         out.push(stub_wire.clone());
         return;
     };
@@ -301,7 +315,7 @@ fn expand_stub_near_recursive(
     near: Option<[f64; 4]>,
     out: &mut Vec<WireModel>,
 ) {
-    let Some(stub) = wire.stub.as_ref() else {
+    let Some(stub) = wire.stub() else {
         let mut copy =
             translated_prototype_wire(wire, &owner.name, offset);
         shift_depth(&mut copy, depth_offset);
@@ -318,6 +332,49 @@ fn expand_stub_near_recursive(
     ];
     let depth_offset = depth_offset + stub.depth_delta;
     let parent_visible = parent_visible && wire.display_visible;
+    if let Some(linear) = stub.linear {
+        // Plain lines only (see `InstanceStub::linear`): each point is
+        // turned, then moved; no box test, the prototype's box is local.
+        for child in stub.prototype.iter() {
+            let mut copy = child.clone_with_name(&owner.name);
+            let geom = copy.geom_mut();
+            let lows = geom.points_low.dense_mut();
+            let mut aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for (index, point) in geom.points.iter_mut().enumerate() {
+                let low = lows.get(index).copied().unwrap_or_default();
+                let local: [f64; 3] =
+                    std::array::from_fn(|axis| f64::from(point[axis]) + f64::from(low[axis]));
+                let placed: [f64; 3] = std::array::from_fn(|row| {
+                    let turned: f64 =
+                        (0..3).map(|column| linear[row][column] * local[column]).sum();
+                    turned + offset[row]
+                });
+                *point = placed.map(|value| value as f32);
+                if let Some(low) = lows.get_mut(index) {
+                    *low = std::array::from_fn(|axis| {
+                        (placed[axis] - f64::from(point[axis])) as f32
+                    });
+                }
+                aabb = [
+                    aabb[0].min(placed[0]),
+                    aabb[1].min(placed[1]),
+                    aabb[2].max(placed[0]),
+                    aabb[3].max(placed[1]),
+                ];
+            }
+            copy.aabb = if aabb[0] <= aabb[2] {
+                translated_aabb(aabb.map(|value| value as f32), [0.0; 3])
+            } else {
+                WireModel::UNBOUNDED_AABB
+            };
+            shift_depth(&mut copy, depth_offset);
+            copy.selected = owner.selected;
+            copy.display_visible &= parent_visible;
+            copy.reference_only |= owner.reference_only;
+            out.push(copy);
+        }
+        return;
+    }
     for child in stub.prototype.iter() {
         if let Some(query) = near {
             let [x0, y0, x1, y1] = child.aabb.map(f64::from);
@@ -347,14 +404,19 @@ fn expand_stub_near_recursive(
 
 /// Shift a block-local draw depth by `delta`, through a stub as well.
 pub fn shift_depth(wire: &mut WireModel, delta: f32) {
-    if let Some(depth) = wire.depth_override.as_mut() {
+    if wire.style.is_none() {
+        return;
+    }
+    let style = wire.style_mut();
+    if let Some(depth) = style.depth_override.as_mut() {
         *depth += delta;
     }
-    if let Some(stub) = wire.stub.as_mut() {
+    if let Some(stub) = style.stub.as_mut() {
         *stub = Arc::new(InstanceStub {
             prototype: Arc::clone(&stub.prototype),
             delta: stub.delta,
             depth_delta: stub.depth_delta + delta,
+            linear: stub.linear,
         });
     }
 }
@@ -368,18 +430,17 @@ pub fn translated_prototype_wire(
         return source.clone_with_name(name);
     }
     let mut wire = source.clone_with_name(name);
-    if let Some(stub) = &source.stub {
-        wire.stub = Some(Arc::new(
-            InstanceStub {
-                prototype: Arc::clone(&stub.prototype),
-                delta: [
-                    stub.delta[0] + delta[0],
-                    stub.delta[1] + delta[1],
-                    stub.delta[2] + delta[2],
-                ],
-                depth_delta: stub.depth_delta,
-            },
-        ));
+    if let Some(stub) = source.stub() {
+        wire.set_stub(Some(Arc::new(InstanceStub {
+            prototype: Arc::clone(&stub.prototype),
+            delta: [
+                stub.delta[0] + delta[0],
+                stub.delta[1] + delta[1],
+                stub.delta[2] + delta[2],
+            ],
+            depth_delta: stub.depth_delta,
+            linear: stub.linear,
+        })));
     }
     if let Some(instance) = wire.render_instance.as_deref_mut() {
         for axis in 0..3 {
@@ -388,45 +449,45 @@ pub fn translated_prototype_wire(
     }
     let geom = wire.geom_mut();
     translate_double_single(&mut geom.points, geom.points_low.dense_mut(), delta);
+    let delta_f32 = [delta[0] as f32, delta[1] as f32, delta[2] as f32];
     if let Some(extras) = geom.extras.as_deref_mut() {
         translate_double_single(&mut extras.fill_tris, &mut extras.fill_tris_low, delta);
         translate_double_single(&mut extras.pick_tris, &mut extras.pick_tris_low, delta);
+        for (point, _) in &mut extras.snap_pts {
+            point.x += delta[0];
+            point.y += delta[1];
+            point.z += delta[2];
+        }
+        for tangent in &mut extras.tangent_geoms {
+            match tangent {
+                TangentGeom::Line { p1, p2 } => {
+                    for axis in 0..3 {
+                        p1[axis] += delta_f32[axis];
+                        p2[axis] += delta_f32[axis];
+                    }
+                }
+                TangentGeom::Circle { center, .. } => {
+                    for axis in 0..3 {
+                        center[axis] += delta_f32[axis];
+                    }
+                }
+                TangentGeom::PlanarCircle { center, .. }
+                | TangentGeom::Arc { center, .. }
+                | TangentGeom::PlanarEllipse { center, .. } => {
+                    for axis in 0..3 {
+                        center[axis] += delta[axis];
+                    }
+                }
+            }
+        }
     }
     if let Some(marker) = &mut wire.point_marker {
         marker.origin += glam::DVec3::from_array(delta);
-    }
-    for (point, _) in &mut wire.snap_pts {
-        point.x += delta[0];
-        point.y += delta[1];
-        point.z += delta[2];
     }
     for point in &mut wire.key_vertices {
         point[0] += delta[0];
         point[1] += delta[1];
         point[2] += delta[2];
-    }
-    let delta_f32 = [delta[0] as f32, delta[1] as f32, delta[2] as f32];
-    for tangent in &mut wire.tangent_geoms {
-        match tangent {
-            TangentGeom::Line { p1, p2 } => {
-                for axis in 0..3 {
-                    p1[axis] += delta_f32[axis];
-                    p2[axis] += delta_f32[axis];
-                }
-            }
-            TangentGeom::Circle { center, .. } => {
-                for axis in 0..3 {
-                    center[axis] += delta_f32[axis];
-                }
-            }
-            TangentGeom::PlanarCircle { center, .. }
-            | TangentGeom::Arc { center, .. }
-            | TangentGeom::PlanarEllipse { center, .. } => {
-                for axis in 0..3 {
-                    center[axis] += delta[axis];
-                }
-            }
-        }
     }
     wire.map_text_layout(
         &|p| [p[0] + delta[0], p[1] + delta[1], p[2] + delta[2]],
@@ -498,7 +559,7 @@ mod nested_stub_perf_tests {
         leaf.aabb = [0.0, 0.0, 1.0, 1.0];
         leaf.points = vec![[0.5, 0.5, 0.0]].into();
         leaf.key_vertices = vec![[0.5, 0.5, 0.0]];
-        leaf.depth_override = Some(4.0);
+        leaf.set_depth_override(Some(4.0));
         leaf.render_instance = Some(Box::new(RenderInstance {
             source_id: 5,
             translation: [0.0; 3],
@@ -529,7 +590,7 @@ mod nested_stub_perf_tests {
         assert!(got.selected);
         assert!(!got.display_visible);
         assert_eq!(got.render_instance.as_deref().unwrap().translation, [102.0, 40.0, 0.0]);
-        assert_eq!(got.depth_override, Some(5.75));
+        assert_eq!(got.depth_override(), Some(5.75));
         assert!((got.key_vertices[0][0] - 102.5).abs() < 1e-7);
         assert!((got.key_vertices[0][1] - 40.5).abs() < 1e-7);
         assert!((got.points[0][0] - 102.5).abs() < 1e-4);

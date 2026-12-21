@@ -26,7 +26,7 @@ pub static MANIFEST: PluginManifest = PluginManifest {
     api_version: ApiVersion::CURRENT,
     ribbon_order: 150,
     xdata_apps: &[],
-    command_prefixes: &["OCIDE", "LSP", "LISP", "LSPRUN", "LSPLIST", "LSPRELOAD", "LSPDIR", "LSPERR", "LISPERR", "APPLOAD", "LSPFLUSH"],
+    command_prefixes: &["OCIDE", "LSP", "LISP", "LSPRUN", "LSPLIST", "LSPRELOAD", "LSPDIR", "LSPERR", "LISPERR", "APPLOAD", "LSPFLUSH", "LSPRESUME"],
 };
 
 pub struct OpenCadLispPlugin;
@@ -60,6 +60,7 @@ impl BuiltinPlugin for OpenCadLispPlugin {
             }
             HostNotification::SelectionChangedV4 { tab_id, handles } => {
                 context::set_active_tab_id(tab_id);
+                rust_lisp::ensure_tab_initialized_headless(tab_id);
                 reactor_events::selection_changed(tab_id);
                 let u64s: Vec<u64> = handles.into_iter().map(|h| h.value()).collect();
                 interactive::update_selection_for_tab(tab_id, u64s.clone());
@@ -69,17 +70,30 @@ impl BuiltinPlugin for OpenCadLispPlugin {
                 context::set_active_tab_id(tab_id);
                 rust_lisp::invalidate_ent_next_cache();
                 let _ = rust_lisp::ensure_tab_initialized_headless(tab_id);
+                reactor_events::document_event(tab_id, ":VLR-DOCUMENTCREATED");
+            }
+            HostNotification::TabActivated { tab_id } => {
+                // A drawing gets its scripts-folder routines on its first
+                // notification, whichever comes first: an open whose
+                // `DocumentOpened` came before the plugin was listening still
+                // has its reactors from the first pick.
+                context::set_active_tab_id(tab_id);
+                rust_lisp::ensure_tab_initialized_headless(tab_id);
+                reactor_events::document_event(tab_id, ":VLR-DOCUMENTBECAMECURRENT");
             }
             HostNotification::DocumentTabClosed { tab_id } => {
+                reactor_events::document_event(tab_id, ":VLR-DOCUMENTTOBEDESTROYED");
                 reactor_events::tab_closed(tab_id);
                 rust_lisp::clean_tab_state(tab_id);
             }
             HostNotification::CommandStateChanged { tab_id, command } => {
                 context::set_active_tab_id(tab_id);
+                rust_lisp::ensure_tab_initialized_headless(tab_id);
                 reactor_events::command_state_changed(tab_id, command);
             }
             HostNotification::SelectionChangedDigest { tab_id, .. } => {
                 context::set_active_tab_id(tab_id);
+                rust_lisp::ensure_tab_initialized_headless(tab_id);
                 reactor_events::selection_changed(tab_id);
             }
             HostNotification::DocumentChangedDelta { tab_id, added, modified, deleted, full_refresh_required, .. } => {
@@ -355,6 +369,10 @@ mod tests {
             }))
         }
         fn execute_command(&mut self, cmd: &str) -> bool {
+            // No pause waits here: a routine goes on at once.
+            if cmd.starts_with("_AFTERPAUSE ") {
+                return false;
+            }
             self.batch_calls.push(format!("execute_command:{}", cmd.trim()));
             self.commands.push(cmd.to_string());
             self.shared_commands.lock().unwrap().push(cmd.to_string());
@@ -453,7 +471,15 @@ mod tests {
                     if taken || name.is_empty() {
                         return Err(format!("group name \"{name}\" refused"));
                     }
+                    let unnamed = name == "*";
+                    let name = if unnamed {
+                        let count = self.doc.objects.values().filter(|o| matches!(o, ObjectType::Group(_))).count();
+                        format!("*A{}", count + 1)
+                    } else {
+                        name
+                    };
                     let mut group = Group::new(&name);
+                    group.unnamed = unnamed;
                     group.handle = self.doc.allocate_handle();
                     group.add_entities(members);
                     let handle = group.handle;
@@ -496,6 +522,21 @@ mod tests {
                         return Err("not in the group".into());
                     }
                     group.entities.retain(|h| !members.contains(h));
+                    Ok(group.handle)
+                }
+                ocs_plugin_api::host::TableOperation::GroupRename { name, new_name } => {
+                    use ocs_plugin_api::host::document::objects::ObjectType;
+                    let group = self
+                        .doc
+                        .objects
+                        .values_mut()
+                        .find_map(|o| match o {
+                            ObjectType::Group(g) if g.name.eq_ignore_ascii_case(&name) => Some(g),
+                            _ => None,
+                        })
+                        .ok_or("no such group")?;
+                    group.name = new_name;
+                    group.unnamed = false;
                     Ok(group.handle)
                 }
                 ocs_plugin_api::host::TableOperation::GroupDelete { name } => {
@@ -779,6 +820,50 @@ mod tests {
         assert!(host.commands.iter().any(|c| c.trim() == "SETVAR ANGBASE 90"), "{:?}", host.commands);
     }
 
+    /// What porting routines ran into (#5219, #5220, #5221, #5223).
+    #[test]
+    fn entnext_ends_spaced_words_stay_whole_handles_and_groups() {
+        let mut host = MockHost::new();
+        let plugin = OpenCadLispPlugin;
+        let mut run = |expr: &str| {
+            host.outputs.clear();
+            assert!(plugin.dispatch(&mut host, expr), "{expr}");
+            host.outputs.last().cloned().unwrap_or_default()
+        };
+        run("(entmake '((0 . \"LINE\") (8 . \"0\") (10 0.0 0.0 0.0) (11 10.0 0.0 0.0)))");
+        run("(entmake '((0 . \"CIRCLE\") (8 . \"0\") (10 50.0 0.0 0.0) (40 . 10.0)))");
+        // entnext reaches nil after the last entity.
+        assert_eq!(
+            run("(progn (setq e (entnext) n 0) (while (and e (< n 100)) (setq e (entnext e) n (1+ n))) n)"),
+            "2"
+        );
+        // HandleToObject finds an object by its handle.
+        assert_eq!(
+            run("(vla-get-ObjectName (vla-HandleToObject (vla-get-ActiveDocument (vlax-get-acad-object)) (cdr (assoc 5 (entget (entlast))))))"),
+            "\"AcDbCircle\""
+        );
+        // `*` makes an unnamed group.
+        let name = run("(vla-get-Name (vla-add (vla-get-Groups (vla-get-ActiveDocument (vlax-get-acad-object))) \"*\"))");
+        assert!(name.starts_with("\"*A"), "{name}");
+        // A group entmakex made takes its name from dictadd.
+        assert_eq!(
+            run(concat!(
+                "(progn (setq g (entmakex (list '(0 . \"GROUP\") '(100 . \"AcDbGroup\") '(300 . \"\") '(70 . 1) '(71 . 1) (cons 340 (entlast)))))",
+                " (dictadd (cdr (assoc -1 (dictsearch (namedobjdict) \"ACAD_GROUP\"))) \"BEAM\" g)",
+                " (vla-get-Count (vla-item (vla-get-Groups (vla-get-ActiveDocument (vlax-get-acad-object))) \"BEAM\")))"
+            )),
+            "1"
+        );
+        // A word with spaces stays one answer.
+        host.commands.clear();
+        assert!(plugin.dispatch(&mut host, "(command \"_.-DIMSTYLE\" \"_R\" \"RBCT DIM 20\")"));
+        assert!(
+            host.commands.iter().any(|c| c.contains("\"RBCT DIM 20\"")),
+            "{:?}",
+            host.commands
+        );
+    }
+
     #[test]
     fn findfile_and_load_dialog_look_in_the_drawing_folder() {
         use ocs_plugin_api::host::HostSettingValue::Text;
@@ -916,7 +1001,7 @@ mod tests {
                 "(mapcar '(lambda (c) (cdr (assoc c (tblsearch \"DIMSTYLE\" \"Site\")))) '(2 3 140 78 287))",
                 "(\"Site\" \"<> m\" 4.572 0 4)",
             ),
-            ("(cdr (assoc 78 (tblnext \"DIMSTYLE\" T)))", "8"),
+            ("(cdr (assoc 78 (tblnext \"DIMSTYLE\" T)))", "0"),
         ];
         for (expr, want) in cases {
             host.outputs.clear();

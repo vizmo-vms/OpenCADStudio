@@ -710,30 +710,16 @@ pub fn adapt_mtext_paragraphs(
 
     let entity_height = entity_height.max(1e-6);
     let doc = parse_mtext(s, true);
-    // Paragraph indents and tab stops: a text whose `\px…;` code sets them
-    // measures them in text heights, the later bare `\p…;` codes of the same
-    // text included (one `\px` code opens the text, the paragraphs after it
-    // write `\p`). A text with bare codes only (older editors and
-    // text-to-MTEXT converters, which centre each line with it) measures
-    // them in drawing units (#1918). A block sets them when one of its
-    // comma-separated codes starts with i, l, r or t; alignment (`ql`, `qc`,
-    // …) and spacing codes don't.
-    let sets_indent = |props: &str| {
-        props
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .split(',')
-            .any(|code| code.starts_with(['i', 'l', 'r', 't']))
-    };
-    let has_px_indent = s
-        .match_indices("\\px")
-        .any(|(i, _)| sets_indent(&s[i + 3..]));
-    let para_unit = if !has_px_indent {
-        1.0
-    } else {
-        entity_height
-    };
+    // Paragraph indents and tab stops: from a text's first `\px…;` code on,
+    // every paragraph code measures them in text heights, the bare `\p…;`
+    // codes after it included (one `\px` code opens the text, the paragraphs
+    // after it write `\p`), whatever that first code sets: an alignment
+    // (`\pxqc;`) or a line spacing (`\pxsm1.5;`) switches the units as an
+    // indent does. Codes before it measure in drawing units, as a text with
+    // bare codes only does (older editors and text-to-MTEXT converters,
+    // which centre each line with it; #1918). The explode of a text reads
+    // its codes the same way.
+    let mut in_text_heights = false;
 
     fn map_align(a: MTextParagraphAlignment) -> Option<ParagraphAlign> {
         match a {
@@ -785,6 +771,8 @@ pub fn adapt_mtext_paragraphs(
     let mut carried_ls: Option<ParaLineSpacing> = None;
     for para in &doc.paragraphs {
         let props = &para.properties;
+        in_text_heights |= props.in_text_heights;
+        let para_unit = if in_text_heights { entity_height } else { 1.0 };
         // `b#` and `a#` are multiples of the text height, like the `\px`
         // indents: `\pxb2;` leaves two heights of space before the paragraph.
         if let Some(v) = props.spacing_before {
@@ -1116,27 +1104,93 @@ pub fn rtl_display_word(word: String) -> String {
 /// except that a run of right-to-left words — with the spaces between and
 /// after them — reads backwards as a whole (`אבג דה abc` shows
 /// ` הד גבאabc`). Each right-to-left word is itself shaped backwards.
+///
+/// A run does not end at a number or at punctuation standing between its
+/// words, as in the Unicode bidirectional algorithm: `شارع 25 متر` shows
+/// `متر 25 شارع` and `العرض 25` shows `25 العرض`, the number keeping its
+/// own digits in order. A number before the first right-to-left word, and
+/// punctuation after the last one, stay where they are.
 pub fn reorder_rtl_runs(atoms: Vec<LayoutAtom>) -> Vec<LayoutAtom> {
-    let rtl = |a: &LayoutAtom| matches!(&a.kind, AtomKind::Word(w) if is_rtl_word(w));
-    if !atoms.iter().any(rtl) {
+    let class = |a: &LayoutAtom| match &a.kind {
+        AtomKind::Word(w) => rtl_run_class(w),
+        _ => RtlRunClass::Other,
+    };
+    let space = |a: &LayoutAtom| matches!(a.kind, AtomKind::Space);
+    if !atoms.iter().any(|a| class(a) == RtlRunClass::Rtl) {
         return atoms;
     }
     let mut atoms = atoms;
     let mut i = 0;
     while i < atoms.len() {
-        if !rtl(&atoms[i]) {
+        if class(&atoms[i]) != RtlRunClass::Rtl {
             i += 1;
             continue;
         }
+        // The run reaches to its last right-to-left word or number, over
+        // the numbers, punctuation and spaces in between.
         let mut end = i + 1;
-        while end < atoms.len() && (rtl(&atoms[end]) || matches!(atoms[end].kind, AtomKind::Space))
-        {
+        let mut scan = end;
+        while scan < atoms.len() {
+            match class(&atoms[scan]) {
+                RtlRunClass::Rtl | RtlRunClass::Number => {
+                    scan += 1;
+                    end = scan;
+                }
+                RtlRunClass::Neutral => scan += 1,
+                RtlRunClass::Other if space(&atoms[scan]) => scan += 1,
+                RtlRunClass::Other => break,
+            }
+        }
+        while end < atoms.len() && space(&atoms[end]) {
             end += 1;
         }
         atoms[i..end].reverse();
         i = end;
     }
     atoms
+}
+
+/// What a word is to a right-to-left run (`reorder_rtl_runs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RtlRunClass {
+    /// Right-to-left letters, with or without digits and punctuation, and
+    /// no left-to-right letter: starts a run and continues one.
+    Rtl,
+    /// Digits with their signs and separators (`25`, `12.50`, `-3%`):
+    /// stays in a run that a right-to-left word started.
+    Number,
+    /// Punctuation only (`:`, `-`, `/`): stays in a run between two of its
+    /// words.
+    Neutral,
+    /// A word with a left-to-right letter, or not a word: ends the run.
+    Other,
+}
+
+fn rtl_run_class(word: &str) -> RtlRunClass {
+    use unicode_bidi::BidiClass as B;
+    let (mut rtl, mut digit) = (false, false);
+    for c in word.chars() {
+        // The mark `rtl_display_word` puts after a right-to-left run is not
+        // a letter of the word.
+        if c == LRM {
+            continue;
+        }
+        match unicode_bidi::bidi_class(c) {
+            B::R | B::AL => rtl = true,
+            B::EN | B::AN => digit = true,
+            B::L | B::LRE | B::LRO | B::LRI => return RtlRunClass::Other,
+            _ => {}
+        }
+    }
+    if rtl {
+        RtlRunClass::Rtl
+    } else if digit {
+        RtlRunClass::Number
+    } else if word.is_empty() {
+        RtlRunClass::Other
+    } else {
+        RtlRunClass::Neutral
+    }
 }
 
 pub fn run_scale(state: &RunState, entity_h: f32, base_wf: f32) -> f32 {
@@ -1482,6 +1536,8 @@ fn joined_word_start(line: &[LayoutAtom], next: &LayoutAtom) -> usize {
             (Some(prev), Some(first)) => !cjk_break_between(prev, first),
             _ => false,
         },
+        // A stack set against a word ("55" then `\S5^;`) is part of it. (#4889)
+        (AtomKind::Word(_) | AtomKind::Stack { .. }, AtomKind::Word(_) | AtomKind::Stack { .. }) => true,
         _ => false,
     };
     let mut start = line.len();
@@ -1525,6 +1581,8 @@ pub fn wrap_paragraph(
     let ink = |atom: &LayoutAtom| {
         atom_width(atom, entity_h, base_wf, base_font)
             - trailing_letter_gap(atom, entity_h, base_wf, base_font)
+            - side_bearing(atom, entity_h, base_wf, base_font, false)
+            - side_bearing(atom, entity_h, base_wf, base_font, true)
     };
     let full_w = line_max_w(1);
     let atoms: Vec<LayoutAtom> = atoms
@@ -1580,8 +1638,15 @@ pub fn wrap_paragraph(
                     .iter()
                     .any(|a| !matches!(a.kind, AtomKind::Space));
                 // A word fits when its ink does: the letter spacing after its
-                // last glyph may run past the edge.
-                let ink_w = w - trailing_letter_gap(&atom, entity_h, base_wf, base_font);
+                // last glyph may run past the edge, and so may the bearings a
+                // TrueType line drops at its ends (the line is laid out on its
+                // ink, see `side_bearing`).
+                let ink_w = w
+                    - trailing_letter_gap(&atom, entity_h, base_wf, base_font)
+                    - side_bearing(&atom, entity_h, base_wf, base_font, true)
+                    - cur.first().map_or(0.0, |first| {
+                        side_bearing(first, entity_h, base_wf, base_font, false)
+                    });
                 if has_content && cur_w + ink_w > max_w && !after_align_tab {
                     let word = cur.split_off(word_start);
                     while matches!(cur.last().map(|a| &a.kind), Some(AtomKind::Space)) {
@@ -1692,14 +1757,9 @@ pub fn resolve_inline_color(c: &InlineColor, layer: Option<&InlineColor>) -> Opt
         InlineColor::ByLayer => layer
             .filter(|l| **l != InlineColor::ByLayer)
             .and_then(|l| resolve_inline_color(l, None)),
-        InlineColor::Aci(idx) => aci_to_rgb(*idx).map(|(r, g, b)| {
-            let rgb = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
-            if *idx == 7 {
-                rgb
-            } else {
-                crate::display::tess_util::authored_rgb(rgb)
-            }
-        }),
+        InlineColor::Aci(idx) => {
+            aci_to_rgb(*idx).map(|_| crate::display::screen_palette::screen_rgb(*idx))
+        }
         InlineColor::True(rgb) => Some(crate::display::tess_util::authored_rgb(*rgb)),
     }
 }
@@ -4096,6 +4156,63 @@ mod v_anchor_tests {
         assert_eq!(reorder(&["שלום", " ", "«x"]), vec![" ", "שלום", "«x"]);
     }
 
+    /// #4975: a number inside an Arabic sentence split it into runs that
+    /// each turned round alone, so the words came out in the wrong order
+    /// with the number glued to one of them.
+    #[test]
+    fn a_number_does_not_end_a_right_to_left_run() {
+        fn reorder(text: &str) -> String {
+            let mut atoms: Vec<super::LayoutAtom> = Vec::new();
+            for (i, w) in text.split(' ').enumerate() {
+                if i > 0 {
+                    atoms.push(super::LayoutAtom {
+                        kind: super::AtomKind::Space,
+                        state: Default::default(),
+                        char_offset: 0,
+                    });
+                }
+                atoms.push(super::LayoutAtom {
+                    kind: super::AtomKind::Word(w.to_string()),
+                    state: Default::default(),
+                    char_offset: 0,
+                });
+            }
+            super::reorder_rtl_runs(atoms)
+                .into_iter()
+                .map(|a| match a.kind {
+                    super::AtomKind::Word(w) => w,
+                    _ => " ".to_string(),
+                })
+                .collect()
+        }
+
+        // Between two words, and after the last one.
+        assert_eq!(reorder("شارع 25 متر"), "متر 25 شارع");
+        assert_eq!(reorder("العرض 25"), "25 العرض");
+        assert_eq!(reorder("عرض الشارع 12.50 م"), "م 12.50 الشارع عرض");
+        assert_eq!(reorder("שלום 25 עולם"), "עולם 25 שלום");
+        // A word of letters and digits is part of the run.
+        assert_eq!(reorder("مساحة 20 م2"), "م2 20 مساحة");
+        // The same word as the layout hands it over, with the mark that
+        // `rtl_display_word` puts after its letters.
+        let marked = super::rtl_display_word("م2".to_string());
+        assert_ne!(marked, "م2");
+        assert_eq!(
+            reorder(&format!("مساحة 20 {marked}")),
+            format!("{marked} 20 مساحة")
+        );
+        // Punctuation between two words of the run stays in it; after the
+        // last one it stays where it is.
+        assert_eq!(reorder("طول : عرض"), "عرض : طول");
+        assert_eq!(reorder("طول عرض -"), " عرض طول-");
+        // A number before the first right-to-left word stays in front, and
+        // a left-to-right word still ends the run.
+        assert_eq!(reorder("25 متر"), "25 متر");
+        assert_eq!(reorder("العرض 25 mm"), " 25 العرضmm");
+        // Without right-to-left words nothing moves.
+        assert_eq!(reorder("width 25 - 30 mm"), "width 25 - 30 mm");
+    }
+
     /// A width up to a tenth of the text height does not wrap: the title
     /// block of #2470 stores widths of 1.0 to 1.4 for 25 to 40 high text.
     /// Past that it wraps word by word, at any height.
@@ -4142,6 +4259,56 @@ mod v_anchor_tests {
         }
         // A width that holds the line keeps it whole, as before.
         assert_eq!(lines(40.0, 1000.0), 1);
+    }
+
+    /// A TrueType line wraps on its ink, the width it is laid out with: a
+    /// box as wide as the line's ink holds it, though the pen runs past that
+    /// by the first glyph's left bearing and the last glyph's right one.
+    #[test]
+    fn a_truetype_line_as_wide_as_its_ink_stays_on_one_line() {
+        use crate::entities::text_support::{
+            layout_mtext, MTextRenderOpts, MTextVAnchor, ResolvedTextStyle,
+        };
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../web/fonts/latin.ttf"
+        ))
+        .expect("bundled web font");
+        let (family, _) = crate::text::sysfont::register_font_file("WrapOnInk-Test.ttf", &bytes)
+            .expect("a face");
+        let style = ResolvedTextStyle {
+            font_name: family,
+            width_factor: 1.0,
+            oblique_angle: 0.0,
+            is_backward: false,
+            is_upside_down: false,
+            is_vertical: false,
+        };
+        let layout = |rect_w: f32| {
+            layout_mtext(&MTextRenderOpts {
+                layer_color: None,
+                columns: Default::default(),
+                value: "LINE 2",
+                insertion: [0.0, 0.0, 0.0],
+                height: 10.0,
+                rect_w,
+                rotation: 0.0,
+                style: &style,
+                attach_h_anchor: 0.0,
+                v_anchor: MTextVAnchor::Top,
+                line_spacing_factor: 1.0,
+                exact_line_spacing: false,
+                rectangle_height: 0.0,
+                vertical_text: false,
+                want_glyph_boxes: false,
+                break_long_words: false,
+            })
+        };
+        let free = layout(0.0);
+        assert_eq!(free.line_count, 1);
+        let ink = free.line_widths[0];
+        assert_eq!(layout(ink * 1.0001).line_count, 1, "a box as wide as the ink {ink}");
+        assert_eq!(layout(ink * 0.98).line_count, 2, "a box narrower than the ink {ink}");
     }
 
     /// A word split into runs by a format change wraps as one word: the
@@ -4501,8 +4668,8 @@ mod v_anchor_tests {
         );
     }
 
-    /// Paragraph indents with bare `\p` and paragraph alignment `\pxqc` or `\pqc`
-    /// must measure in drawing units without being scaled by text height. (#1918)
+    /// Paragraph indents with bare `\p` and paragraph alignment `\pqc` must
+    /// measure in drawing units without being scaled by text height. (#1918)
     #[test]
     fn bare_p_with_alignment_measures_in_drawing_units() {
         use crate::entities::text_support::adapt_mtext_paragraphs;
@@ -4523,8 +4690,9 @@ mod v_anchor_tests {
         assert!((doc1[0].tab_stops[0].position - 500.0).abs() < 1e-3);
         assert!((doc1[0].tab_stops[1].position - 1000.0).abs() < 1e-3);
 
-        // Case 2: \pxqc paragraph alignment combined with bare \pi indents
-        let doc2 = adapt_mtext_paragraphs("\\pxqc;\\pi-250,l500;SB5", 250.0, true);
+        // Case 2: an alignment written `\pxqc;` opens the text, so the bare
+        // indents after it are in text heights.
+        let doc2 = adapt_mtext_paragraphs("\\pxqc;\\pi-1,l2;SB5", 250.0, true);
         assert_eq!(doc2.len(), 1);
         assert!(
             (doc2[0].indent_first - 250.0).abs() < 1e-3,
@@ -4565,6 +4733,104 @@ mod v_anchor_tests {
             (doc5[1].indent_left - 1000.0).abs() < 1e-3,
             "got {}",
             doc5[1].indent_left
+        );
+    }
+
+    /// The first `\px…;` code of a text puts every paragraph code from there
+    /// on in text heights, whatever that code sets: a numbered list after a
+    /// line-spacing code (`\pxsm1.5;`) or an alignment code (`\pxqc;`) hangs
+    /// three heights in. The MTEXT editor writes its codes this way (the first
+    /// `\px…;`, the later ones bare), its list indents in text heights.
+    #[test]
+    fn paragraph_codes_after_any_px_code_measure_in_text_heights() {
+        use crate::entities::text_support::adapt_mtext_paragraphs;
+        for raw in [
+            "\\pxsm1.5;\\pi-3,l3,t3;1.\tALPHA",
+            "\\pxqc;\\pi-3,l3,t3;1.\tALPHA",
+            "\\pxsm1.5;HEAD\\P\\pi-3,l3,s*,t3;1.\tALPHA",
+        ] {
+            let lines = adapt_mtext_paragraphs(raw, 2.0, true);
+            let item = lines.last().expect("the list item");
+            assert!(
+                (item.indent_left - 6.0).abs() < 1e-3,
+                "{raw}: left indent {}",
+                item.indent_left
+            );
+            assert!(
+                item.indent_first.abs() < 1e-3,
+                "{raw}: first line at {}",
+                item.indent_first
+            );
+            assert!(
+                (item.tab_stops[0].position - 6.0).abs() < 1e-3,
+                "{raw}: tab stop at {}",
+                item.tab_stops[0].position
+            );
+        }
+    }
+
+    /// A code before the text's first `\px…;` code stays in drawing units,
+    /// and so do its values carried into the paragraphs after it.
+    #[test]
+    fn paragraph_codes_before_the_first_px_code_measure_in_drawing_units() {
+        use crate::entities::text_support::adapt_mtext_paragraphs;
+        let lines =
+            adapt_mtext_paragraphs("\\pi-3,l3,t3;1.\tALPHA\\P\\pxql;2.\tBRAVO", 2.0, true);
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert!(
+                (line.indent_left - 3.0).abs() < 1e-3,
+                "left indent {}",
+                line.indent_left
+            );
+        }
+    }
+
+    /// The wrapped lines of a numbered list after a `\px…;` code line up
+    /// with the text after `1.<tab>`, three heights in.
+    #[test]
+    fn a_list_after_a_line_spacing_code_hangs_in_text_heights() {
+        use crate::entities::text_support::{
+            layout_mtext, MTextRenderOpts, MTextVAnchor, ResolvedTextStyle,
+        };
+        let style = ResolvedTextStyle {
+            font_name: "Standard".to_string(),
+            width_factor: 1.0,
+            oblique_angle: 0.0,
+            is_backward: false,
+            is_upside_down: false,
+            is_vertical: false,
+        };
+        let layout = layout_mtext(&MTextRenderOpts {
+            layer_color: None,
+            columns: Default::default(),
+            value: "\\pxsm1.5;\\pi-3,l3,t3;1.\tAAA BBB CCC DDD EEE FFF GGG HHH III JJJ",
+            insertion: [0.0, 0.0, 0.0],
+            height: 12.0,
+            rect_w: 200.0,
+            rotation: 0.0,
+            style: &style,
+            attach_h_anchor: 0.0,
+            v_anchor: MTextVAnchor::Top,
+            line_spacing_factor: 1.0,
+            exact_line_spacing: false,
+            rectangle_height: 0.0,
+            vertical_text: false,
+            want_glyph_boxes: false,
+            break_long_words: false,
+        });
+        let first = &layout.strokes[1];
+        let wrapped = layout
+            .strokes
+            .iter()
+            .find(|s| s.origin[1] < first.origin[1] - 1.0)
+            .expect("the list item must wrap");
+        assert!(layout.strokes[0].origin[0].abs() < 1e-3);
+        assert!((first.origin[0] - 36.0).abs() < 1e-3, "{:?}", first.origin);
+        assert!(
+            (wrapped.origin[0] - 36.0).abs() < 1e-3,
+            "{:?}",
+            wrapped.origin
         );
     }
 

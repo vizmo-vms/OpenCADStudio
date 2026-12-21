@@ -278,27 +278,17 @@ pub fn extract_ellipse_instance_from_geom(
         || !norm_len_sq.is_finite()
         || minor_axis_ratio <= 1e-6
         || !minor_axis_ratio.is_finite()
-        || !start_param.is_finite()
-        || !end_param.is_finite()
     {
         return None;
     }
+    let (sp, ep) = super::circle_gpu::normalize_arc_angles(start_param, end_param)?;
 
     let (ch, cl) = split_ds_xyz(center[0], center[1], center[2]);
     // Under half a pixel too, as in `emit_wire_packed` (#3470).
     let hw = wire.line_weight_px.max(0.0) * 0.5;
-    let pat0 = [
-        wire.pattern[0],
-        wire.pattern[1],
-        wire.pattern[2],
-        wire.pattern[3],
-    ];
-    let pat1 = [
-        wire.pattern[4],
-        wire.pattern[5],
-        wire.pattern[6],
-        wire.pattern[7],
-    ];
+    let pattern = wire.pattern();
+    let pat0 = [pattern[0], pattern[1], pattern[2], pattern[3]];
+    let pat1 = [pattern[4], pattern[5], pattern[6], pattern[7]];
 
     let (color, bg_rule) = super::wire_gpu::bg_rule_of(wire, wire.color);
     Some(EllipseInstance {
@@ -311,11 +301,11 @@ pub fn extract_ellipse_instance_from_geom(
             major_axis[1] as f32,
             major_axis[2] as f32,
         ],
-        start_param: start_param as f32,
+        start_param: sp,
         normal: [normal[0] as f32, normal[1] as f32, normal[2] as f32],
-        end_param: end_param as f32,
+        end_param: ep,
         color,
-        params: [hw, wire.pattern_length, draw_depth, bg_rule],
+        params: [hw, wire.pattern_length(), draw_depth, bg_rule],
         pat0,
         pat1,
     })
@@ -340,7 +330,7 @@ pub fn extract_ellipse_instances(
 fn wire_eligible_for_ellipse_instances(wire: &crate::scene::WireModel) -> bool {
     // A dashed ellipse stays on the wire pipeline with the circle (`circle_gpu`):
     // the dash layout lives there.
-    wire.pattern_length <= 0.0
+    wire.pattern_length() <= 0.0
         && !wire.tangent_geoms.is_empty()
         && wire.fill_tris.is_empty()
         && !wire.fill_is_3d
@@ -373,8 +363,7 @@ pub fn can_extract_ellipse_instances(wire: &crate::scene::WireModel) -> bool {
                 && norm_len_sq.is_finite()
                 && minor_axis_ratio > 1e-6
                 && minor_axis_ratio.is_finite()
-                && start_param.is_finite()
-                && end_param.is_finite()
+                && super::circle_gpu::normalize_arc_angles(start_param, end_param).is_some()
         }
         _ => false,
     })
@@ -448,7 +437,7 @@ mod tests {
                 end_param: std::f64::consts::TAU,
             },
         );
-        wire.pattern_length = 4.0;
+        wire.set_dash_pattern(4.0, [0.0; 8]);
         assert!(!can_extract_ellipse_instances(&wire));
         let mut out = Vec::new();
         assert!(!extract_ellipse_instances_into(&wire, 0.0, &mut out));
@@ -505,6 +494,38 @@ mod tests {
         assert_eq!(inst.end_param, 2.5);
         assert_eq!(inst.params[0], 0.5); // half-width
         assert_eq!(inst.params[2], 0.5); // draw-depth
+    }
+
+    #[test]
+    fn extract_elliptical_arc_normalizes_branch_cut_and_rejects_ultra_flat() {
+        let mut wire = crate::scene::WireModel::default();
+        wire.tangent_geoms.push(
+            crate::display::wire_model::TangentGeom::PlanarEllipse {
+                center: [0.0, 0.0, 0.0],
+                major_axis: [100.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                minor_axis_ratio: 0.5,
+                start_param: 3.0,
+                end_param: -3.0,
+            },
+        );
+        let inst = extract_ellipse_instance(&wire, 0.0).expect("branch-cut elliptical arc");
+        assert!(inst.end_param > inst.start_param);
+        assert!(
+            ((inst.end_param - inst.start_param) as f64 - (std::f64::consts::TAU - 6.0)).abs()
+                < 1e-5
+        );
+
+        wire.tangent_geoms[0] = crate::display::wire_model::TangentGeom::PlanarEllipse {
+            center: [0.0, 0.0, 0.0],
+            major_axis: [100_000.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            minor_axis_ratio: 0.5,
+            start_param: 3.141591,
+            end_param: -3.141591,
+        };
+        assert!(!can_extract_ellipse_instances(&wire));
+        assert!(extract_ellipse_instance(&wire, 0.0).is_none());
     }
 
     fn rust_closest_point_ellipse(p_in: [f32; 2], ab_in: [f32; 2]) -> [f32; 2] {

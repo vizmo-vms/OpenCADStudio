@@ -409,7 +409,74 @@
 /// `HostResponse::RegionInfo`, response tag 17). A plugin that declares a
 /// region decoder declares v66.
 ///
-pub const API_VERSION: u32 = 66;
+/// v67 lets a plugin ask for the paper sizes of a plot device, as canonical
+/// media names (`HostApi::plot_media_names`, `PluginRequest::PlotMediaNames`).
+/// A plugin that asks declares v67.
+///
+/// v68 appends `TableOperation::CivilProfileViewStyleSet` (a civil profile
+/// view's style). A v67 host cannot decode it, so a plugin that sends it
+/// declares v68.
+///
+/// v69 reads the `xdata_properties` key of a plugin's declarations: the
+/// `key=value` strings of its XDATA records that the Properties window shows
+/// as rows (`BuiltinPlugin::declarations`). An older host ignores the key,
+/// so a plugin that declares it declares v69.
+///
+/// v70 appends `PluginRequest::SetPluginGripsBased` (request tag 79) with
+/// the `HostApi` default `set_plugin_grips_based` and the struct
+/// `PluginGripBased`: a custom grip names the point ortho, polar tracking
+/// and the Shift axis lock measure its drag from, such as the other end of
+/// the element it stretches. A plugin that sends it declares v70.
+/// v71 appends `InteractiveCommand::drafting_base` with
+/// `HostRequest::GetDraftingBase` (request tag 27) and
+/// `HostResponse::DraftingBase` (response tag 18): an interactive command
+/// names the point ortho and polar tracking measure its next point from, so
+/// a command restarted after each written segment keeps drawing straight.
+/// The host asks only plugins declaring v71.
+///
+/// v72 appends `TableOperation::CivilTinSurfaceCreate` (a TIN surface from
+/// the plugin's own triangles, #5095). A v71 host cannot decode it, so a
+/// plugin that sends it declares v72.
+///
+/// v73 appends `TableOperation::CivilAlignmentCreate` (a civil alignment from
+/// the plugin's own geometry, #5095). A v72 host cannot decode it, so a
+/// plugin that sends it declares v73.
+///
+/// v74 appends `TableOperation::CivilProfileCreate` (a layout profile on a
+/// civil alignment, #5095). A v73 host cannot decode it, so a plugin that
+/// sends it declares v74.
+///
+/// v75 lets `entity.create@1` take `/civil/name` and `/common/layer` (an
+/// existing layer) for a `cogo_point` (#5095). A v74 host refuses either, so
+/// a plugin that sends them declares v75.
+///
+/// v76 appends `TableOperation::GroupRename` (a group made by `entmakex` gets
+/// its name from `dictadd`, #5221). A v75 host cannot decode it, so a plugin
+/// that sends it declares v76.
+/// v77 appends `TableOperation::CivilSurfaceStyleSet`,
+/// `CivilSurfaceContourIntervalsSet` and `CivilSurfaceStyleComponentsSet`
+/// (a civil surface's style, and a surface style's contour intervals and
+/// plan components, #4133). A v76 host cannot decode them, so a plugin that
+/// sends them declares v77.
+///
+/// v78 lets a `ListBox` row be disabled by its `dialog::list_row_id` in a
+/// def's `disabled` list or an `Enabled` update (#5257). A v77 host leaves
+/// such a row enabled, so a plugin that relies on it declares v78.
+///
+/// v79 appends `DialogControl::Popup` (wire tag 30): a trigger control that
+/// opens a popup of controls over the panel (#5262). A v78 host cannot
+/// decode it, so a plugin that sends it declares v79.
+///
+/// v80 appends `TableOperation::CivilStyleDuplicate` (a copy of a civil
+/// style under a new name, #4133). A v79 host cannot decode it, so a plugin
+/// that sends it declares v80.
+///
+/// v81 appends `PluginRequest::SetDrawOrder` (request tag 80) with the
+/// `HostApi` default `set_draw_order`, the enum `DrawOrderPlacement` and
+/// `PluginResponse::SetDrawOrderResult`: a plugin puts its entities in front
+/// of, behind, above or under others, as the draw order command does. A v80
+/// host cannot decode it, so a plugin that sends it declares v81.
+pub const API_VERSION: u32 = 81;
 
 /// Oldest plugin API major the current host still loads. This keeps previously
 /// compiled cdylibs usable as long as their vtable layout is a prefix of the

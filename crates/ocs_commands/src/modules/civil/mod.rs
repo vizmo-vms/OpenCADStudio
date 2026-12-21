@@ -21,14 +21,21 @@ pub mod cloud_pick;
 pub mod traverse;
 pub mod traverse_pick;
 pub mod parcel_layout;
+pub mod grading_tools;
 pub mod parcel_solve;
 pub mod linework;
 pub mod quick_profile;
+pub mod water_drop;
+pub mod surface_tools;
+pub mod composite;
+pub mod surface_elevations;
+pub mod surface_offset;
 pub mod conform;
 pub mod conform_drainage;
 pub mod conform_string;
 pub mod mc_export;
 pub mod conform_point;
+pub mod feature_line;
 mod typed;
 
 pub struct CivilModule;
@@ -77,13 +84,18 @@ pub const COMMANDS: &[&str] = &[
     // The command-line form of Create Surface: a TIN from points, breaklines
     // and an outer boundary (CREATESURFACE opens the window).
     "-CREATESURFACE",
+    // Batters from a base string to a surface, kept live (#4699).
+    "SURFACETIE",
     "ADDDESIGNSPEEDS",
     "ADDSTATIONEQUATIONS",
     "ADDSUPERELEVATION",
     "CREATEPROFILE",
     "CREATESURFACEPROFILE",
+    // The live line where two surfaces cross (#4699).
+    "SURFACEINTERSECT",
     "CREATEOFFSETPROFILE",
     "CREATEPROFILEVIEW",
+    "CREATEFEATURELINES",
     "CREATEFEATURELINE",
     "EDITFEATURELINE",
     "CREATEPARCEL",
@@ -97,6 +109,10 @@ pub const COMMANDS: &[&str] = &[
     "CREATEASSEMBLY",
     "CREATEPIPENETWORK",
     "CREATEPRESSURENETWORK",
+    "ADDPRESSUREPART",
+    "ADDNETWORKPARTPLANLABEL",
+    "ADDSPANNINGPIPEPLANLABEL",
+    "ADDNETWORKPARTPROFLABEL",
     "CREATESITE",
     "CREATESURVEYFIGURE",
     "CREATEMASSHAULLINE",
@@ -105,7 +121,6 @@ pub const COMMANDS: &[&str] = &[
     "ADDSECTIONBAND",
     "ADDSEGMENTLABEL",
     "ADDPARCELSEGMENTLABEL",
-    "CREATEGRADINGGROUP",
 ];
 
 const VIEW_OPTIONS: &[Opt] = &[
@@ -203,7 +218,8 @@ fn label_orientations() -> Vec<&'static str> {
 }
 
 const LABEL_STYLE_OPTIONS: &[Opt] = &[
-    Opt { label: "Text height", keyword: "H", key: "height", prompt: "Text height of the label's texts", kind: OptKind::Number },
+    Opt { label: "Name", keyword: "N", key: "name", prompt: "Name of the label style", kind: OptKind::Text },
+    Opt { label: "Text height", keyword: "H", key: "height", prompt: "Plotted text height of the label's texts (mm, or inches in imperial drawings)", kind: OptKind::Number },
     Opt { label: "Color", keyword: "C", key: "color", prompt: "Color number of the label's texts (1-255)", kind: OptKind::Number },
     Opt { label: "Orientation", keyword: "O", key: "orientation", prompt: "Orient the label to the object, the view or the world (? to list)", kind: OptKind::Choice(label_orientations) },
 ];
@@ -232,6 +248,45 @@ fn structure_families() -> Vec<&'static str> {
 fn pipe_families() -> Vec<&'static str> {
     document::classes::civil::network_part_families().into_iter().filter(|f| is_pipe_family(f)).collect()
 }
+
+/// SURFACEINTERSECT's closing options.
+const INTERSECT_OPTIONS: &[Opt] = &[Opt {
+    label: "Minimum length",
+    keyword: "M",
+    key: "min_length",
+    prompt: "Shortest string to keep (drawing units)",
+    kind: OptKind::Number,
+}];
+
+/// The sides SURFACETIE runs its batters on, looking along the base string.
+pub const TIE_SIDES: [&str; 3] = ["Right", "Left", "Both"];
+
+fn tie_sides() -> Vec<&'static str> {
+    TIE_SIDES.to_vec()
+}
+
+/// How SURFACETIE's batters go round the outside of a corner.
+pub const TIE_CORNERS: [&str; 2] = ["Round", "Square"];
+
+fn tie_corners() -> Vec<&'static str> {
+    TIE_CORNERS.to_vec()
+}
+
+fn no_yes() -> Vec<&'static str> {
+    vec!["No", "Yes"]
+}
+
+/// SURFACETIE's closing options.
+const TIE_OPTIONS: &[Opt] = &[
+    Opt { label: "Side", keyword: "SI", key: "side", prompt: "Side of the base string for the batters (? to list)", kind: OptKind::Choice(tie_sides) },
+    Opt { label: "Cut slope", keyword: "C", key: "cut", prompt: "Cut slope (1 in x, x:1 or %)", kind: OptKind::TextOr("1 in 2") },
+    Opt { label: "Fill slope", keyword: "F", key: "fill", prompt: "Fill slope (1 in x, x:1 or %)", kind: OptKind::TextOr("1 in 4") },
+    Opt { label: "Corners", keyword: "R", key: "corners", prompt: "Corners on the outside of a turn (? to list)", kind: OptKind::Choice(tie_corners) },
+    Opt { label: "Start chainage", keyword: "ST", key: "start", prompt: "Chainage the batters start at (. for the start)", kind: OptKind::TextOr(".") },
+    Opt { label: "End chainage", keyword: "E", key: "stop", prompt: "Chainage the batters end at (. for the end)", kind: OptKind::TextOr(".") },
+    Opt { label: "Batter lines", keyword: "B", key: "lines", prompt: "Draw the batter lines too (? to list)", kind: OptKind::Choice(no_yes) },
+    Opt { label: "Surface", keyword: "SU", key: "surface", prompt: "Make a TIN surface of the batters (? to list)", kind: OptKind::Choice(no_yes) },
+];
 
 /// The surfaces CREATECORRIDOR offers to build, by the link codes they follow.
 pub const CORRIDOR_SURFACES: [&str; 4] = ["Top", "Datum", "Top and Datum", "None"];
@@ -263,6 +318,15 @@ fn pressure_pipe_sizes() -> Vec<&'static str> {
 
 const PRESSURE_NETWORK_OPTIONS: &[Opt] = &[
     Opt { label: "Pipe size", keyword: "P", key: "pipe", prompt: "Pressure pipe (? to list)", kind: OptKind::Choice(pressure_pipe_sizes) },
+];
+
+fn pressure_fittings() -> Vec<&'static str> {
+    document::classes::civil::pressure_part_descriptions().into_iter().filter(|d| !d.starts_with("pipe-")).collect()
+}
+
+const PRESSURE_PART_OPTIONS: &[Opt] = &[
+    Opt { label: "Part", keyword: "P", key: "part", prompt: "Fitting or appurtenance (? to list)", kind: OptKind::Choice(pressure_fittings) },
+    Opt { label: "Rotation", keyword: "R", key: "rotation", prompt: "Rotation of the part about Z in degrees", kind: OptKind::Number },
 ];
 
 const SITE_OPTIONS: &[Opt] = &[
@@ -341,10 +405,10 @@ pub fn steps(name: &str) -> Option<Vec<Step>> {
         ],
         "CREATEPOINTLABELSTYLE" => vec![
             Step::Objects { prompt: "Select COGO points to give the label style or press Enter for none:", filter: CogoPoints, slot: 0 },
-            Step::Accept { prompt: "Press Enter to create the label style or [Text height/Color/Orientation]:", options: LABEL_STYLE_OPTIONS },
+            Step::Accept { prompt: "Press Enter to create the label style or [Name/Text height/Color/Orientation]:", options: LABEL_STYLE_OPTIONS },
         ],
         "-CREATESURFACE" => vec![
-            Step::Objects { prompt: "Select COGO points or points to make the surface of:", filter: SurfacePoints, slot: 0 },
+            Step::Objects { prompt: "Select COGO points or points to make the surface of or press Enter for none:", filter: SurfacePoints, slot: 0 },
             Step::Objects { prompt: "Select lines or polylines to use as breaklines or press Enter for none:", filter: OptionalPaths, slot: 1 },
             Step::Objects { prompt: "Select a closed polyline as the outer boundary or press Enter for none:", filter: OptionalPaths, slot: 2 },
         ],
@@ -353,6 +417,19 @@ pub fn steps(name: &str) -> Option<Vec<Step>> {
             Step::Points { prompt: "Specify PVI (station,elevation) or press Enter to end:" },
             Step::Value { prompt: "Specify vertical curve length, K value or radius at the inner PVIs (0 for none)", key: "curve", default: 0.0 },
             Step::Accept { prompt: "Press Enter to create the profile or [Curve type/Layout]:", options: PROFILE_OPTIONS },
+        ],
+        "SURFACEINTERSECT" => vec![
+            Step::Objects { prompt: "Select the first surface:", filter: TinSurfaces, slot: 0 },
+            Step::Objects { prompt: "Select the second surface:", filter: TinSurfaces, slot: 1 },
+            Step::Accept { prompt: "Press Enter to create the intersection or [Minimum length]:", options: INTERSECT_OPTIONS },
+        ],
+        "SURFACETIE" => vec![
+            Step::Objects { prompt: "Select the base string (3D polyline, feature line or survey figure):", filter: BaseStrings, slot: 0 },
+            Step::Objects { prompt: "Select the target surface:", filter: TinSurfaces, slot: 1 },
+            Step::Objects { prompt: "Select an alignment for the chainages, or Enter for the base string's own:", filter: OptionalAlignments, slot: 2 },
+            Step::Value { prompt: "Interval between batters along the base string", key: "interval", default: 1.0 },
+            Step::Value { prompt: "Longest batter (plan distance)", key: "max_distance", default: 50.0 },
+            Step::Accept { prompt: "Press Enter to create the tie or [Side/Cut slope/Fill slope/Corners/Start chainage/End chainage/Batter lines/Surface]:", options: TIE_OPTIONS },
         ],
         "CREATESURFACEPROFILE" => vec![
             Step::Objects { prompt: "Select an alignment for the surface profile:", filter: Alignments, slot: 0 },
@@ -415,7 +492,21 @@ pub fn steps(name: &str) -> Option<Vec<Step>> {
             Step::Points { prompt: "Specify pipe vertex or press Enter to end:" },
             Step::Accept { prompt: "Press Enter to create the pressure network or [Pipe size]:", options: PRESSURE_NETWORK_OPTIONS },
         ],
-        "CREATEFEATURELINE" => vec![Step::Objects { prompt: "Select lines or polylines to make feature lines of:", filter: Paths, slot: 0 }],
+        "ADDPRESSUREPART" => vec![
+            Step::Objects { prompt: "Select a part of the pressure network:", filter: PressureParts, slot: 0 },
+            Step::Point { prompt: "Specify the location of the fitting or appurtenance:" },
+            Step::Accept { prompt: "Press Enter to add the part or [Part/Rotation]:", options: PRESSURE_PART_OPTIONS },
+        ],
+        "ADDNETWORKPARTPLANLABEL" => vec![Step::Objects { prompt: "Select pipes and structures to label:", filter: NetworkParts, slot: 0 }],
+        "ADDSPANNINGPIPEPLANLABEL" => vec![
+            Step::Objects { prompt: "Select the pipe the label starts on:", filter: NetworkPipes, slot: 0 },
+            Step::Objects { prompt: "Select the further pipes and structures it spans:", filter: NetworkParts, slot: 1 },
+        ],
+        "ADDNETWORKPARTPROFLABEL" => vec![
+            Step::Objects { prompt: "Select pipes and structures in a profile view to label:", filter: ProfileNetworkParts, slot: 0 },
+            Step::Objects { prompt: "Select the profile view they are drawn in:", filter: ProfileViews, slot: 1 },
+        ],
+        "CREATEFEATURELINES" | "CREATEFEATURELINE" => vec![Step::Objects { prompt: "Select lines, arcs, polylines or 3d polylines to convert to feature lines or [Xref]:", filter: LotLineSources, slot: 0 }],
         "CREATESITE" => vec![Step::Accept { prompt: "Press Enter to create the site or [Description]:", options: SITE_OPTIONS }],
         "CREATESURVEYFIGURE" => vec![
             Step::Objects { prompt: "Select closed polylines to make survey figures of:", filter: Paths, slot: 0 },
@@ -444,10 +535,6 @@ pub fn steps(name: &str) -> Option<Vec<Step>> {
             Step::Objects { prompt: "Select a lot line to label:", filter: ParcelSegments, slot: 0 },
             Step::Point { prompt: "Specify the label position:" },
             Step::Accept { prompt: "Press Enter to add the label or [Segment/Fraction]:", options: PARCEL_SEGMENT_LABEL_OPTIONS },
-        ],
-        "CREATEGRADINGGROUP" => vec![
-            Step::Objects { prompt: "Select gradings to group or press Enter for an empty group:", filter: Gradings, slot: 0 },
-            Step::Accept { prompt: "Press Enter to create the grading group:", options: &[] },
         ],
         _ => return None,
     })
@@ -483,13 +570,35 @@ impl CadModule for CivilModule {
                             icon: icon!("surfaces/create"),
                             items: vec![
                                 ("CREATESURFACE", "Create Surface", icon!("surfaces/create")),
+                                ("-CREATESURFACE", "Create Surface from Points and Breaklines", icon!("surfaces/tin")),
+                                ("CREATECOMPOSITESURFACE", "Create Composite Surface", icon!("surfaces/composite")),
                                 ("CREATESURFACEGRIDFROMDEM", "Create Surface from DEM", icon!("surfaces/dem")),
                                 ("SURFACEFROMPOINTCLOUD", "Create Surface from Point Cloud", icon!("surfaces/pointcloud")),
                                 ("CREATESURFACEFROMTIN", "Create Surface from TIN", icon!("surfaces/tin")),
                                 ("CREATESURFACEFROMGISDATA", "Create Surface from GIS Data", icon!("surfaces/gis")),
                                 ("CREATEDETACHEDGRADINGSURF", "Create Surface from Grading", icon!("surfaces/grading")),
                                 ("CORRIDOREXTRACTSURFACES", "Create Surface from Corridor", icon!("surfaces/corridor")),
+                                ("SURFACETIE", "Surface Tie", icon!("surfaces/tie")),
                                 ("CREATECROPSURFACE", "Create Cropped Surface", icon!("surfaces/cropped")),
+                                ("SURFACEINTERSECT", "Surface Intersection", icon!("surfaces/intersect")),
+                                ("WATERDROP", "Water Drop", icon!("surfaces/waterdrop")),
+                                ("SURFACEWATERSHEDS", "Watersheds", icon!("surfaces/watersheds")),
+                                ("SURFACECATCHMENT", "Catchment", icon!("surfaces/catchment")),
+                                ("SURFACESLOPEBANDS", "Slope Bands", icon!("surfaces/slopebands")),
+                                ("SURFACEELEVATIONS", "Elevation Colors", icon!("surfaces/elevations")),
+                                ("SURFACEELEVATIONBANDS", "Elevation Bands", icon!("surfaces/elevationbands")),
+                                ("SURFACEASPECTS", "Aspects", icon!("surfaces/aspects")),
+                                ("SURFACESLOPEARROWS", "Slope Arrows", icon!("surfaces/slopearrows")),
+                                ("SURFACEEXTRACT", "Extract Contours", icon!("surfaces/extract")),
+                                ("SURFACEDRAPE", "Drape Objects", icon!("surfaces/drape")),
+                                ("SURFACEADDPOINT", "Add Point", icon!("surfaces/addpoint")),
+                                ("SURFACEDELETEPOINT", "Delete Point", icon!("surfaces/deletepoint")),
+                                ("SURFACESWAPEDGE", "Swap Edge", icon!("surfaces/swapedge")),
+                                ("SURFACERAISE", "Raise/Lower Surface", icon!("surfaces/raise")),
+                                ("SURFACEOFFSET", "Offset Surface", icon!("surfaces/offset")),
+                                ("SURFACEBOUNDEDVOLUME", "Bounded Volume", icon!("surfaces/boundedvolume")),
+                                ("SURFACESMOOTH", "Smooth Surface", icon!("surfaces/smooth")),
+                                ("SURFACESIMPLIFY", "Simplify Surface", icon!("surfaces/simplify")),
                             ],
                             // The face opens the list and keeps its own icon.
                             default: "",
@@ -524,6 +633,30 @@ impl CadModule for CivilModule {
                             // The face opens the list and keeps its own icon.
                             default: "",
                         },
+                        RibbonItem::LabeledDropdown {
+                            id: "FEATURE_LINE_DROPDOWN",
+                            label: "Feature Line",
+                            icon: icon!("featureline"),
+                            items: vec![
+                                ("DRAWFEATURELINE", "Create Feature Line", icon!("featureline")),
+                                ("CREATEFEATURELINES", "Create Feature Lines from Objects", icon!("featureline")),
+                                ("CREATEFEATURELINEFROMALIGN", "Create Feature Lines from Alignment", icon!("alignment")),
+                                ("FEATURELINESFROMCORRIDOR", "Create Feature Line from Corridor", icon!("corridor")),
+                                ("OFFSETFEATURE", "Create Feature Line from Stepped Offset", icon!("offsetalignment")),
+                            ],
+                            default: "",
+                        },
+                        RibbonItem::LabeledDropdown {
+                            id: "GRADING_DROPDOWN",
+                            label: "Grading",
+                            icon: icon!("grading"),
+                            items: vec![
+                                ("GRADINGTOOLS", "Grading Creation Tools", icon!("grading")),
+                                ("CREATEGRADINGINFILL", "Create Grading Infill", icon!("gradinginfill")),
+                                ("CREATEGRADINGGROUP", "Create Grading Group", icon!("gradinggroup")),
+                            ],
+                            default: "",
+                        },
                         tool("CREATEALIGNMENT", "Create Alignment", icon!("alignment")),
                         tool("CREATEOFFSETALIGNMENT", "Create Offset Alignment", icon!("offsetalignment")),
                         tool("ADDDESIGNSPEEDS", "Add Design Speeds", icon!("designspeeds")),
@@ -533,7 +666,6 @@ impl CadModule for CivilModule {
                         tool("CREATESURFACEPROFILE", "Create Surface Profile", icon!("surfaceprofile")),
                         tool("CREATEOFFSETPROFILE", "Create Offset Profile", icon!("offsetprofile")),
                         tool("CREATEPROFILEVIEW", "Create Profile View", icon!("profileview")),
-                        tool("CREATEFEATURELINE", "Create Feature Line", icon!("featureline")),
                         tool("EDITFEATURELINE", "Edit Feature Line", icon!("editfeatureline")),
                         tool("CREATEASSEMBLY", "Create Assembly", icon!("assembly")),
                         tool("CREATECORRIDOR", "Create Corridor", icon!("corridor")),
@@ -547,7 +679,6 @@ impl CadModule for CivilModule {
                         tool("ADDSECTIONBAND", "Add Section Data Band", icon!("sectionband")),
                         tool("ADDSEGMENTLABEL", "Add Segment Label", icon!("segmentlabel")),
                         tool("ADDPARCELSEGMENTLABEL", "Add Parcel Segment Label", icon!("parcelsegmentlabel")),
-                        tool("CREATEGRADINGGROUP", "Create Grading Group", icon!("gradinggroup")),
                     ],
                 },
                 RibbonGroup {
@@ -555,6 +686,10 @@ impl CadModule for CivilModule {
                     tools: vec![
                         tool("CREATEPIPENETWORK", "Create Pipe Network", icon!("pipenetwork")),
                         tool("CREATEPRESSURENETWORK", "Create Pressure Network", icon!("pressurenetwork")),
+                        tool("ADDPRESSUREPART", "Add Fitting or Appurtenance", icon!("pressurenetwork")),
+                        tool("ADDNETWORKPARTPLANLABEL", "Add Network Part Label", icon!("segmentlabel")),
+                        tool("ADDSPANNINGPIPEPLANLABEL", "Add Spanning Pipe Label", icon!("segmentlabel")),
+                        tool("ADDNETWORKPARTPROFLABEL", "Add Network Part Profile Label", icon!("profilelabelgroup")),
                     ],
                 },
                 RibbonGroup {

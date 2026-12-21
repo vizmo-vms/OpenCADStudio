@@ -93,6 +93,14 @@ impl OpenCADStudio {
                         .discard();
                         return Task::batch([resized, snap]);
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if crate::sys::winit_uses_wayland() {
+                        let probe = iced::window::toplevel_drag_supported()
+                            .map(|supported| {
+                                Message::Window(WindowMsg::WaylandToplevelDragSupported(supported))
+                            });
+                        return Task::batch([resized, probe]);
+                    }
                     return resized;
                 }
                 Task::none()
@@ -125,6 +133,39 @@ impl OpenCADStudio {
                     }
                     _ => Task::none(),
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowMsg::WaylandToplevelDragSupported(supported) => {
+                self.windows.wayland_toplevel_drag = supported;
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowMsg::DragEntered {
+                window,
+                mime_types,
+                position,
+            } => self.on_window_drag_entered(window, &mime_types, position),
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowMsg::DragMoved { window, position } => {
+                self.on_window_drag_moved(window, position);
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowMsg::DragLeft(window) => {
+                self.on_window_drag_left(window);
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowMsg::DragDropped {
+                window,
+                mime,
+                data,
+                position,
+            } => self.on_window_drag_dropped(window, &mime, &data, position),
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowMsg::DragFinished(outcome) => {
+                self.on_window_drag_finished(outcome);
+                Task::none()
             }
         }
     }
@@ -187,6 +228,7 @@ impl OpenCADStudio {
             ChromeMsg::DocTabsAboveDocks(on) => {
                 self.doc_tabs_ui.doc_tab_menu = false;
                 self.doc_tabs_ui.file_tabs_above_docks = on;
+                self.doc_tabs_ui.file_tabs_above_ribbon = false;
                 self.save_config();
                 Task::none()
             }
@@ -271,6 +313,84 @@ impl OpenCADStudio {
             }
         }
     }
+
+    /// Title-bar actions for a detached drawing window (`Detached::Document(tab_id)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn on_doc_window_title_bar(
+        &mut self,
+        tab_id: u64,
+        msg: TitleBarMsg,
+    ) -> Task<Message> {
+        let Some(id) = self.doc_window_id(tab_id) else {
+            return Task::none();
+        };
+        match msg {
+            TitleBarMsg::Press => {
+                if let Some(w) = self.windows.os_windows.iter_mut().find(|w| w.id == id) {
+                    w.title_bar_pressed = true;
+                }
+                Task::none()
+            }
+            TitleBarMsg::Move => {
+                let pressed = self
+                    .windows
+                    .os_windows
+                    .iter_mut()
+                    .find(|w| w.id == id)
+                    .is_some_and(|w| {
+                        let was = w.title_bar_pressed;
+                        w.title_bar_pressed = false;
+                        was
+                    });
+                if !pressed {
+                    return Task::none();
+                }
+                // On Wayland with xdg-toplevel-drag-v1, dragging the single
+                // title bar moves/snaps the window AND lets dropping onto the
+                // main tab bar re-dock it in one unified gesture.
+                if self.windows.wayland_toplevel_drag {
+                    return self.start_wayland_doc_window_drag(tab_id);
+                }
+                iced::window::drag(id)
+            }
+            TitleBarMsg::Release => {
+                if let Some(w) = self.windows.os_windows.iter_mut().find(|w| w.id == id) {
+                    w.title_bar_pressed = false;
+                }
+                Task::none()
+            }
+            TitleBarMsg::DoubleClick => {
+                if let Some(w) = self.windows.os_windows.iter_mut().find(|w| w.id == id) {
+                    w.title_bar_pressed = false;
+                }
+                match crate::ui::title_bar::double_click() {
+                    DoubleClick::Maximize => {
+                        self.on_doc_window_title_bar(tab_id, TitleBarMsg::ToggleMaximize)
+                    }
+                    DoubleClick::Minimize => iced::window::minimize(id, true),
+                    DoubleClick::Nothing => Task::none(),
+                }
+            }
+            TitleBarMsg::ToggleMaximize => {
+                if let Some(w) = self.windows.os_windows.iter_mut().find(|w| w.id == id) {
+                    w.title_bar_pressed = false;
+                    w.maximized = !w.maximized;
+                }
+                iced::window::toggle_maximize(id)
+            }
+            TitleBarMsg::Minimize => iced::window::minimize(id, true),
+            TitleBarMsg::Close => {
+                self.update(Message::Tab(crate::ui::messages::TabMsg::Close(tab_id)))
+            }
+            TitleBarMsg::Resize(direction) => iced::window::drag_resize(id, direction),
+            TitleBarMsg::Maximized(maximized) => {
+                if let Some(w) = self.windows.os_windows.iter_mut().find(|w| w.id == id) {
+                    w.maximized = maximized;
+                }
+                Task::none()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -330,6 +450,47 @@ mod title_bar_tests {
         assert!(!app.windows.main_maximized);
         let _ = app.update_root(Message::TitleBar(TitleBarMsg::ToggleMaximize));
         assert!(app.windows.main_maximized);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn detached_document_custom_title_bar_moves_maximizes_and_renders() {
+        use crate::ui::messages::TabMsg;
+        let mut app = app();
+        let _ = app.update_root(Message::Tab(TabMsg::New));
+        let _ = app.update_root(Message::Tab(TabMsg::New));
+        let tab_id = app.tabs[app.active_tab].id;
+        let _ = app.update_root(Message::Tab(TabMsg::Detach(tab_id)));
+        let doc_win = app.doc_window_id(tab_id).expect("detached doc window");
+
+        assert!(app.os_window_view(doc_win).is_some());
+        let _ = app.update_root(Message::DocWindowTitleBar(
+            tab_id,
+            TitleBarMsg::ToggleMaximize,
+        ));
+        assert!(app
+            .windows
+            .os_windows
+            .iter()
+            .find(|w| w.id == doc_win)
+            .is_some_and(|w| w.maximized));
+        assert!(app.os_window_view(doc_win).is_some());
+
+        let _ = app.update_root(Message::DocWindowTitleBar(tab_id, TitleBarMsg::Press));
+        assert!(app
+            .windows
+            .os_windows
+            .iter()
+            .find(|w| w.id == doc_win)
+            .is_some_and(|w| w.title_bar_pressed));
+        let _ = app.update_root(Message::DocWindowTitleBar(tab_id, TitleBarMsg::Move));
+        assert!(app
+            .windows
+            .os_windows
+            .iter()
+            .find(|w| w.id == doc_win)
+            .is_some_and(|w| !w.title_bar_pressed));
+        crate::app::tool_windows::unregister_document_window(doc_win);
     }
 }
 
@@ -484,6 +645,37 @@ impl OpenCADStudio {
 // ── app_update ──
 // How the application handles `UpdateMsg`, the messages of `crate::ui::messages`.
 
+/// The release notes, led by the add-ons installed here that the new version
+/// will not load: their wire schema is not the one it writes (#3898).
+fn update_notice_body(info: &crate::io::update_check::UpdateInfo) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(schema) = info.plugin_wire_schema.as_deref() {
+        let names: Vec<String> = crate::plugin::external::discover()
+            .into_iter()
+            .filter(|plugin| {
+                !plugin.bundled
+                    && plugin.lib_present
+                    && !crate::plugin_catalog::wire_schema_compatible_with(
+                        plugin.api_version,
+                        plugin.wire_schema.as_deref(),
+                        schema,
+                    )
+            })
+            .map(|plugin| if plugin.name.is_empty() { plugin.id } else { plugin.name })
+            .collect();
+        if !names.is_empty() {
+            let warning = crate::tr!(
+                "view",
+                "update-plugins-need-update",
+                version = info.version.as_str(),
+                names = names.join(", ")
+            );
+            return format!("**{warning}**\n\n{}", info.body);
+        }
+    }
+    info.body.clone()
+}
+
 impl OpenCADStudio {
     pub(super) fn update_app_update(&mut self, msg: UpdateMsg) -> Task<Message> {
         match msg {
@@ -492,8 +684,9 @@ impl OpenCADStudio {
                 let Some(info) = latest else {
                     return Task::none();
                 };
+                let body = update_notice_body(&info);
                 self.lifecycle.update_notice_version = Some(info.version);
-                self.lifecycle.update_notice_body = Some(info.body);
+                self.lifecycle.update_notice_body = Some(body);
                 self.lifecycle.update_notice_asset = info.asset_url;
                 self.pending.pending_startup_modals
                     .push_back(super::super::ModalKind::UpdateNotice);
@@ -506,10 +699,17 @@ impl OpenCADStudio {
                         "no-newer-release",
                         version = env!("OCS_APP_VERSION")
                     ));
+                    // Asked for, so answered in the notice too (#5240).
+                    self.lifecycle.update_notice_version = None;
+                    self.lifecycle.update_notice_body = None;
+                    self.lifecycle.update_notice_asset = None;
+                    self.active_modal = Some(super::super::ModalKind::UpdateNotice);
+                    self.reset_modal_geometry();
                     return Task::none();
                 };
+                let body = update_notice_body(&info);
                 self.lifecycle.update_notice_version = Some(info.version);
-                self.lifecycle.update_notice_body = Some(info.body);
+                self.lifecycle.update_notice_body = Some(body);
                 self.lifecycle.update_notice_asset = info.asset_url;
                 self.active_modal = Some(super::super::ModalKind::UpdateNotice);
                 self.reset_modal_geometry();
@@ -870,31 +1070,37 @@ impl OpenCADStudio {
                 // Walk the widget tree for the focused text input's visible
                 // text. iced calls `text_input` then `focusable` back-to-back
                 // on the same widget, so remembering the last text seen pairs
-                // it with the focus check. (An empty field reports its
+                // it with the focus check. A disabled input has no
+                // `focusable` call, so the bounds say whether the call is
+                // the same widget's. (An empty field reports its
                 // placeholder — that's iced's "visible text" contract.)
                 use iced::advanced::widget::operation::{Focusable, Outcome, TextInput};
                 use iced::advanced::widget::{Id, Operation};
                 #[derive(Default)]
                 struct FocusedText {
-                    last_text: Option<String>,
+                    last_text: Option<(String, iced::Rectangle)>,
                     found: Option<String>,
                 }
                 impl Operation<Option<String>> for FocusedText {
                     fn text_input(
                         &mut self,
                         _id: Option<&Id>,
-                        _bounds: iced::Rectangle,
+                        bounds: iced::Rectangle,
                         state: &mut dyn TextInput,
                     ) {
-                        self.last_text = Some(state.text().to_owned());
+                        self.last_text = Some((state.text().to_owned(), bounds));
                     }
                     fn focusable(
                         &mut self,
                         _id: Option<&Id>,
-                        _bounds: iced::Rectangle,
+                        bounds: iced::Rectangle,
                         state: &mut dyn Focusable,
                     ) {
-                        let text = self.last_text.take();
+                        let text = self
+                            .last_text
+                            .take()
+                            .filter(|(_, at)| *at == bounds)
+                            .map(|(text, _)| text);
                         if state.is_focused() && self.found.is_none() {
                             self.found = text;
                         }
@@ -1205,7 +1411,10 @@ impl OpenCADStudio {
 impl OpenCADStudio {
     pub(super) fn update_background(&mut self, msg: BackgroundMsg) -> Task<Message> {
         match msg {
-            BackgroundMsg::GraphFileRead(read) => self.finish_graph_file_read(*read),
+            BackgroundMsg::GraphFileRead(read) => {
+                self.finish_graph_file_read(*read);
+                Task::none()
+            }
             BackgroundMsg::GraphLoadRead(tab_id, generation, read) => {
                 self.finish_control_graph_load(tab_id, generation, read)
             }
@@ -1288,7 +1497,11 @@ impl OpenCADStudio {
                 self.report_plot_result(result, reopen_plot);
                 Task::none()
             }
-            BackgroundMsg::JobsPulse => Task::none(),
+            BackgroundMsg::JobsPulse => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pump_deferred_meshes();
+                Task::none()
+            }
             BackgroundMsg::BackgroundTaskFailed { context, detail } => {
                 self.command_line
                     .push_error(crate::tf!("{context} failed: {detail}").as_ref());
@@ -1352,6 +1565,8 @@ impl OpenCADStudio {
             }
             SpaceMouseMsg::Focus(id, focused) => {
                 #[cfg(not(target_arch = "wasm32"))]
+                let mut extra_tasks = Vec::new();
+                #[cfg(not(target_arch = "wasm32"))]
                 let float = {
                     if focused {
                         self.windows.focused_window = Some(id);
@@ -1368,10 +1583,22 @@ impl OpenCADStudio {
                 };
                 #[cfg(target_arch = "wasm32")]
                 let float = Task::none();
-                if Some(id) == self.windows.main_window {
+                #[cfg(not(target_arch = "wasm32"))]
+                let is_doc_win = self.doc_window_tab_id(id);
+                #[cfg(target_arch = "wasm32")]
+                let is_doc_win: Option<u64> = None;
+                if Some(id) == self.windows.main_window || is_doc_win.is_some() {
                     self.space_mouse.spacemouse_focused = focused;
                     if !focused {
                         self.release_pointer_navigation();
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if focused {
+                    if let Some(tab_id) = is_doc_win {
+                        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                            extra_tasks.push(self.activate_tab_focus(idx));
+                        }
                     }
                 }
                 // Key tips close when the window loses focus, and an Alt
@@ -1379,7 +1606,19 @@ impl OpenCADStudio {
                 // no longer counts as a lone tap.
                 crate::ui::ribbon::keytip_note_focus_changed();
                 if !focused && self.ribbon.keytips_active() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        extra_tasks.push(float);
+                        extra_tasks.push(self.hide_keytips());
+                        return Task::batch(extra_tasks);
+                    }
+                    #[cfg(target_arch = "wasm32")]
                     return Task::batch([float, self.hide_keytips()]);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if !extra_tasks.is_empty() {
+                    extra_tasks.push(float);
+                    return Task::batch(extra_tasks);
                 }
                 float
             }
@@ -1389,6 +1628,20 @@ impl OpenCADStudio {
             }
             SpaceMouseMsg::Mode(mode) => {
                 self.prefs.spacemouse.mode = mode;
+                // The user asks for rotation, which the 2D lock would stop.
+                let i = self.active_tab;
+                if mode == crate::input::spacemouse::NavigationMode::ThreeD
+                    && self.plan_lock_on(i)
+                    && self.tabs[i].scene.session.current_layout == "Model"
+                {
+                    self.set_plan_lock(false);
+                    self.command_line
+                        .push_info(&crate::t!("2D lock turned off."));
+                }
+                Task::none()
+            }
+            SpaceMouseMsg::Zoom(zoom) => {
+                self.prefs.spacemouse.zoom = zoom;
                 Task::none()
             }
             SpaceMouseMsg::PanSpeed(speed) => {

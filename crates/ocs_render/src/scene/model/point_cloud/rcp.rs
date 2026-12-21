@@ -96,11 +96,12 @@ fn entry(node: roxmltree::Node, folder: &Path) -> Option<ScanEntry> {
     // A project names its scans: none on another machine is looked up (DSK-02).
     let local = |p: &PathBuf| ocs_base::secureplan::reference_is_local(&p.to_string_lossy()) && p.is_file();
     let relative = value(node, "RelativePath")
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && crate::servers::allowed(p))
         .map(|p| folder.join(p.replace('\\', "/")))
         .filter(local);
     let path = relative.or_else(|| {
         value(node, "Path")
+            .filter(|p| crate::servers::allowed(p))
             .map(PathBuf::from)
             .filter(local)
     })?;
@@ -140,6 +141,28 @@ mod tests {
             "<a>".repeat(levels),
             "</a>".repeat(levels)
         ))
+    }
+
+    #[test]
+    fn a_scan_that_the_project_names_on_a_server_waits_until_it_is_allowed() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.rcs"), b"scan").unwrap();
+        let Some(share) = crate::servers::for_tests::Share::of(folder.path()) else {
+            return;
+        };
+        for tag in ["Path", "RelativePath"] {
+            let text = format!(r#"<Scan><{tag} Value="{}"/></Scan>"#, share.path("a.rcs"));
+            let project = roxmltree::Document::parse(&text).unwrap();
+            let found = || entry(project.root_element(), Path::new("other")).is_some();
+            assert!(!found(), "{tag}");
+            // On Windows, a network path replaces the folder it is joined to.
+            if tag == "Path" || cfg!(windows) {
+                let share = share.server();
+                crate::servers::allow([share.clone()]);
+                assert!(found(), "{tag}");
+                crate::servers::forget(&share);
+            }
+        }
     }
 
     #[test]

@@ -104,6 +104,18 @@ impl ContentKind {
     }
 }
 
+/// One row of the list at the cursor: its icon and text, and what a click on
+/// it sends, the same message as that row of the command line's list.
+#[derive(Debug, Clone)]
+pub struct CursorRow {
+    pub icon: Option<&'static [u8]>,
+    pub label: String,
+    pub pick: CommandLineMsg,
+    /// What the command or system variable does, shown beside the list for
+    /// the highlighted or hovered row (with command descriptions on).
+    pub summary: Option<&'static str>,
+}
+
 /// A drawing name that contains the text typed at the command line.
 #[derive(Clone, Debug)]
 pub struct ContentMatch {
@@ -239,12 +251,13 @@ fn mcp_status(enabled: bool, busy: bool, waiting: bool) -> (&'static str, fn(&Th
 }
 
 /// Drop a prompt's "[A / B / …]" option listing — used for the pinned line
+/// and the prompt at the crosshairs
 /// when the same options render as clickable buttons beside it. Only a
 /// bracket group that reads as a listing goes (several choices, or a single
 /// choice that is one of `options`); an informational group such as
 /// "[3 objects]" or "[base 1.0,2.0]" stays. Collapses the leftover double
 /// spaces and the orphaned " :" the removal leaves behind.
-fn strip_option_listing(s: &str, options: &[CmdOption]) -> String {
+pub fn strip_option_listing(s: &str, options: &[CmdOption]) -> String {
     let Some(a) = s.find('[') else {
         return s.to_string();
     };
@@ -399,6 +412,9 @@ pub struct CommandLine {
     /// means the first match is pre-selected (highlighted) before keyboard
     /// navigation begins. Reset when input changes.
     pub autocomplete_cursor: Option<usize>,
+    /// What was typed when a click in the drawing closed the list at the
+    /// cursor: the list stays closed until the text changes.
+    cursor_list_closed_for: Option<String>,
     /// The text typed before the arrows wrote a highlighted command into
     /// the input: the list stays the one for it while the cursor is set
     /// (#4695).
@@ -497,6 +513,7 @@ impl Default for CommandLine {
             claimed: false,
             float_offset: iced::Vector::ZERO,
             autocomplete_cursor: None,
+            cursor_list_closed_for: None,
             expanded_groups: rustc_hash::FxHashSet::default(),
             collapsed_this_query: rustc_hash::FxHashSet::default(),
             contextual_suggestions: Vec::new(),
@@ -1101,6 +1118,23 @@ impl CommandLine {
             .any(|e| !e.pinned && e.created_at.elapsed().as_secs_f32() < self.fade_secs())
     }
 
+    /// How long until the next history line that fades leaves the overlay,
+    /// `None` when none is waiting to. A line shows whole until its time is
+    /// up and nothing changes it before then, so the host wakes once at that
+    /// moment instead of drawing every frame of the wait.
+    pub fn next_history_expiry(&self) -> Option<std::time::Duration> {
+        if self.cliprompt_lines == 0 || self.fade_ms == 0 {
+            return None;
+        }
+        let fade = std::time::Duration::from_millis(u64::from(self.fade_ms));
+        self.history
+            .iter()
+            .filter(|e| !e.pinned)
+            .filter_map(|e| fade.checked_sub(e.created_at.elapsed()))
+            .filter(|left| !left.is_zero())
+            .min()
+    }
+
     pub fn toggle_history(&mut self) {
         self.history_open = !self.history_open;
     }
@@ -1169,6 +1203,7 @@ impl CommandLine {
         self.autocomplete_cursor = None;
         self.autocomplete_needle.clear();
         self.collapsed_this_query.clear();
+        self.cursor_list_closed_for = None;
     }
 
     /// The text the suggestion list is for: what was typed, not the
@@ -1471,33 +1506,89 @@ impl CommandLine {
             .collect()
     }
 
-    /// Up to 5 visible row labels windowed around the active cursor for the
+    /// Up to 5 visible rows windowed around the active cursor for the
     /// cursor-anchored dynamic prompt overlay, plus the highlighted offset.
-    pub fn dynamic_prompt_rows(&self) -> (Vec<String>, usize) {
+    pub fn dynamic_prompt_rows(&self) -> (Vec<CursorRow>, usize) {
         let rows = self.popup_rows();
         if rows.is_empty() {
             return (Vec::new(), 0);
         }
         let cursor = self.active_cursor(&rows).unwrap_or(0);
         let first = cursor.saturating_sub(4);
-        let labels = rows
+        let rows = rows
             .into_iter()
             .skip(first)
             .take(5)
             .map(|row| match row {
-                PopupRow::Command { name, .. } | PopupRow::SystemVariable(name) => name,
-                PopupRow::Content(item) => item.name,
+                // A user's command keeps its picture to the command line's
+                // list: the canvas draws only icon art.
+                PopupRow::Command { name, contextual_index } => CursorRow {
+                    icon: self
+                        .command_icon(&name)
+                        .filter(|_| crate::ui::user_commands::face(&name).is_none()),
+                    label: name.clone(),
+                    summary: (contextual_index.is_none() && self.show_descriptions)
+                        .then(|| {
+                            let target = self.command_aliases.get(name.as_str()).map(String::as_str);
+                            crate::command::command_summary(target.unwrap_or(&name))
+                                .or_else(|| self.is_lisp_command(&name).then_some(LISP_COMMAND_SUMMARY))
+                        })
+                        .flatten(),
+                    pick: CommandLineMsg::SuggestionPick(name),
+                },
+                PopupRow::SystemVariable(name) => CursorRow {
+                    icon: crate::modules::registry::command_icon(&name)
+                        .or_else(|| crate::modules::registry::command_icon("SETVAR")),
+                    label: name.clone(),
+                    summary: crate::command::command_summary(&name).filter(|_| self.show_descriptions),
+                    pick: CommandLineMsg::SuggestionPick(name),
+                },
+                PopupRow::Content(item) => CursorRow {
+                    icon: crate::modules::registry::command_icon(item.kind.icon_command()),
+                    label: item.name.clone(),
+                    summary: None,
+                    pick: CommandLineMsg::ContentSuggestionPick(item),
+                },
                 PopupRow::GroupHeader {
                     group,
                     count,
                     expanded,
                 } => {
                     let arrow = if expanded { "▾" } else { "▸" };
-                    format!("{arrow} {} ({count})", group.label())
+                    CursorRow {
+                        icon: crate::modules::registry::command_icon(group.icon_command()),
+                        label: format!("{arrow} {} ({count})", group.label()),
+                        summary: None,
+                        pick: CommandLineMsg::ToggleSuggestionGroup(group),
+                    }
                 }
             })
             .collect();
-        (labels, cursor - first)
+        (rows, cursor - first)
+    }
+
+    /// Close the list at the cursor and keep what is typed. The next edit
+    /// opens it again.
+    pub fn close_cursor_list(&mut self) {
+        self.cursor_list_closed_for = Some(self.input.clone());
+    }
+
+    /// Whether the list at the cursor was closed for what is typed now.
+    pub fn cursor_list_closed(&self) -> bool {
+        self.cursor_list_closed_for.as_deref() == Some(self.input.as_str())
+    }
+
+    /// The icon of command `name`: its own, its alias target's, the user's
+    /// command's picture, or the LISP command icon.
+    fn command_icon(&self, name: &str) -> Option<&'static [u8]> {
+        crate::modules::registry::command_icon(name)
+            .or_else(|| {
+                self.command_aliases
+                    .get(name)
+                    .and_then(|target| crate::modules::registry::command_icon(target))
+            })
+            .or_else(|| crate::ui::user_commands::face(name).map(|(_, icon)| icon))
+            .or_else(|| self.is_lisp_command(name).then_some(LISP_COMMAND_ICON))
     }
 
     /// Inline completion tail shown after the user's typed prefix in the
@@ -1673,14 +1764,7 @@ impl CommandLine {
                             label = label.push(suggestion_swatch(&color));
                         }
                     } else {
-                        let icon_bytes = crate::modules::registry::command_icon(&name)
-                            .or_else(|| {
-                                self.command_aliases.get(name.as_str()).and_then(|target| {
-                                    crate::modules::registry::command_icon(target)
-                                })
-                            })
-                            .or_else(|| crate::ui::user_commands::face(&name).map(|(_, icon)| icon))
-                            .or_else(|| self.is_lisp_command(&name).then_some(LISP_COMMAND_ICON));
+                        let icon_bytes = self.command_icon(&name);
                         let icon: Element<'_, Message> = match icon_bytes {
                             Some(bytes) => crate::ui::icons::semantic(bytes, 14.0),
                             None => Space::new().width(ICON_SLOT).into(),
@@ -1840,6 +1924,7 @@ impl CommandLine {
         control_busy: bool,
         pick_pending: bool,
         graph_open: bool,
+        history_below: bool,
     ) -> Element<'a, Message> {
         // Only the most recent entries pushed within COMMANDLINEFADETIME
         // show on the overlay (0 means never fade). The dropdown button
@@ -2380,41 +2465,41 @@ impl CommandLine {
         };
 
         let history_open = self.history_open;
-        container(
-            column![
-                autocomplete,
-                dropdown,
-                recent_history,
-                history_divider,
-                container(input_row)
-                    .style(move |theme: &Theme| {
-                        let color =
-                            crate::ui::style::chrome::surface_raised(theme).scale_alpha(opacity);
-                        container::Style {
-                            background: Some(Background::Color(color)),
-                            ..Default::default()
-                        }
-                    })
-                    .width(Length::Fill)
-                    // Match the drawing tab bar / status bar height, and vertically
-                    // centre the prompt/input/dropdown within it (issue #216).
-                    .center_y(Length::Fixed(BAR_H)),
-            ]
-            .width(Length::Fill),
-        )
-        .style(move |theme: &Theme| container::Style {
-            background: Some(Background::Color(
-                crate::ui::style::chrome::surface(theme).scale_alpha(opacity),
-            )),
-            border: Border {
-                color: crate::ui::style::chrome::border(theme),
-                width: if history_open { km::line() } else { 0.0 },
-                radius: 4.0.into(),
-            },
-            ..Default::default()
-        })
-        .width(Length::Fill.max(self.width))
-        .into()
+        let input_row = container(input_row)
+            .style(move |theme: &Theme| {
+                let color =
+                    crate::ui::style::chrome::surface_raised(theme).scale_alpha(opacity);
+                container::Style {
+                    background: Some(Background::Color(color)),
+                    ..Default::default()
+                }
+            })
+            .width(Length::Fill)
+            // Match the drawing tab bar / status bar height, and vertically
+            // centre the prompt/input/dropdown within it (issue #216).
+            .center_y(Length::Fixed(BAR_H));
+        // In the upper half of the drawing the input row stays where it was
+        // dragged and the prompt lines and the console hang under it: above
+        // it they had no room and covered the input row (#4902).
+        let body = if history_below {
+            column![input_row, history_divider, dropdown, recent_history]
+        } else {
+            column![autocomplete, dropdown, recent_history, history_divider, input_row]
+        };
+        container(body.width(Length::Fill))
+            .style(move |theme: &Theme| container::Style {
+                background: Some(Background::Color(
+                    crate::ui::style::chrome::surface(theme).scale_alpha(opacity),
+                )),
+                border: Border {
+                    color: crate::ui::style::chrome::border(theme),
+                    width: if history_open { km::line() } else { 0.0 },
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            })
+            .width(Length::Fill.max(self.width))
+            .into()
     }
 }
 
@@ -2939,6 +3024,31 @@ mod tests {
             .collect()
     }
 
+
+    /// A new line leaves the overlay when its fade time is up: the host is
+    /// told how long that is, not asked for every frame until then.
+    #[test]
+    fn the_next_history_expiry_is_when_the_newest_line_fades() {
+        let mut cl = CommandLine::new();
+        cl.set_commandline_fade_ms(3000);
+        cl.push_info("opened");
+        let left = cl.next_history_expiry().expect("the line fades");
+        assert!(left <= std::time::Duration::from_millis(3000), "{left:?}");
+        assert!(left > std::time::Duration::from_millis(2500), "{left:?}");
+    }
+
+    /// Lines that never fade, or that have faded, leave nothing to wait for.
+    #[test]
+    fn no_history_expiry_without_a_fade_or_after_it() {
+        let mut cl = CommandLine::new();
+        cl.set_commandline_fade_ms(0);
+        cl.push_info("kept");
+        assert_eq!(cl.next_history_expiry(), None, "COMMANDLINEFADETIME 0 keeps the lines");
+        cl.set_commandline_fade_ms(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(cl.next_history_expiry(), None, "the line has faded");
+        assert!(!cl.has_expiring_history());
+    }
 
     /// The right-click menu collapses the notification lines at once (#334):
     /// they no longer take room above the command line; later lines show.

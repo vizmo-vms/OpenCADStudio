@@ -4,7 +4,8 @@ use std::path::Path;
 
 /// Resolve a (possibly foreign / absolute) image path to an existing file:
 /// as stored, then relative to the drawing folder, then just the file name
-/// next to the drawing.
+/// next to the drawing. A path on a server that the user has not allowed is
+/// not opened: only its file name is looked for.
 pub fn resolve_image_file(raw: &str, base_dir: Option<&Path>) -> Option<String> {
     // SecurePlan CAD never stats a path on another machine (DSK-02).
     if !crate::secureplan::reference_is_local(raw)
@@ -12,7 +13,8 @@ pub fn resolve_image_file(raw: &str, base_dir: Option<&Path>) -> Option<String> 
     {
         return None;
     }
-    if Path::new(raw).is_file() {
+    let allowed = crate::servers::allowed(raw);
+    if allowed && Path::new(raw).is_file() {
         return Some(raw.to_string());
     }
     let base_dir = base_dir?;
@@ -23,8 +25,9 @@ pub fn resolve_image_file(raw: &str, base_dir: Option<&Path>) -> Option<String> 
     } else {
         std::borrow::Cow::Owned(raw.replace('\\', "/"))
     };
+    // On Windows, a network path replaces the folder it is joined to.
     let joined = base_dir.join(&*relative);
-    if joined.is_file() {
+    if allowed && joined.is_file() {
         return Some(joined.to_string_lossy().into_owned());
     }
     let name = raw.rsplit(['/', '\\']).next().unwrap_or(raw);

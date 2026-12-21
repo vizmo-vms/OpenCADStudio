@@ -70,8 +70,13 @@ pub struct AppConfig {
     /// The drawing tabs run across the window above the palettes, instead
     /// of between them over the drawing (the default).
     pub file_tabs_above_docks: bool,
+    /// The drawing tabs run across the window above the ribbon, so a
+    /// minimized ribbon that opens never covers them.
+    pub file_tabs_above_ribbon: bool,
     /// Whether the layout tabs are shown (LAYOUTTAB).
     pub show_layout_tabs: bool,
+    /// Whether the floating Table Cell panel comes up with picked cells.
+    pub show_table_cell_panel: bool,
     /// Graphic Attributes creates fills on the current layer instead of the
     /// layer of the filled object.
     pub graphic_fills_on_current_layer: bool,
@@ -113,7 +118,9 @@ impl Default for AppConfig {
             show_external_references: false,
             show_file_tabs: true,
             file_tabs_above_docks: false,
+            file_tabs_above_ribbon: false,
             show_layout_tabs: true,
+            show_table_cell_panel: false,
             graphic_fills_on_current_layer: false,
             annotation_auto_scale: -4,
             ribbon: RibbonConfig::default(),
@@ -574,6 +581,8 @@ mod tests {
         assert!(!old.plot.non_scaling_stroke);
         assert!(!old.plot.layer_attributes);
         assert!(!old.plot.geopdf);
+        // PDF layers stay on for configs saved before the setting existed.
+        assert!(old.plot.pdf_layers);
 
         fn round_trip(set: impl FnOnce(&mut AppConfig), get: impl FnOnce(&AppConfig) -> bool) {
             let mut original = AppConfig::default();

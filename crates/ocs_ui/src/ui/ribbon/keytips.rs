@@ -287,6 +287,7 @@ fn tab_code(module: &str) -> Option<&'static str> {
         "manage" => "MA",
         "block_editor" => "BE",
         "text_editor" => "TE",
+        "hatch_editor" => "HE",
         // The reference keeps these panels on its Home tab; here they have
         // a tab of their own, reached with C.
         "civil" => "C",
@@ -426,6 +427,7 @@ const CODES: &[(&str, &str, &str)] = &[
     ("draw", "LAYULK", "UL"),
     ("draw", "LAYMATCH", "LM"),
     ("draw", "LAYUNISO", "LU"),
+    ("draw", "LAYERSTATE", "LT"),
     ("draw", "Block", "BK"),
     ("draw", "BLOCK", "BC"),
     ("draw", "BEDIT", "BE"),
@@ -522,6 +524,11 @@ const CODES: &[(&str, &str, &str)] = &[
     ("model", "SECTION", "SN"),
     ("model", "SECTIONCULL", "SC"),
     ("model", "FLATSHOT", "FS"),
+    ("model", "VIEWBASE", "VB"),
+    ("model", "VIEWPROJ", "VP"),
+    ("model", "VIEWSECTION", "VS"),
+    ("model", "VIEWDETAIL", "VD"),
+    ("model", "VIEWUPDATE", "VU"),
     // Insert.
     ("insert", "Block", "BK"),
     ("insert", "INSERT_GALLERY", "BI"),
@@ -663,6 +670,18 @@ const CODES: &[(&str, &str, &str)] = &[
     ("manage", "PURGE", "PU"),
     ("manage", "OVERKILL", "OK"),
     ("manage", "AUDIT", "AU"),
+    // Hatch (contextual, while a hatch is made or edited).
+    ("hatch_editor", "_HATCHTAB METHOD 0", "PP"),
+    ("hatch_editor", "_HATCHTAB METHOD 1", "SE"),
+    ("hatch_editor", "_HATCHTAB METHOD 2", "RB"),
+    ("hatch_editor", "_HATCHTAB DOUBLE", "DB"),
+    ("hatch_editor", "_HATCHTAB ANNOTATIVE", "AN"),
+    ("hatch_editor", "_HATCHTAB ASSOCIATIVE", "AS"),
+    ("hatch_editor", "_HATCHTAB SEPARATE", "SH"),
+    ("hatch_editor", "_HATCHTAB KEEP", "KB"),
+    ("hatch_editor", "_HATCHTAB PANEL", "HP"),
+    ("hatch_editor", "_HATCHTAB OK", "OK"),
+    ("hatch_editor", "_HATCHTAB CANCEL", "CX"),
     // Block editor.
     // Text Editor (contextual, while a multiline text is edited).
     ("text_editor", "_MTED ANNOTATIVE", "AN"),
@@ -741,6 +760,8 @@ const CODES: &[(&str, &str, &str)] = &[
     ("civil", "SURFACES_DROPDOWN", "SR"),
     // The reference Civil Home tab's Create Design panel.
     ("civil", "PARCEL_DROPDOWN", "PX"),
+    ("civil", "FEATURE_LINE_DROPDOWN", "FL"),
+    ("civil", "GRADING_DROPDOWN", "GA"),
 ];
 
 fn code(scope: &str, target: &str) -> Option<&'static str> {

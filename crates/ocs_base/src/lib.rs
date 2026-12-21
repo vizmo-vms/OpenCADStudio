@@ -26,6 +26,7 @@ pub struct BuildInfo {
 pub mod config;
 pub mod i18n;
 pub mod icon_assets;
+pub mod memory_trim;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod network;
 pub mod par;
@@ -34,6 +35,7 @@ pub mod paths;
 pub mod perf;
 pub mod schema_validation;
 pub mod secureplan;
+pub mod servers;
 pub mod sys;
 pub mod sysinfo;
 pub mod text_match;

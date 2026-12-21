@@ -530,6 +530,11 @@ fn with_lisp_reactors(
 
 /// Runs the callbacks of the reactors waiting for `event`, with `args` as a list of strings.
 fn fire_reactor_event(env: &mut std::rc::Rc<std::cell::RefCell<Env>>, event: &str, args: &[String]) -> Vec<String> {
+    // A document manager callback gets (reactor (list document)).
+    if event.starts_with(":VLR-DOCUMENT") {
+        let doc = Value::from_slice(&[Value::VlaObject(lisp_cad::activex::VLA_DOC)]);
+        return lisp_cad::reactors::fire_editor(env, event, doc);
+    }
     let args: Vec<Value> = args.iter().map(|a| Value::Str(a.clone())).collect();
     lisp_cad::reactors::fire_editor(env, event, Value::from_slice(&args))
 }
@@ -1658,6 +1663,23 @@ fn valid_number_var(key: &str, val: &DxfValue) -> Result<i64, String> {
     }
 }
 
+/// DIMTXSTY: the header's dimension text style (by handle, which survives
+/// a rename, then by name), else the current dimension style's, else
+/// Standard.
+fn dim_text_style_name(doc: &CadDocument) -> String {
+    let h = &doc.header;
+    let by_handle = |handle: Handle| {
+        (!handle.is_null()).then(|| doc.text_styles.iter().find(|s| s.handle == handle).map(|s| s.name.clone())).flatten()
+    };
+    by_handle(h.dim_text_style_handle)
+        .or_else(|| (!h.dim_text_style_name.is_empty()).then(|| h.dim_text_style_name.clone()))
+        .or_else(|| {
+            let ds = doc.dim_styles.get(&h.current_dimstyle_name)?;
+            by_handle(ds.dimtxsty_handle).or_else(|| (!ds.dimtxsty.is_empty()).then(|| ds.dimtxsty.clone()))
+        })
+        .unwrap_or_else(|| "Standard".to_string())
+}
+
 pub(crate) fn read_header_var(doc: &CadDocument, key: &str) -> Option<DxfValue> {
     let h = &doc.header;
     match key {
@@ -1667,6 +1689,7 @@ pub(crate) fn read_header_var(doc: &CadDocument, key: &str) -> Option<DxfValue> 
         "CELTYPE" => Some(DxfValue::Str(h.current_linetype_name.clone())),
         "TEXTSTYLE" => Some(DxfValue::Str(h.current_text_style_name.clone())),
         "DIMSTYLE" => Some(DxfValue::Str(h.current_dimstyle_name.clone())),
+        "DIMTXSTY" => Some(DxfValue::Str(dim_text_style_name(doc))),
         "CMLSTYLE" => Some(DxfValue::Str(h.multiline_style.clone())),
         "CTABLESTYLE" => Some(DxfValue::Str(h.current_table_style_name.clone())),
         "LTSCALE" => Some(DxfValue::Real(h.linetype_scale)),
@@ -2785,12 +2808,7 @@ impl DeferredEdits {
 static DEFERRED_EDITS: Mutex<Vec<DeferredEdits>> = Mutex::new(Vec::new());
 
 fn has_deferred_edits(bridge: &Arc<Mutex<OpenCadRustBridge>>) -> bool {
-    let br = bridge.lock().unwrap_or_else(|e| e.into_inner());
-    !(br.deferred_setvars.is_empty()
-        && br.deferred_entmods.is_empty()
-        && br.deferred_entdels.is_empty()
-        && !br.deferred_end_undo_group
-        && br.deferred_selection.is_none())
+    bridge.lock().unwrap_or_else(|e| e.into_inner()).has_edits()
 }
 
 /// Set the bridge's deferred edits, and the entities `made`, aside for `apply_deferred_edits`.
@@ -2798,10 +2816,58 @@ fn park_deferred_edits(
     bridge: &Arc<Mutex<OpenCadRustBridge>>,
     made: Vec<EntityType>,
 ) -> Option<u64> {
-    if made.is_empty() && !has_deferred_edits(bridge) {
+    park_edits_of(&mut bridge.lock().unwrap_or_else(|e| e.into_inner()), made)
+}
+
+impl OpenCadRustBridge {
+    fn has_edits(&self) -> bool {
+        !(self.deferred_setvars.is_empty()
+            && self.deferred_entmods.is_empty()
+            && self.deferred_entdels.is_empty()
+            && !self.deferred_end_undo_group
+            && self.deferred_selection.is_none())
+    }
+
+    /// Give the drawing back to the host in the middle of a routine that is
+    /// at an input of its own: what it made and edited goes in, the input
+    /// ends, and the routine waits until `LSPRESUME` drives it on with the
+    /// host, where commands run at once and see what it made (#5215).
+    /// False when it cannot: a dialog is open or handling an event, or no
+    /// dispatch drove the routine.
+    fn leave_input(&mut self) -> bool {
+        let Some(active) = active_interactive() else {
+            return false;
+        };
+        if active.coordinator.has_modal_dialog() || active.in_dialog_event() {
+            return false;
+        }
+        let Some(driver) = INPUT_DRIVER.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return false;
+        };
+        let made = active.coordinator.take_entities_for_dispatch(true);
+        let edits = park_edits_of(self, made);
+        let ticket = NEXT_OUTPUT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        active.queue_command(format!("{RESUME_COMMAND} {ticket}"));
+        let (wake, woken) = std::sync::mpsc::channel();
+        WAITING_ROUTINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((ticket, driver, wake));
+        active.finish();
+        set_active_interactive(None);
+        if let Some(edits) = edits {
+            apply_deferred_edits_later(edits, true);
+        }
+        let _ = woken.recv();
+        self.invalidate_ent_next_cache();
+        true
+    }
+}
+
+fn park_edits_of(br: &mut OpenCadRustBridge, made: Vec<EntityType>) -> Option<u64> {
+    if made.is_empty() && !br.has_edits() {
         return None;
     }
-    let mut br = bridge.lock().unwrap_or_else(|e| e.into_inner());
     let edits = DeferredEdits {
         ticket: NEXT_OUTPUT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         tab_id: crate::context::get_active_tab_id(),
@@ -3064,6 +3130,15 @@ impl OpenCadRustBridge {
         let mut handles: Vec<u64> = Vec::new();
         let mut index: HashMap<u64, usize> = HashMap::new();
         let mut last_main_handle: Option<u64> = None;
+        // Each handle is listed once: a second listing would send ENTNEXT
+        // back to the first one's successor, and a walk to nil never ends
+        // (#5219).
+        let push = |hv: u64, handles: &mut Vec<u64>, index: &mut HashMap<u64, usize>| {
+            if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(hv) {
+                slot.insert(handles.len());
+                handles.push(hv);
+            }
+        };
         let _ = with_host(|h| {
             let doc = h.document();
             let chains = attrib_chains(doc);
@@ -3090,25 +3165,22 @@ impl OpenCadRustBridge {
                 if matches!(ent, EntityType::AttributeEntity(_)) && flat.contains(&hv) {
                     continue; // listed with its INSERT
                 }
-                index.entry(hv).or_insert(handles.len());
-                handles.push(hv);
+                push(hv, &mut handles, &mut index);
                 if let EntityType::Insert(_) = ent {
                     // An INSERT's ATTRIBs and closing SEQEND follow it, as in a drawing database.
                     if let Some(&ci) = chain_by_insert.get(&hv) {
                         let c = &chains[ci];
                         for &ah in &c.attribs {
-                            index.entry(ah).or_insert(handles.len());
-                            handles.push(ah);
+                            push(ah, &mut handles, &mut index);
                         }
-                        index.entry(c.seqend).or_insert(handles.len());
-                        handles.push(c.seqend);
+                        push(c.seqend, &mut handles, &mut index);
                     }
                 } else if matches!(ent, EntityType::Polyline2D(_) | EntityType::Polyline3D(_)) {
                     // A heavy POLYLINE's VERTEX entities and closing SEQEND follow it.
-                    let start = handles.len();
-                    dxf_entities::push_polyline_children(ent, hv, &mut handles);
-                    for pos in start..handles.len() {
-                        index.entry(handles[pos]).or_insert(pos);
+                    let mut children = Vec::new();
+                    dxf_entities::push_polyline_children(ent, hv, &mut children);
+                    for child in children {
+                        push(child, &mut handles, &mut index);
                     }
                 }
             }
@@ -3118,14 +3190,11 @@ impl OpenCadRustBridge {
                 for ent in list.iter() {
                     let hv = ent.common().handle.value();
                     if !index.contains_key(&hv) {
-                        index.insert(hv, handles.len());
-                        handles.push(hv);
-                        if matches!(ent, EntityType::Polyline2D(_) | EntityType::Polyline3D(_)) {
-                            let start = handles.len();
-                            dxf_entities::push_polyline_children(ent, hv, &mut handles);
-                            for pos in start..handles.len() {
-                                index.entry(handles[pos]).or_insert(pos);
-                            }
+                        push(hv, &mut handles, &mut index);
+                        let mut children = Vec::new();
+                        dxf_entities::push_polyline_children(ent, hv, &mut children);
+                        for child in children {
+                            push(child, &mut handles, &mut index);
                         }
                     }
                 }
@@ -4576,6 +4645,7 @@ fn apply_elist_to_entity(
         EntityType::AttributeDefinition(a) => apply_elist_to_attdef(a, elist),
         EntityType::Solid(s) => dxf_entities::solid_apply(s, elist),
         EntityType::Ray(r) => dxf_entities::ray_apply(r, elist),
+        EntityType::Viewport(v) => dxf_entities::viewport_apply(v, elist),
         EntityType::XLine(x) => dxf_entities::xline_apply(x, elist),
         EntityType::Face3D(f) => dxf_entities::face3d_apply(f, elist),
         EntityType::Leader(l) => dxf_entities::leader_apply(l, elist),
@@ -4733,7 +4803,7 @@ fn dispatch_command_tokens_to_host(norm_args: &[String], mut send: impl FnMut(&s
 
     if verb == "-DIMSTYLE" && norm_args.len() > 1 && !norm_args[1].trim_start().starts_with('[') {
         send("-DIMSTYLE");
-        send(&norm_args[1..].join(" "));
+        send(&join_command_tokens(&norm_args[1..]));
     } else if verb == "-LINETYPE"
         && norm_args.len() > 1
         && !(norm_args.len() == 4
@@ -4741,21 +4811,38 @@ fn dispatch_command_tokens_to_host(norm_args: &[String], mut send: impl FnMut(&s
             && !norm_args[2..].iter().any(|a| a.eq_ignore_ascii_case("ENTER")))
     {
         send("-LINETYPE");
-        send(&norm_args[1..].join(" "));
+        send(&join_command_tokens(&norm_args[1..]));
     } else if verb == "-ATTEDIT"
         && norm_args.len() > 1
         && matches!(second_upper.as_str(), "Y" | "YES" | "N" | "NO" | "ENTER")
     {
         send("-ATTEDIT");
-        send(&norm_args[1..].join(" "));
+        send(&join_command_tokens(&norm_args[1..]));
     } else if verb == "-WBLOCK" && norm_args.len() > 1 {
         send(&format!("_-WBLOCKFILE {}", norm_args[1]));
         if norm_args.len() > 2 {
-            send(&norm_args[2..].join(" "));
+            send(&join_command_tokens(&norm_args[2..]));
         }
     } else {
-        send(&norm_args.join(" "));
+        send(&join_command_tokens(norm_args));
     }
+}
+
+/// The command line words of `tokens`: a token holding a space stays one
+/// answer, so it goes in double quotes (`(command "-DIMSTYLE" "_R" "RBCT DIM
+/// 20")`, #5220). A token already in quotes is left as it is.
+fn join_command_tokens(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|token| {
+            if token.contains(char::is_whitespace) && !token.starts_with('"') {
+                format!("\"{token}\"")
+            } else {
+                token.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl OpenCadRustBridge {
@@ -4916,6 +5003,82 @@ impl OpenCadRustBridge {
                 h.set_dirty();
                 h.bump_geometry();
             });
+        }
+    }
+
+    fn get_or_start_interactive(
+        &self,
+        prompt: &str,
+        mode: InteractionMode,
+    ) -> Result<Arc<LispInteractiveBridge>, String> {
+        if let Some(b) = active_interactive() {
+            return Ok(b);
+        }
+        let Some(tx) = crate::context::get_worker_tx() else {
+            return Err("Interactive input is unavailable in headless/background context".to_string());
+        };
+        let base_h = with_host(|h| h.document().next_handle()).unwrap_or(100);
+        let doc = with_host(|h| Some(h.document().clone())).unwrap_or(None);
+        let (b, cmd_box) = LispInteractiveBridge::new(prompt.to_string(), mode, base_h, doc);
+        tx.send(WorkerMsg::InteractiveStarted(cmd_box))
+            .map_err(|_| "Interactive host channel closed".to_string())?;
+        set_active_interactive(Some(b.clone()));
+        Ok(b)
+    }
+
+    fn prompt_point_with_initget(
+        &mut self,
+        prompt: &str,
+        rb: Option<RubberBandSpec>,
+    ) -> Result<lisp_cad::bridge::GetInput<[f64; 3]>, String> {
+        use crate::interactive::PointOrTextResult;
+        use lisp_cad::bridge::GetInput;
+
+        self.flush_host_dirty_now();
+        let (bits, keywords) = self.init_get_state.take().unwrap_or((0, String::new()));
+        let kws = parse_initget_keywords(&keywords);
+        flush_lisp_output();
+        let bridge = self.get_or_start_interactive(prompt, InteractionMode::PointWithText)?;
+        let p = if prompt.is_empty() { None } else { Some(prompt) };
+        loop {
+            match bridge.get_point_or_text_with_rubber_band(p, rb.clone()) {
+                PointOrTextResult::Point(pt) => {
+                    self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt));
+                    return Ok(GetInput::Value(pt));
+                }
+                PointOrTextResult::Enter => {
+                    if bits & 1 != 0 {
+                        emit_interactive_output("Point or option keyword required.");
+                        continue;
+                    }
+                    return Ok(GetInput::None);
+                }
+                PointOrTextResult::Text(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        if bits & 1 != 0 {
+                            emit_interactive_output("Point or option keyword required.");
+                            continue;
+                        }
+                        return Ok(GetInput::None);
+                    }
+                    if let Some(kw) = match_initget_keyword(&kws, trimmed) {
+                        return Ok(GetInput::Keyword(kw));
+                    }
+                    if let Some(pt) = parse_coord_text(trimmed) {
+                        self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt));
+                        return Ok(GetInput::Value(pt));
+                    }
+                    if bits & 128 != 0 {
+                        return Ok(GetInput::Keyword(s));
+                    }
+                    emit_interactive_output("Invalid point or option keyword.");
+                }
+                PointOrTextResult::Cancelled => {
+                    bridge.check_cancelled()?;
+                    return Ok(GetInput::None);
+                }
+            }
         }
     }
 
@@ -5272,6 +5435,27 @@ impl OpenCadRustBridge {
             return Ok(handle);
         }
 
+        if obj_type.as_deref() == Some("GROUP") {
+            // An unnamed group of the 340 members; `dictadd` on the group
+            // dictionary names it (#5221).
+            self.flush_host_writes_now();
+            let members: Vec<ocs_plugin_api::host::Handle> = elist
+                .iter()
+                .filter_map(|(code, value)| match (code, value) {
+                    (340, DxfValue::Handle(h)) => Some(ocs_plugin_api::host::Handle::new(*h)),
+                    _ => None,
+                })
+                .collect();
+            let made = with_host(|h| {
+                block_objects::table_op_synced(
+                    h,
+                    ocs_plugin_api::host::TableOperation::GroupCreate { name: "*".into(), members },
+                )
+            })
+            .map_err(|e| e.to_string())??;
+            self.invalidate_ent_next_cache();
+            return Ok(made.value());
+        }
         if obj_type.as_deref() == Some("LAYER") {
             self.flush_host_writes_now();
             return make_layer_record(elist);
@@ -5604,10 +5788,16 @@ impl CadBridge for OpenCadRustBridge {
             if self.process_stream_tokens(&token_strs) {
                 return Ok(());
             }
-            dispatch_command_tokens_to_host(&norm_args, |cmd| bridge.queue_command(cmd.to_string()));
-            return Ok(());
+            // The command runs now, on the drawing as the routine left it,
+            // and the routine goes on after it (#5215). Inside a dialog it
+            // still waits for the routine to end.
+            if !self.leave_input() {
+                dispatch_command_tokens_to_host(&norm_args, |cmd| bridge.queue_command(cmd.to_string()));
+                return Ok(());
+            }
         }
 
+        let pauses = norm_args.iter().any(|t| is_pause_token(t));
         let res = with_host(|host| {
             if norm_args.len() > 1 {
                 let first_norm = norm_args[0]
@@ -5626,6 +5816,19 @@ impl CadBridge for OpenCadRustBridge {
             });
             Ok(())
         });
+        // A pause waits for the user: the routine goes on once it is
+        // answered, as `LSPRESUME` (#5218).
+        if pauses && crate::context::get_worker_tx().is_some() {
+            let ticket = NEXT_OUTPUT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let waits = with_host(|host| {
+                host.execute_command(&format!("_AFTERPAUSE {RESUME_COMMAND} {ticket}"))
+            })
+            .unwrap_or(false);
+            if waits {
+                wait_for_resume(ticket);
+                self.invalidate_ent_next_cache();
+            }
+        }
 
         match res {
             Ok(r) => r,
@@ -5945,6 +6148,10 @@ impl CadBridge for OpenCadRustBridge {
         Ok(())
     }
 
+    fn plot_media_names(&self, device: &str) -> Result<Vec<String>, String> {
+        with_host(|h| h.plot_media_names(device)).map_err(|e| e.to_string())?
+    }
+
     fn layout_object(&self, layout: &str) -> Option<Vec<(i16, DxfValue)>> {
         use ocs_plugin_api::host::document::objects::ObjectType;
         with_document(|doc| {
@@ -6145,9 +6352,9 @@ impl CadBridge for OpenCadRustBridge {
             };
             if let Some(ent) = buffered_ent {
                 let mut dxf = entity_to_dxf(&ent);
-                let layouts = with_host(|host| entity_header::Layouts::of(host.document()))
-                    .unwrap_or_default();
-                entity_header::add(&mut dxf, &ent, &layouts);
+                let _ = with_host(|host| {
+                    entity_header::add_for_doc(&mut dxf, &ent, host.document());
+                });
                 return Ok(dxf);
             }
             if needs_flush {
@@ -6155,47 +6362,58 @@ impl CadBridge for OpenCadRustBridge {
             }
             let mut retry_after_flush = false;
             let _ = with_host(|host| {
+                let doc = host.document();
+                let direct_ent = doc.get_entity(h);
                 // If writes are buffered and `h` is not a plain top-level entity (e.g., a
                 // nested ATTRIB / SEQEND whose parent INSERT may be buffered), flush first
                 // so `insert_child_to_dxf` sees the latest INSERT state.
-                if has_pending
-                    && !host.document().get_entity(h).is_some_and(|e| {
-                        !matches!(e, EntityType::AttributeEntity(_) | EntityType::Seqend(_))
-                    })
-                {
+                let is_plain_direct = direct_ent.is_some_and(|e| {
+                    !matches!(e, EntityType::AttributeEntity(_) | EntityType::Seqend(_))
+                });
+                if has_pending && !is_plain_direct {
                     retry_after_flush = true;
                     return;
                 }
-                // An ATTRIB inside an INSERT (or a VERTEX/SEQEND of a heavy POLYLINE) is read from its owner.
-                if let Some(dxf) = insert_child_to_dxf(host.document(), handle, app_list, Some(host))
-                    .or_else(|| dxf_entities::polyline_child_to_dxf(host.document(), handle))
+                if is_plain_direct {
+                    let ent = direct_ent.unwrap();
+                    let mut dxf = entity_to_dxf_with_xdata(ent, h, app_list, Some(host));
+                    entity_header::add_for_doc(&mut dxf, ent, doc);
+                    result = Some(dxf);
+                } else if let Some(dxf) = insert_child_to_dxf(doc, handle, app_list, Some(host))
+                    .or_else(|| dxf_entities::polyline_child_to_dxf(doc, handle))
                 {
                     result = Some(dxf);
-                } else if let Some(ent) = host.document().get_entity(h) {
+                } else if let Some(ent) = direct_ent {
                     let mut dxf = entity_to_dxf_with_xdata(ent, h, app_list, Some(host));
-                    entity_header::add(&mut dxf, ent, &entity_header::Layouts::of(host.document()));
+                    entity_header::add_for_doc(&mut dxf, ent, doc);
                     result = Some(dxf);
                 } else {
-                    result = dynamic_blocks::object_to_dxf(host.document(), handle);
+                    result = dynamic_blocks::object_to_dxf(doc, handle);
                 }
             });
             if retry_after_flush {
                 self.flush_host_writes_now();
                 let _ = with_host(|host| {
-                    if let Some(dxf) = insert_child_to_dxf(host.document(), handle, app_list, Some(host))
-                        .or_else(|| dxf_entities::polyline_child_to_dxf(host.document(), handle))
+                    let doc = host.document();
+                    let direct_ent = doc.get_entity(h);
+                    let is_plain_direct = direct_ent.is_some_and(|e| {
+                        !matches!(e, EntityType::AttributeEntity(_) | EntityType::Seqend(_))
+                    });
+                    if is_plain_direct {
+                        let ent = direct_ent.unwrap();
+                        let mut dxf = entity_to_dxf_with_xdata(ent, h, app_list, Some(host));
+                        entity_header::add_for_doc(&mut dxf, ent, doc);
+                        result = Some(dxf);
+                    } else if let Some(dxf) = insert_child_to_dxf(doc, handle, app_list, Some(host))
+                        .or_else(|| dxf_entities::polyline_child_to_dxf(doc, handle))
                     {
                         result = Some(dxf);
-                    } else if let Some(ent) = host.document().get_entity(h) {
+                    } else if let Some(ent) = direct_ent {
                         let mut dxf = entity_to_dxf_with_xdata(ent, h, app_list, Some(host));
-                        entity_header::add(
-                            &mut dxf,
-                            ent,
-                            &entity_header::Layouts::of(host.document()),
-                        );
+                        entity_header::add_for_doc(&mut dxf, ent, doc);
                         result = Some(dxf);
                     } else {
-                        result = dynamic_blocks::object_to_dxf(host.document(), handle);
+                        result = dynamic_blocks::object_to_dxf(doc, handle);
                     }
                 });
             }
@@ -6238,15 +6456,25 @@ impl CadBridge for OpenCadRustBridge {
             self.flush_host_writes_now();
             return self.mod_table_record(handle_val, &table, &name, elist);
         }
-        if let Some(layout) = layout_named_by(handle_val) {
-            // A LAYOUT object: its page setup groups go to the host.
-            let groups = lisp_cad::plot_settings_part(elist).to_vec();
-            return self.set_layout_plot(&layout, &groups);
+        let elist_etype = elist.iter().find(|(c, _)| *c == 0).and_then(|(_, v)| match v {
+            DxfValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let maybe_layout = elist_etype.is_none_or(|s| s.eq_ignore_ascii_case("LAYOUT"));
+        if maybe_layout {
+            if let Some(layout) = layout_named_by(handle_val) {
+                // A LAYOUT object: its page setup groups go to the host.
+                let groups = lisp_cad::plot_settings_part(elist).to_vec();
+                return self.set_layout_plot(&layout, &groups);
+            }
         }
         let mut handle = Handle::new(handle_val);
         let mut attrib_idx: Option<usize> = None;
         let mut poly_vertex_idx: Option<usize> = None;
 
+        let maybe_insert_child = elist_etype.is_none_or(|s| {
+            s.eq_ignore_ascii_case("ATTRIB") || s.eq_ignore_ascii_case("SEQEND")
+        });
         if !self.dict_objects.contains_key(&handle_val) {
             // A VERTEX/SEQEND of a heavy POLYLINE is edited through its owner polyline.
             if let Some((owner, child)) = dxf_entities::decode_polyline_child(handle_val) {
@@ -6257,13 +6485,15 @@ impl CadBridge for OpenCadRustBridge {
                         poly_vertex_idx = Some(idx);
                     }
                 }
-            } else if let Some((owner, idx, is_seqend)) = insert_child_owner(handle_val) {
-                // An ATTRIB inside an INSERT is edited through its owner (see apply_elist_to_entity).
-                if is_seqend {
-                    return Ok(());
+            } else if maybe_insert_child {
+                if let Some((owner, idx, is_seqend)) = insert_child_owner(handle_val) {
+                    // An ATTRIB inside an INSERT is edited through its owner (see apply_elist_to_entity).
+                    if is_seqend {
+                        return Ok(());
+                    }
+                    handle = owner;
+                    attrib_idx = idx;
                 }
-                handle = owner;
-                attrib_idx = idx;
             }
         }
 
@@ -6763,7 +6993,7 @@ impl CadBridge for OpenCadRustBridge {
         let is_all_x = parsed_mode.primary == "X";
         let is_all_a = parsed_mode.primary == "A";
         let is_all = is_all_x || is_all_a;
-        let is_spatial = matches!(parsed_mode.primary.as_str(), "W" | "C" | "WP" | "CP" | "F")
+        let is_spatial = matches!(parsed_mode.primary.as_str(), "W" | "C" | "BOX" | "WP" | "CP" | "F")
             || (parsed_mode.primary.is_empty() && points.is_some_and(|pts| !pts.is_empty()));
         let is_interactive = (points.is_none() || points.unwrap().is_empty())
             && !is_prev
@@ -6923,6 +7153,8 @@ impl CadBridge for OpenCadRustBridge {
             let mut scanned = 0usize;
             let mut skipped_any = false;
             let mut seen: std::collections::HashSet<u64> = candidates.iter().map(|(h, _)| *h).collect();
+            let need_full_dxf =
+                early_filter.is_some() || points.is_some_and(|p| !p.is_empty());
             let _ = with_host(|host| {
                 let mut early_cache: std::collections::HashMap<(&str, &str, u64), bool> =
                     std::collections::HashMap::new();
@@ -6959,6 +7191,20 @@ impl CadBridge for OpenCadRustBridge {
                     if !seen.insert(ent.common().handle.value()) {
                         continue;
                     }
+                    if !need_full_dxf {
+                        let tab = layouts
+                            .place(ent.common().owner_handle.value())
+                            .map(|(_, name)| name)
+                            .unwrap_or("Model");
+                        candidates.push((
+                            ent.common().handle.value(),
+                            vec![
+                                (8, DxfValue::Str(ent.common().layer.clone())),
+                                (410, DxfValue::Str(tab.to_string())),
+                            ],
+                        ));
+                        continue;
+                    }
                     let mut elist = entity_list(ent, &layouts);
                     if let Some(apps) = app_list {
                         add_filter_xdata(&mut elist, host, ent, apps);
@@ -6989,26 +7235,39 @@ impl CadBridge for OpenCadRustBridge {
             Ok(DxfValue::Str(s)) if !s.trim().is_empty() => s,
             _ => "Model".to_string(),
         };
-        let filter_layout = is_all_a || is_spatial;
-        let exclude_frozen = is_all_a || is_spatial;
-        let exclude_off = is_spatial;
-        let hidden_layers: std::collections::HashSet<String> = if exclude_frozen || exclude_off {
+        let filter_layout = is_all_a || is_spatial || is_last || is_prev || is_implied;
+        let exclude_frozen = is_all_a || is_spatial || is_last || is_prev || is_implied;
+        let exclude_off = is_spatial || is_last || is_prev || is_implied;
+        let (hidden_layers, locked_layers): (
+            std::collections::HashSet<String>,
+            std::collections::HashSet<String>,
+        ) = if exclude_frozen || exclude_off || reject_locked {
             with_document(|doc| {
-                doc.layers
-                    .iter()
-                    .filter(|l| (exclude_frozen && l.is_frozen()) || (exclude_off && l.is_off()))
-                    .map(|l| l.name.to_ascii_uppercase())
-                    .collect()
+                let mut hidden = std::collections::HashSet::new();
+                let mut locked = std::collections::HashSet::new();
+                for l in doc.layers.iter() {
+                    if (exclude_frozen && l.is_frozen()) || (exclude_off && l.is_off()) {
+                        hidden.insert(l.name.to_ascii_uppercase());
+                    }
+                    if reject_locked && l.is_locked() {
+                        locked.insert(l.name.to_ascii_uppercase());
+                    }
+                }
+                (hidden, locked)
             })
             .unwrap_or_default()
         } else {
-            std::collections::HashSet::new()
+            (std::collections::HashSet::new(), std::collections::HashSet::new())
         };
 
+        let filter_valid = filter.is_none_or(lisp_cad::is_dxf_filter_valid);
         let mut matches = Vec::new();
         // The handles already in `matches`: a list search per candidate is quadratic on a large selection.
         let mut matched: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for (handle, elist) in candidates {
+            if !filter_valid {
+                break;
+            }
             if filter_layout {
                 let ent_tab = elist
                     .iter()
@@ -7022,7 +7281,7 @@ impl CadBridge for OpenCadRustBridge {
                     continue;
                 }
             }
-            if !hidden_layers.is_empty() {
+            if !hidden_layers.is_empty() || !locked_layers.is_empty() {
                 let layer_name = elist
                     .iter()
                     .find(|(c, _)| *c == 8)
@@ -7031,28 +7290,8 @@ impl CadBridge for OpenCadRustBridge {
                         _ => None,
                     })
                     .unwrap_or("0");
-                if hidden_layers.contains(&layer_name.to_ascii_uppercase()) {
-                    continue;
-                }
-            }
-            // 1. Locked layer check
-            if reject_locked {
-                let layer_name = elist
-                    .iter()
-                    .find(|(c, _)| *c == 8)
-                    .and_then(|(_, v)| match v {
-                        DxfValue::Str(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .unwrap_or("0");
-                let is_locked = if let Some(b) = active_interactive() {
-                    b.query_layer_locked(layer_name)
-                } else {
-                    with_host(|h| {
-                        h.document().layers.get(layer_name).map(|l| l.is_locked()).unwrap_or(false)
-                    }).unwrap_or(false)
-                };
-                if is_locked {
+                let upper = layer_name.to_ascii_uppercase();
+                if hidden_layers.contains(&upper) || locked_layers.contains(&upper) {
                     continue;
                 }
             }
@@ -7069,9 +7308,9 @@ impl CadBridge for OpenCadRustBridge {
                 }
             }
 
-            // 3. DXF Filter check
+            // 3. DXF Filter check (pre-validated once above)
             if let Some(filt) = filter {
-                if !lisp_cad::eval_dxf_filter(&elist, filt) {
+                if !lisp_cad::eval_dxf_filter_unchecked(&elist, filt) {
                     continue;
                 }
             }
@@ -7134,6 +7373,439 @@ impl CadBridge for OpenCadRustBridge {
         self.selection_sets.get(&ss_handle).map(|s| s.contains(&ename)).unwrap_or(false)
     }
 
+    fn get_point_ex(
+        &mut self,
+        base_pt: Option<[f64; 3]>,
+        prompt: &str,
+    ) -> Result<lisp_cad::bridge::GetInput<[f64; 3]>, String> {
+        let rb = base_pt.map(|from| RubberBandSpec::Line { from, color: None });
+        self.prompt_point_with_initget(prompt, rb)
+    }
+
+    fn get_corner_ex(
+        &mut self,
+        base_pt: [f64; 3],
+        prompt: &str,
+    ) -> Result<lisp_cad::bridge::GetInput<[f64; 3]>, String> {
+        let rb = Some(RubberBandSpec::Rectangle {
+            corner: base_pt,
+            color: None,
+        });
+        self.prompt_point_with_initget(prompt, rb)
+    }
+
+    fn get_dist_ex(
+        &mut self,
+        base_pt: Option<[f64; 3]>,
+        prompt: &str,
+    ) -> Result<lisp_cad::bridge::GetInput<f64>, String> {
+        use crate::interactive::PointOrTextResult;
+        use lisp_cad::bridge::GetInput;
+
+        self.flush_host_dirty_now();
+        let (bits, keywords) = self.init_get_state.take().unwrap_or((0, String::new()));
+        let kws = parse_initget_keywords(&keywords);
+        flush_lisp_output();
+        let p_init = if prompt.is_empty() {
+            if base_pt.is_some() {
+                "Specify second point: "
+            } else {
+                "Specify first point: "
+            }
+        } else {
+            prompt
+        };
+        let bridge = self.get_or_start_interactive(p_init, InteractionMode::PointWithText)?;
+
+        let p1 = if let Some(pt) = base_pt {
+            pt
+        } else {
+            let p1_prompt = if prompt.is_empty() {
+                "Specify first point: "
+            } else {
+                prompt
+            };
+            loop {
+                match bridge.get_point_or_text_with_rubber_band(Some(p1_prompt), None) {
+                    PointOrTextResult::Point(pt) => {
+                        self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt));
+                        break pt;
+                    }
+                    PointOrTextResult::Enter => {
+                        if bits & 1 != 0 {
+                            emit_interactive_output("Requires numeric distance, two points, or option keyword.");
+                            continue;
+                        }
+                        return Ok(GetInput::None);
+                    }
+                    PointOrTextResult::Text(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            if bits & 1 != 0 {
+                                emit_interactive_output("Requires numeric distance, two points, or option keyword.");
+                                continue;
+                            }
+                            return Ok(GetInput::None);
+                        }
+                        if let Some(kw) = match_initget_keyword(&kws, trimmed) {
+                            return Ok(GetInput::Keyword(kw));
+                        }
+                        if let Some(pt) = parse_coord_text(trimmed) {
+                            self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt));
+                            break pt;
+                        }
+                        if let Some(d) = parse_lisp_real(trimmed) {
+                            match validate_initget_f64(bits, d) {
+                                Ok(v) => return Ok(GetInput::Value(v)),
+                                Err(msg) => {
+                                    emit_interactive_output(msg);
+                                    continue;
+                                }
+                            }
+                        }
+                        if bits & 128 != 0 {
+                            return Ok(GetInput::Keyword(s));
+                        }
+                        emit_interactive_output("Requires numeric distance, two points, or option keyword.");
+                    }
+                    PointOrTextResult::Cancelled => {
+                        bridge.check_cancelled()?;
+                        return Ok(GetInput::None);
+                    }
+                }
+            }
+        };
+
+        let p2_prompt = if !prompt.is_empty() && base_pt.is_some() {
+            prompt
+        } else {
+            "Specify second point: "
+        };
+        let rb = RubberBandSpec::Line { from: p1, color: None };
+        loop {
+            match bridge.get_point_or_text_with_rubber_band(Some(p2_prompt), Some(rb.clone())) {
+                PointOrTextResult::Point(pt2) => {
+                    self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt2));
+                    let dx = pt2[0] - p1[0];
+                    let dy = pt2[1] - p1[1];
+                    let dz = if bits & 64 != 0 { 0.0 } else { pt2[2] - p1[2] };
+                    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                    match validate_initget_f64(bits, d) {
+                        Ok(v) => return Ok(GetInput::Value(v)),
+                        Err(msg) => {
+                            emit_interactive_output(msg);
+                            continue;
+                        }
+                    }
+                }
+                PointOrTextResult::Enter => {
+                    if bits & 1 != 0 {
+                        emit_interactive_output("Requires numeric distance, second point, or option keyword.");
+                        continue;
+                    }
+                    return Ok(GetInput::None);
+                }
+                PointOrTextResult::Text(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        if bits & 1 != 0 {
+                            emit_interactive_output("Requires numeric distance, second point, or option keyword.");
+                            continue;
+                        }
+                        return Ok(GetInput::None);
+                    }
+                    if let Some(kw) = match_initget_keyword(&kws, trimmed) {
+                        return Ok(GetInput::Keyword(kw));
+                    }
+                    if let Some(pt2) = parse_coord_text(trimmed) {
+                        self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt2));
+                        let dx = pt2[0] - p1[0];
+                        let dy = pt2[1] - p1[1];
+                        let dz = if bits & 64 != 0 { 0.0 } else { pt2[2] - p1[2] };
+                        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                        match validate_initget_f64(bits, d) {
+                            Ok(v) => return Ok(GetInput::Value(v)),
+                            Err(msg) => {
+                                emit_interactive_output(msg);
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(d) = parse_lisp_real(trimmed) {
+                        match validate_initget_f64(bits, d) {
+                            Ok(v) => return Ok(GetInput::Value(v)),
+                            Err(msg) => {
+                                emit_interactive_output(msg);
+                                continue;
+                            }
+                        }
+                    }
+                    if bits & 128 != 0 {
+                        return Ok(GetInput::Keyword(s));
+                    }
+                    emit_interactive_output("Requires numeric distance, second point, or option keyword.");
+                }
+                PointOrTextResult::Cancelled => {
+                    bridge.check_cancelled()?;
+                    return Ok(GetInput::None);
+                }
+            }
+        }
+    }
+
+    fn get_angle_ex(
+        &mut self,
+        base_pt: Option<[f64; 3]>,
+        prompt: &str,
+        orient: bool,
+    ) -> Result<lisp_cad::bridge::GetInput<f64>, String> {
+        use crate::interactive::PointOrTextResult;
+        use lisp_cad::bridge::GetInput;
+
+        self.flush_host_dirty_now();
+        let (bits, keywords) = self.init_get_state.take().unwrap_or((0, String::new()));
+        let kws = parse_initget_keywords(&keywords);
+        flush_lisp_output();
+
+        let aunits = match self.get_var("AUNITS") {
+            Ok(DxfValue::Int(n)) => n,
+            Ok(DxfValue::Real(r)) => r as i64,
+            _ => 0,
+        };
+        let angbase = match self.get_var("ANGBASE") {
+            Ok(DxfValue::Real(r)) if r.is_finite() => r,
+            Ok(DxfValue::Int(n)) => n as f64,
+            _ => 0.0,
+        };
+        let angdir = match self.get_var("ANGDIR") {
+            Ok(DxfValue::Int(n)) => n,
+            Ok(DxfValue::Real(r)) => r as i64,
+            _ => 0,
+        };
+        let adjust_point_angle = |raw: f64| -> f64 {
+            if orient {
+                raw.rem_euclid(std::f64::consts::TAU)
+            } else if angdir != 0 {
+                (angbase - raw).rem_euclid(std::f64::consts::TAU)
+            } else {
+                (raw - angbase).rem_euclid(std::f64::consts::TAU)
+            }
+        };
+        let adjust_typed_angle = |rad: f64| -> f64 {
+            if orient {
+                let world = if angdir != 0 { angbase - rad } else { angbase + rad };
+                world.rem_euclid(std::f64::consts::TAU)
+            } else {
+                rad
+            }
+        };
+
+        let p_init = if prompt.is_empty() {
+            if base_pt.is_some() {
+                "Specify second point: "
+            } else {
+                "Specify angle or first point: "
+            }
+        } else {
+            prompt
+        };
+        let bridge = self.get_or_start_interactive(p_init, InteractionMode::PointWithText)?;
+
+        let p1 = if let Some(pt) = base_pt {
+            pt
+        } else {
+            loop {
+                match bridge.get_point_or_text_with_rubber_band(Some(p_init), None) {
+                    PointOrTextResult::Point(pt) => {
+                        self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt));
+                        break pt;
+                    }
+                    PointOrTextResult::Enter => {
+                        if bits & 1 != 0 {
+                            emit_interactive_output("Requires valid numeric angle, two points, or option keyword.");
+                            continue;
+                        }
+                        return Ok(GetInput::None);
+                    }
+                    PointOrTextResult::Text(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            if bits & 1 != 0 {
+                                emit_interactive_output("Requires valid numeric angle, two points, or option keyword.");
+                                continue;
+                            }
+                            return Ok(GetInput::None);
+                        }
+                        if let Some(kw) = match_initget_keyword(&kws, trimmed) {
+                            return Ok(GetInput::Keyword(kw));
+                        }
+                        if let Some(pt) = parse_coord_text(trimmed) {
+                            self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt));
+                            break pt;
+                        }
+                        if let Some(rad) = parse_angle_input(trimmed, aunits) {
+                            let ang = adjust_typed_angle(rad);
+                            match validate_initget_f64(bits, ang) {
+                                Ok(v) => return Ok(GetInput::Value(v)),
+                                Err(msg) => {
+                                    emit_interactive_output(msg);
+                                    continue;
+                                }
+                            }
+                        }
+                        if bits & 128 != 0 {
+                            return Ok(GetInput::Keyword(s));
+                        }
+                        emit_interactive_output("Requires valid numeric angle, two points, or option keyword.");
+                    }
+                    PointOrTextResult::Cancelled => {
+                        bridge.check_cancelled()?;
+                        return Ok(GetInput::None);
+                    }
+                }
+            }
+        };
+
+        let p2_prompt = if !prompt.is_empty() && base_pt.is_some() {
+            prompt
+        } else {
+            "Specify second point: "
+        };
+        let rb = RubberBandSpec::Line { from: p1, color: None };
+        loop {
+            match bridge.get_point_or_text_with_rubber_band(Some(p2_prompt), Some(rb.clone())) {
+                PointOrTextResult::Point(pt2) => {
+                    self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt2));
+                    let raw = (pt2[1] - p1[1]).atan2(pt2[0] - p1[0]);
+                    let ang = adjust_point_angle(raw);
+                    match validate_initget_f64(bits, ang) {
+                        Ok(v) => return Ok(GetInput::Value(v)),
+                        Err(msg) => {
+                            emit_interactive_output(msg);
+                            continue;
+                        }
+                    }
+                }
+                PointOrTextResult::Enter => {
+                    if bits & 1 != 0 {
+                        emit_interactive_output("Requires valid numeric angle, second point, or option keyword.");
+                        continue;
+                    }
+                    return Ok(GetInput::None);
+                }
+                PointOrTextResult::Text(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        if bits & 1 != 0 {
+                            emit_interactive_output("Requires valid numeric angle, second point, or option keyword.");
+                            continue;
+                        }
+                        return Ok(GetInput::None);
+                    }
+                    if let Some(kw) = match_initget_keyword(&kws, trimmed) {
+                        return Ok(GetInput::Keyword(kw));
+                    }
+                    if let Some(pt2) = parse_coord_text(trimmed) {
+                        self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt2));
+                        let raw = (pt2[1] - p1[1]).atan2(pt2[0] - p1[0]);
+                        let ang = adjust_point_angle(raw);
+                        match validate_initget_f64(bits, ang) {
+                            Ok(v) => return Ok(GetInput::Value(v)),
+                            Err(msg) => {
+                                emit_interactive_output(msg);
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(rad) = parse_angle_input(trimmed, aunits) {
+                        let ang = adjust_typed_angle(rad);
+                        match validate_initget_f64(bits, ang) {
+                            Ok(v) => return Ok(GetInput::Value(v)),
+                            Err(msg) => {
+                                emit_interactive_output(msg);
+                                continue;
+                            }
+                        }
+                    }
+                    if bits & 128 != 0 {
+                        return Ok(GetInput::Keyword(s));
+                    }
+                    emit_interactive_output("Requires valid numeric angle, second point, or option keyword.");
+                }
+                PointOrTextResult::Cancelled => {
+                    bridge.check_cancelled()?;
+                    return Ok(GetInput::None);
+                }
+            }
+        }
+    }
+
+    fn get_int_ex(&mut self, prompt: &str) -> Result<lisp_cad::bridge::GetInput<i64>, String> {
+        use lisp_cad::bridge::GetInput;
+        self.flush_host_dirty_now();
+        let (bits, keywords) = self.init_get_state.take().unwrap_or((0, String::new()));
+        let kws = parse_initget_keywords(&keywords);
+        let mode = if !kws.is_empty() || (bits & 128 != 0) {
+            crate::interactive::InteractionMode::Text { free_text: false }
+        } else {
+            crate::interactive::InteractionMode::Number(ocs_plugin_api::host::NumberKind::Integer)
+        };
+        loop {
+            let Some(text) = prompt_command_line_text(prompt, "Enter integer:", mode)? else {
+                return Ok(GetInput::None);
+            };
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if let Some(kw) = match_initget_keyword(&kws, trimmed) {
+                    return Ok(GetInput::Keyword(kw));
+                }
+            }
+            match check_initget_int(bits, &text) {
+                Ok(Some(v)) => return Ok(GetInput::Value(v)),
+                Ok(None) => return Ok(GetInput::None),
+                Err(msg) => {
+                    if !trimmed.is_empty() && (bits & 128 != 0) {
+                        return Ok(GetInput::Keyword(text));
+                    }
+                    emit_interactive_output(msg);
+                }
+            }
+        }
+    }
+
+    fn get_real_ex(&mut self, prompt: &str) -> Result<lisp_cad::bridge::GetInput<f64>, String> {
+        use lisp_cad::bridge::GetInput;
+        self.flush_host_dirty_now();
+        let (bits, keywords) = self.init_get_state.take().unwrap_or((0, String::new()));
+        let kws = parse_initget_keywords(&keywords);
+        let mode = if !kws.is_empty() || (bits & 128 != 0) {
+            crate::interactive::InteractionMode::Text { free_text: false }
+        } else {
+            crate::interactive::InteractionMode::Number(ocs_plugin_api::host::NumberKind::Real)
+        };
+        loop {
+            let Some(text) = prompt_command_line_text(prompt, "Enter number:", mode)? else {
+                return Ok(GetInput::None);
+            };
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if let Some(kw) = match_initget_keyword(&kws, trimmed) {
+                    return Ok(GetInput::Keyword(kw));
+                }
+            }
+            match check_initget_real(bits, &text) {
+                Ok(Some(v)) => return Ok(GetInput::Value(v)),
+                Ok(None) => return Ok(GetInput::None),
+                Err(msg) => {
+                    if !trimmed.is_empty() && (bits & 128 != 0) {
+                        return Ok(GetInput::Keyword(text));
+                    }
+                    emit_interactive_output(msg);
+                }
+            }
+        }
+    }
+
     fn get_point(&mut self, base_pt: Option<[f64; 3]>, prompt: &str) -> Result<Option<[f64; 3]>, String> {
         self.flush_host_dirty_now();
         self.init_get_state = None;
@@ -7168,7 +7840,7 @@ impl CadBridge for OpenCadRustBridge {
 
     fn get_dist(&mut self, base_pt: Option<[f64; 3]>, prompt: &str) -> Result<Option<f64>, String> {
         self.flush_host_dirty_now();
-        self.init_get_state = None;
+        let (bits, _) = self.init_get_state.take().unwrap_or((0, String::new()));
         flush_lisp_output();
         let bridge = if let Some(b) = active_interactive() {
             b
@@ -7190,46 +7862,50 @@ impl CadBridge for OpenCadRustBridge {
             b
         };
 
-        let p1 = if let Some(pt) = base_pt {
-            pt
-        } else {
-            let p1_prompt = if prompt.is_empty() {
-                "Specify first point: "
-            } else {
-                prompt
-            };
-            bridge.coordinator.set_prompt(p1_prompt.to_string());
-            match bridge.get_point_with_rubber_band(Some(p1_prompt), None) {
-                Some(pt) => pt,
-                None => {
-                    bridge.check_cancelled()?;
-                    return Ok(None);
+        // Each step takes a point, typed coordinates, or a typed distance,
+        // which is the answer; Enter answers nil unless `initget` bit 1.
+        let last = self.sysvars.get("LASTPOINT").and_then(|v| match v {
+            DxfValue::Point(p) => Some(*p),
+            _ => None,
+        });
+        let step = |step_prompt: &str, from: Option<[f64; 3]>| -> Result<Result<[f64; 3], Option<f64>>, String> {
+            loop {
+                let rb = from.map(|from| RubberBandSpec::Line { from, color: None });
+                let got = bridge.get_point_or_text(step_prompt, rb);
+                bridge.check_cancelled()?;
+                let text = match got {
+                    Some(crate::interactive::PointOrText::Point(pt)) => return Ok(Ok(pt)),
+                    Some(crate::interactive::PointOrText::Text(text)) => text,
+                    None => return Ok(Err(None)),
+                };
+                if let Some(pt) = parse_lisp_real(&text).is_none().then(|| parse_point_token(&text, from.or(last))).flatten() {
+                    return Ok(Ok(pt));
+                }
+                match check_initget_real(bits, &text) {
+                    Ok(d) => return Ok(Err(d)),
+                    Err(msg) => emit_interactive_output(msg),
                 }
             }
         };
 
-        let p2_prompt = if !prompt.is_empty() {
-            prompt
-        } else {
-            "Specify second point: "
-        };
-        bridge.coordinator.set_prompt(p2_prompt.to_string());
-        let rb = RubberBandSpec::Line { from: p1, color: None };
-        let res2 = bridge.get_point_with_rubber_band(Some(p2_prompt), Some(rb));
-        bridge.check_cancelled()?;
-
-        let dist_opt = match res2 {
-            Some(pt2) => {
-                self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt2));
-                let dx = pt2[0] - p1[0];
-                let dy = pt2[1] - p1[1];
-                let dz = pt2[2] - p1[2];
-                Some((dx * dx + dy * dy + dz * dz).sqrt())
+        let p1 = match base_pt {
+            Some(pt) => pt,
+            None => {
+                let p1_prompt = if prompt.is_empty() { "Specify first point: " } else { prompt };
+                match step(p1_prompt, None)? {
+                    Ok(pt) => pt,
+                    Err(answer) => return Ok(answer),
+                }
             }
-            None => None,
         };
-
-        Ok(dist_opt)
+        let p2_prompt = if prompt.is_empty() { "Specify second point: " } else { prompt };
+        let pt2 = match step(p2_prompt, Some(p1))? {
+            Ok(pt) => pt,
+            Err(answer) => return Ok(answer),
+        };
+        self.sysvars.insert("LASTPOINT".into(), DxfValue::Point(pt2));
+        let (dx, dy, dz) = (pt2[0] - p1[0], pt2[1] - p1[1], pt2[2] - p1[2]);
+        Ok(Some((dx * dx + dy * dy + dz * dz).sqrt()))
     }
 
     fn get_string(&mut self, has_spaces: bool, prompt: &str) -> Result<Option<String>, String> {
@@ -7734,6 +8410,193 @@ impl CadBridge for OpenCadRustBridge {
         }
     }
 
+    fn nent_sel(
+        &mut self,
+        prompt: Option<&str>,
+        pt: Option<[f64; 3]>,
+    ) -> Result<Option<lisp_cad::bridge::NentSelResult>, String> {
+        use lisp_cad::bridge::NentSelResult;
+
+        if let Some(pick_pt) = pt {
+            self.flush_host_writes_now();
+            const PICK_TOL: f64 = 2.0;
+            let active_tab = match self.get_var("CTAB") {
+                Ok(DxfValue::Str(s)) if !s.trim().is_empty() => s,
+                _ => "Model".to_string(),
+            };
+            let best = with_document(|doc| {
+                let layouts = entity_header::Layouts::of(doc);
+                let hidden_layers: std::collections::HashSet<String> = doc
+                    .layers
+                    .iter()
+                    .filter(|l| l.is_frozen() || l.is_off())
+                    .map(|l| l.name.to_ascii_uppercase())
+                    .collect();
+                let mut best: Option<(f64, NentSelResult)> = None;
+                for ent in canvas_entities(doc) {
+                    if !hidden_layers.is_empty()
+                        && hidden_layers.contains(&ent.common().layer.to_ascii_uppercase())
+                    {
+                        continue;
+                    }
+                    let sg = entity_header::space_groups(ent, &layouts);
+                    let ent_tab = sg
+                        .iter()
+                        .find(|(c, _)| *c == 410)
+                        .and_then(|(_, v)| match v {
+                            DxfValue::Str(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("Model");
+                    if !ent_tab.eq_ignore_ascii_case(&active_tab) {
+                        continue;
+                    }
+                    let h = ent.common().handle.value();
+                    if let EntityType::Insert(ins) = ent {
+                        if let Some((d, res)) = hit_test_insert(doc, h, ins, pick_pt, mat4_identity(), &[], 0) {
+                            if d <= PICK_TOL && d < best.as_ref().map_or(f64::INFINITY, |(bd, _)| *bd) {
+                                best = Some((d, res));
+                            }
+                        }
+                    } else {
+                        let d = crate::interactive::distance_to_entity(ent, pick_pt);
+                        if d <= PICK_TOL && d < best.as_ref().map_or(f64::INFINITY, |(bd, _)| *bd) {
+                            best = Some((
+                                d,
+                                NentSelResult {
+                                    handle: h,
+                                    pick_pt,
+                                    matrix: None,
+                                    containers: Vec::new(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                best.map(|(_, res)| res)
+            })
+            .ok()
+            .flatten();
+            return Ok(best);
+        }
+
+        let Some((handle, pick_pt)) = self.ent_sel(prompt)? else {
+            return Ok(None);
+        };
+        let nested = with_document(|doc| {
+            let Some(EntityType::Insert(ins)) = doc.get_entity(Handle::new(handle)) else {
+                return None;
+            };
+            hit_test_insert(doc, handle, ins, pick_pt, mat4_identity(), &[], 0).map(|(_, res)| res)
+        })
+        .ok()
+        .flatten();
+        Ok(Some(nested.unwrap_or(NentSelResult {
+            handle,
+            pick_pt,
+            matrix: None,
+            containers: Vec::new(),
+        })))
+    }
+
+    fn osnap_fast(
+        &self,
+        query_pt: [f64; 3],
+        mode_str: &str,
+    ) -> Option<Result<Option<[f64; 3]>, String>> {
+        self.flush_host_writes_now();
+        let max_dist_sq: Option<f64> = {
+            let aperture = match self.get_var("APERTURE") {
+                Ok(DxfValue::Real(r)) if r > 0.0 => r,
+                Ok(DxfValue::Int(n)) if n > 0 => n as f64,
+                _ => 10.0,
+            };
+            let viewsize = match self.get_var("VIEWSIZE") {
+                Ok(DxfValue::Real(r)) if r > 0.0 => r,
+                Ok(DxfValue::Int(n)) if n > 0 => n as f64,
+                _ => 0.0,
+            };
+            let screen_h = match self.get_var("SCREENSIZE") {
+                Ok(DxfValue::Point(p)) if p[1] > 0.0 => p[1],
+                _ => 0.0,
+            };
+            if viewsize > 0.0 && screen_h > 0.0 {
+                let d = aperture * (viewsize / screen_h);
+                Some(d * d)
+            } else {
+                None
+            }
+        };
+
+        let mut scanner = match lisp_cad::OsnapScanner::new(query_pt, mode_str, max_dist_sq) {
+            Ok(s) => s,
+            Err(early) => return Some(Ok(early)),
+        };
+
+        let active_tab = match self.get_var("CTAB") {
+            Ok(DxfValue::Str(s)) if !s.trim().is_empty() => s,
+            _ => "Model".to_string(),
+        };
+        let cull_box = if scanner.can_box_cull() {
+            scanner.max_dist().map(|r| {
+                (
+                    [query_pt[0] - r, query_pt[1] - r],
+                    [query_pt[0] + r, query_pt[1] + r],
+                )
+            })
+        } else {
+            None
+        };
+
+        let _ = with_document(|doc| {
+            let layouts = entity_header::Layouts::of(doc);
+            let hidden_layers: std::collections::HashSet<String> = doc
+                .layers
+                .iter()
+                .filter(|l| l.is_frozen() || l.is_off())
+                .map(|l| l.name.to_ascii_uppercase())
+                .collect();
+            let mut seen_pending: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            let mut visit_ent = |ent: &EntityType| {
+                if !hidden_layers.is_empty()
+                    && hidden_layers.contains(&ent.common().layer.to_ascii_uppercase())
+                {
+                    return;
+                }
+                let ent_tab = layouts
+                    .place(ent.common().owner_handle.value())
+                    .map(|(_, name)| name)
+                    .unwrap_or("Model");
+                if !ent_tab.eq_ignore_ascii_case(&active_tab) {
+                    return;
+                }
+                if let (Some(cull), Some(eb)) = (cull_box, exact_box(ent)) {
+                    if !boxes_meet(cull, eb) {
+                        return;
+                    }
+                }
+                let elist = entity_list(ent, &layouts);
+                scanner.visit_records(&elist);
+            };
+            if let Some(bridge) = active_interactive() {
+                if let Ok(list) = bridge.coordinator.pending_entities.lock() {
+                    for ent in list.iter() {
+                        seen_pending.insert(ent.common().handle.value());
+                        visit_ent(ent);
+                    }
+                }
+            }
+            for ent in canvas_entities(doc) {
+                if !seen_pending.is_empty() && seen_pending.contains(&ent.common().handle.value()) {
+                    continue;
+                }
+                visit_ent(ent);
+            }
+        });
+
+        Some(Ok(scanner.finish()))
+    }
+
     fn tbl_search(&self, table: &str, symbol: &str) -> Option<Vec<(i16, DxfValue)>> {
         self.flush_host_writes_now();
         if table.eq_ignore_ascii_case("BLOCK") && is_layout_block(symbol) {
@@ -8073,6 +8936,9 @@ impl CadBridge for OpenCadRustBridge {
     }
 
     fn append_to_group(&mut self, name: &str, handles: &[u64]) -> Result<(), String> {
+        // Objects made at an input are not in the drawing until the routine
+        // gives it back (#5215).
+        self.leave_input();
         self.flush_host_writes_now();
         let members = handles.iter().map(|h| ocs_plugin_api::host::Handle::new(*h)).collect();
         table_op(ocs_plugin_api::host::TableOperation::GroupAppend { name: name.to_owned(), members })
@@ -8159,7 +9025,10 @@ impl CadBridge for OpenCadRustBridge {
         ext: &str,
         flags: i32,
     ) -> Result<Option<String>, String> {
-        #[cfg(all(feature = "ide-gui", not(test)))]
+        // The plugin library is built without the IDE's GUI feature, so the
+        // dialog must not depend on it, or `getfiled` is nil in every routine
+        // (#5223).
+        #[cfg(not(test))]
         {
             if active_interactive().is_some() || crate::context::get_worker_tx().is_some() {
                 let mut dlg = rfd::FileDialog::new();
@@ -8283,6 +9152,35 @@ impl CadBridge for OpenCadRustBridge {
         key: &str,
         new_obj: u64,
     ) -> Result<Option<u64>, String> {
+        // A group (one `entmakex` made) put in the group dictionary takes
+        // the key as its name (#5221).
+        self.flush_host_writes_now();
+        let group = with_document(|doc| {
+            let name = match doc.objects.get(&ocs_plugin_api::host::Handle::new(new_obj)) {
+                Some(ocs_plugin_api::host::document::objects::ObjectType::Group(group)) => {
+                    Some(group.name.clone())
+                }
+                _ => None,
+            };
+            (doc.header.acad_group_dict_handle.value() == dict_handle)
+                .then_some(name)
+                .flatten()
+        })
+        .ok()
+        .flatten();
+        if let Some(current) = group {
+            if current.eq_ignore_ascii_case(key) {
+                return Ok(Some(new_obj));
+            }
+            if self.group_names().iter().any(|name| name.eq_ignore_ascii_case(key)) {
+                return Ok(None);
+            }
+            table_op(ocs_plugin_api::host::TableOperation::GroupRename {
+                name: current,
+                new_name: key.to_owned(),
+            })?;
+            return Ok(Some(new_obj));
+        }
         if dict_handle != lisp_cad::activex::DICT_ROOT_HANDLE
             && !self.dictionaries.contains_key(&dict_handle)
         {
@@ -9742,6 +10640,7 @@ fn quick_type_name(ent: &EntityType) -> Option<&'static str> {
         EntityType::Polyline2D(_) | EntityType::Polyline3D(_) => "POLYLINE",
         EntityType::Wipeout(_) => "WIPEOUT",
         EntityType::MultiLeader(_) => "MULTILEADER",
+        EntityType::Viewport(_) => "VIEWPORT",
         _ => return None,
     })
 }
@@ -10104,6 +11003,10 @@ fn entity_to_dxf(ent: &EntityType) -> Vec<(i16, DxfValue)> {
             list.insert(0, (0, DxfValue::Str("POLYLINE".into())));
             dxf_entities::poly3d_push_groups(e, &mut list);
         }
+        EntityType::Viewport(e) => {
+            list.insert(0, (0, DxfValue::Str("VIEWPORT".into())));
+            dxf_entities::viewport_push_groups(e, &mut list);
+        }
         EntityType::BlockEnd(_) => {
             list.insert(0, (0, DxfValue::Str("ENDBLK".into())));
         }
@@ -10203,7 +11106,89 @@ pub fn eval_lisp_expr(expr: &str, host: &mut dyn HostApi) -> bool {
         }),
     };
     let _ = get_task_tx().send(task);
+    drive_eval(worker_rx, rx, host)
+}
 
+/// The channels a dispatch drives a routine through: `Command` for a `c:`
+/// command, `Eval` for an expression with its result.
+enum RoutineDriver {
+    Command(std::sync::mpsc::Receiver<WorkerMsg>),
+    Eval(
+        std::sync::mpsc::Receiver<WorkerMsg>,
+        std::sync::mpsc::Receiver<Result<Option<String>, String>>,
+    ),
+}
+
+/// The driver of the routine that went on to an input of its own: kept so the
+/// routine can come back to a dispatch when it runs a command (#5215).
+static INPUT_DRIVER: Mutex<Option<RoutineDriver>> = Mutex::new(None);
+
+/// Routines waiting for `LSPRESUME <ticket>`: the driver to go on with, and
+/// what wakes the routine.
+static WAITING_ROUTINES: Mutex<Vec<(u64, RoutineDriver, std::sync::mpsc::Sender<()>)>> =
+    Mutex::new(Vec::new());
+
+/// Internal command a routine waiting on the host is driven on with.
+pub const RESUME_COMMAND: &str = "LSPRESUME";
+
+/// Drive a routine through `driver` until it ends, starts an input, or waits.
+fn drive_routine(driver: RoutineDriver, host: &mut dyn HostApi) -> bool {
+    match driver {
+        RoutineDriver::Command(worker_rx) => drive_command(worker_rx, host),
+        RoutineDriver::Eval(worker_rx, rx) => drive_eval(worker_rx, rx, host),
+    }
+}
+
+/// A routine waits for `ticket`: keep `driver` for it.
+fn park_driver(ticket: u64, driver: RoutineDriver) {
+    let mut waiting = WAITING_ROUTINES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = waiting.iter_mut().find(|(t, _, _)| *t == ticket) {
+        slot.1 = driver;
+    }
+}
+
+/// `LSPRESUME <ticket>`: wake the routine and drive it on with `host`.
+pub fn resume_routine(ticket: u64, host: &mut dyn HostApi) -> bool {
+    let entry = {
+        let mut waiting = WAITING_ROUTINES.lock().unwrap_or_else(|e| e.into_inner());
+        waiting
+            .iter()
+            .position(|(t, _, _)| *t == ticket)
+            .map(|i| waiting.remove(i))
+    };
+    let Some((_, driver, wake)) = entry else {
+        return true;
+    };
+    if let Some(sender) = host.plugin_request_sender().map(Arc::from) {
+        crate::context::set_global_sender(Some(sender));
+    }
+    let _ = wake.send(());
+    drive_routine(driver, host)
+}
+
+/// On the worker: wait until `LSPRESUME <ticket>` wakes the routine. The
+/// dispatch loop files the driver it goes on with when it reads
+/// `WorkerMsg::Suspended`.
+fn wait_for_resume(ticket: u64) {
+    let (wake, woken) = std::sync::mpsc::channel();
+    // A placeholder until the dispatch loop files its own channels.
+    let driver = RoutineDriver::Command(std::sync::mpsc::channel().1);
+    WAITING_ROUTINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((ticket, driver, wake));
+    if let Some(tx) = crate::context::get_worker_tx() {
+        let _ = tx.send(WorkerMsg::Suspended(ticket));
+    }
+    // ponytail: waits as long as the user does; a drawing closed meanwhile leaves the worker here.
+    let _ = woken.recv();
+}
+
+fn drive_eval(
+    worker_rx: std::sync::mpsc::Receiver<WorkerMsg>,
+    rx: std::sync::mpsc::Receiver<Result<Option<String>, String>>,
+    host: &mut dyn HostApi,
+) -> bool {
     let mut keepalive = KeepaliveThrottle::new();
     loop {
         // Block on the worker channel (wakes at once on a host call) instead of polling with sleeps:
@@ -10216,6 +11201,12 @@ pub fn eval_lisp_expr(expr: &str, host: &mut dyn HostApi) -> bool {
             }
             Ok(WorkerMsg::InteractiveStarted(cmd)) => {
                 host.start_interactive(cmd);
+                *INPUT_DRIVER.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(RoutineDriver::Eval(worker_rx, rx));
+                return true;
+            }
+            Ok(WorkerMsg::Suspended(ticket)) => {
+                park_driver(ticket, RoutineDriver::Eval(worker_rx, rx));
                 return true;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -10619,6 +11610,266 @@ fn check_initget_number<T: Copy>(
     Ok(Some(v))
 }
 
+/// Validate a parsed `f64` against `initget` bits 2 (NoZero) and 4 (NoNegative).
+pub(crate) fn validate_initget_f64(bits: i32, v: f64) -> Result<f64, &'static str> {
+    let zero = v == 0.0;
+    let neg = v < 0.0;
+    if (bits & 2 != 0) && (bits & 4 != 0) && (zero || neg) {
+        return Err("Value must be positive and nonzero.");
+    }
+    if (bits & 2 != 0) && zero {
+        return Err("Value must be nonzero.");
+    }
+    if (bits & 4 != 0) && neg {
+        return Err("Value must be nonnegative.");
+    }
+    Ok(v)
+}
+
+/// Parse a coordinate tuple like `10,20` or `10,20,5` from typed text.
+pub(crate) fn parse_coord_text(text: &str) -> Option<[f64; 3]> {
+    let parts: Vec<&str> = text.trim().split(',').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let x = parse_lisp_real(parts[0])?;
+    let y = parse_lisp_real(parts[1])?;
+    let z = if parts.len() == 3 {
+        parse_lisp_real(parts[2])?
+    } else {
+        0.0
+    };
+    Some([x, y, z])
+}
+
+/// Parse a typed angle string into radians according to `AUNITS`
+/// (0 = decimal degrees, 1 = DMS, 2 = grads, 3 = radians, 4 = surveyor).
+pub(crate) fn parse_angle_input(text: &str, aunits: i64) -> Option<f64> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // Explicit unit suffixes override AUNITS (e.g. `1.5r`, `100g`, `45d30'15"`)
+    if let Some(num) = t.strip_suffix(['r', 'R']) {
+        return parse_lisp_real(num);
+    }
+    if let Some(num) = t.strip_suffix(['g', 'G']) {
+        return parse_lisp_real(num).map(|g| g * std::f64::consts::PI / 200.0);
+    }
+    if t.contains(['d', 'D']) {
+        let lower = t.to_ascii_lowercase();
+        let (deg_s, rest) = lower.split_once('d')?;
+        let deg = parse_lisp_real(deg_s)?;
+        let sign = if deg < 0.0 { -1.0 } else { 1.0 };
+        let (min, sec) = if let Some((m_s, s_rest)) = rest.split_once('\'') {
+            let m = if m_s.is_empty() { 0.0 } else { parse_lisp_real(m_s)? };
+            let s_clean = s_rest.trim_end_matches('"');
+            let s = if s_clean.is_empty() { 0.0 } else { parse_lisp_real(s_clean)? };
+            (m, s)
+        } else {
+            (0.0, 0.0)
+        };
+        return Some((deg.abs() + min / 60.0 + sec / 3600.0) * sign * std::f64::consts::PI / 180.0);
+    }
+    let v = parse_lisp_real(t)?;
+    match aunits {
+        2 => Some(v * std::f64::consts::PI / 200.0), // grads
+        3 => Some(v),                                 // radians
+        _ => Some(v.to_radians()),                    // degrees (default)
+    }
+}
+
+fn mat4_identity() -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = a[i][0] * b[0][j]
+                + a[i][1] * b[1][j]
+                + a[i][2] * b[2][j]
+                + a[i][3] * b[3][j];
+        }
+    }
+    out
+}
+
+fn mat4_transform_pt(m: [[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+    ]
+}
+
+/// Invert a 3D affine 4×4 matrix (`[R t; 0 1]`). Returns `None` if singular.
+fn mat4_invert_affine(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let a = m[0][0]; let b = m[0][1]; let c = m[0][2];
+    let d = m[1][0]; let e = m[1][1]; let f = m[1][2];
+    let g = m[2][0]; let h = m[2][1]; let i = m[2][2];
+
+    let c00 = e * i - f * h;
+    let c01 = -(d * i - f * g);
+    let c02 = d * h - e * g;
+    let c10 = -(b * i - c * h);
+    let c11 = a * i - c * g;
+    let c12 = -(a * h - b * g);
+    let c20 = b * f - c * e;
+    let c21 = -(a * f - c * d);
+    let c22 = a * e - b * d;
+
+    let det = a * c00 + b * c01 + c * c02;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let r = [
+        [c00 * inv_det, c10 * inv_det, c20 * inv_det],
+        [c01 * inv_det, c11 * inv_det, c21 * inv_det],
+        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
+    ];
+    let tx = m[0][3];
+    let ty = m[1][3];
+    let tz = m[2][3];
+    Some([
+        [r[0][0], r[0][1], r[0][2], -(r[0][0] * tx + r[0][1] * ty + r[0][2] * tz)],
+        [r[1][0], r[1][1], r[1][2], -(r[1][0] * tx + r[1][1] * ty + r[1][2] * tz)],
+        [r[2][0], r[2][1], r[2][2], -(r[2][0] * tx + r[2][1] * ty + r[2][2] * tz)],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+}
+
+fn insert_transform_matrix(
+    ins: &ocs_plugin_api::host::codec::entities::Insert,
+    base_pt: [f64; 3],
+) -> [[f64; 4]; 4] {
+    let c = ins.rotation.cos();
+    let s = ins.rotation.sin();
+    let sx = ins.x_scale();
+    let sy = ins.y_scale();
+    let sz = ins.z_scale();
+    let r00 = c * sx;
+    let r01 = -s * sy;
+    let r10 = s * sx;
+    let r11 = c * sy;
+    let tx = ins.insert_point.x - (r00 * base_pt[0] + r01 * base_pt[1]);
+    let ty = ins.insert_point.y - (r10 * base_pt[0] + r11 * base_pt[1]);
+    let tz = ins.insert_point.z - sz * base_pt[2];
+    [
+        [r00, r01, 0.0, tx],
+        [r10, r11, 0.0, ty],
+        [0.0, 0.0, sz, tz],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn hit_test_insert(
+    doc: &ocs_plugin_api::host::Document,
+    ins_handle: u64,
+    ins: &ocs_plugin_api::host::codec::entities::Insert,
+    pick_pt: [f64; 3],
+    parent_mat: [[f64; 4]; 4],
+    outer_containers: &[u64],
+    depth: usize,
+) -> Option<(f64, lisp_cad::bridge::NentSelResult)> {
+    use lisp_cad::bridge::NentSelResult;
+
+    if depth >= 16 {
+        return None;
+    }
+
+    let mut best: Option<(f64, NentSelResult)> = None;
+
+    // 1. Check ATTRIBs attached directly to this INSERT (at top level, return 2-element result).
+    if depth == 0 && !ins.attributes.is_empty() {
+        for attr in &ins.attributes {
+            let h = attr.common.handle.value();
+            if h == 0 {
+                continue;
+            }
+            let d = ((pick_pt[0] - attr.insertion_point.x).powi(2)
+                + (pick_pt[1] - attr.insertion_point.y).powi(2))
+            .sqrt();
+            if d < best.as_ref().map_or(f64::INFINITY, |(bd, _)| *bd) {
+                best = Some((
+                    d,
+                    NentSelResult {
+                        handle: h,
+                        pick_pt,
+                        matrix: None,
+                        containers: Vec::new(),
+                    },
+                ));
+            }
+        }
+    }
+
+    // 2. Inspect block-definition members transformed by this INSERT.
+    let Some(block_rec) = doc.block_records.get(&ins.block_name) else {
+        return best;
+    };
+    let bp = block_objects::base_point(doc, block_rec);
+    let base_pt = [bp.x, bp.y, bp.z];
+    let local_mat = insert_transform_matrix(ins, base_pt);
+    let world_mat = mat4_mul(parent_mat, local_mat);
+    let Some(inv_mat) = mat4_invert_affine(world_mat) else {
+        return best;
+    };
+    let local_pick = mat4_transform_pt(inv_mat, pick_pt);
+    let scale_x = (world_mat[0][0].hypot(world_mat[1][0])).max(1e-9);
+    let scale_y = (world_mat[0][1].hypot(world_mat[1][1])).max(1e-9);
+    let avg_scale = 0.5 * (scale_x + scale_y);
+
+    // Containers list is innermost-first per standard CAD LISP.
+    let mut containers = Vec::with_capacity(outer_containers.len() + 1);
+    containers.push(ins_handle);
+    containers.extend_from_slice(outer_containers);
+
+    for member_h in block_objects::members(doc, block_rec) {
+        let Some(member) = doc.get_entity(Handle::new(member_h)) else {
+            continue;
+        };
+        if let EntityType::Insert(nested_ins) = member {
+            if let Some((d, res)) = hit_test_insert(
+                doc,
+                member_h,
+                nested_ins,
+                pick_pt,
+                world_mat,
+                &containers,
+                depth + 1,
+            ) {
+                if d < best.as_ref().map_or(f64::INFINITY, |(bd, _)| *bd) {
+                    best = Some((d, res));
+                }
+            }
+        } else {
+            let local_d = crate::interactive::distance_to_entity(member, local_pick);
+            let world_d = local_d * avg_scale;
+            if world_d < best.as_ref().map_or(f64::INFINITY, |(bd, _)| *bd) {
+                best = Some((
+                    world_d,
+                    NentSelResult {
+                        handle: member_h,
+                        pick_pt,
+                        matrix: Some(world_mat),
+                        containers: containers.clone(),
+                    },
+                ));
+            }
+        }
+    }
+
+    best
+}
+
 /// Validate `getint` text against `initget` bits (1 = NoNull, 2 = NoZero, 4 = NoNegative).
 pub(crate) fn check_initget_int(bits: i32, text: &str) -> Result<Option<i64>, &'static str> {
     check_initget_number(bits, text, parse_lisp_int, |v| v == 0, |v| v < 0, "Requires an integer value.")
@@ -10857,28 +12108,12 @@ pub fn load_lisp_file_headless(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Decode `.lsp` bytes: UTF-8 (stripping an optional UTF-8 BOM) when valid, otherwise Windows-1252 (ANSI files from Notepad and similar editors).
+/// Decode `.lsp` bytes: UTF-8 (stripping an optional UTF-8 BOM) when valid, otherwise the system's ANSI code page (files saved as "ANSI" by Notepad and similar editors).
 pub(crate) fn decode_lsp_bytes(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string();
-    }
-    // 0x80..=0x9F in Windows-1252; the five undefined slots map to the C1 control of the same value.
-    const CP1252_HIGH: [char; 32] = [
-        '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}', '\u{017D}', '\u{8F}',
-        '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{017E}', '\u{0178}',
-    ];
-    bytes
-        .iter()
-        .map(|&b| match b {
-            0x80..=0x9F => CP1252_HIGH[(b - 0x80) as usize],
-            _ => b as char,
-        })
-        .collect()
+    lisp_core::builtins::io::decode_lsp_bytes(bytes)
 }
 
-/// Read a `.lsp` file as text, falling back to Windows-1252 when it is not valid UTF-8.
+/// Read a `.lsp` file as text, falling back to the system's ANSI code page when it is not valid UTF-8.
 pub(crate) fn read_lsp_text(path: &Path) -> std::io::Result<String> {
     std::fs::read(path).map(|b| decode_lsp_bytes(&b))
 }
@@ -11089,7 +12324,11 @@ pub fn execute_lisp_command(cmd_name: &str, _args: &[String], host: &mut dyn Hos
         }),
     };
     let _ = get_task_tx().send(task);
+    drop(done_rx);
+    drive_command(worker_rx, host)
+}
 
+fn drive_command(worker_rx: std::sync::mpsc::Receiver<WorkerMsg>, host: &mut dyn HostApi) -> bool {
     while let Ok(msg) = worker_rx.recv() {
         match msg {
             WorkerMsg::HostCall(mut task) => {
@@ -11098,6 +12337,12 @@ pub fn execute_lisp_command(cmd_name: &str, _args: &[String], host: &mut dyn Hos
             }
             WorkerMsg::InteractiveStarted(cmd) => {
                 host.start_interactive(cmd);
+                *INPUT_DRIVER.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(RoutineDriver::Command(worker_rx));
+                return true;
+            }
+            WorkerMsg::Suspended(ticket) => {
+                park_driver(ticket, RoutineDriver::Command(worker_rx));
                 return true;
             }
             WorkerMsg::Finished(res) => {
@@ -11108,8 +12353,6 @@ pub fn execute_lisp_command(cmd_name: &str, _args: &[String], host: &mut dyn Hos
             }
         }
     }
-
-    let _ = done_rx.recv();
     true
 }
 
@@ -11654,6 +12897,7 @@ mod tests {
                 WorkerMsg::HostCall(mut task) => {
                     task(&mut host);
                 }
+                WorkerMsg::Suspended(_) => break,
                 WorkerMsg::Finished(_) => break,
                 WorkerMsg::InteractiveStarted(_) => break,
             }
@@ -11709,6 +12953,7 @@ mod tests {
                 WorkerMsg::HostCall(mut task) => {
                     task(&mut mock_host);
                 }
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(res) => panic!("Expected InteractiveStarted, got Finished({:?})", res),
             }
@@ -11935,6 +13180,7 @@ mod tests {
                 WorkerMsg::HostCall(mut task) => {
                     task(&mut mock_host);
                 }
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(res) => panic!("Expected InteractiveStarted, got Finished({:?})", res),
             }
@@ -12050,6 +13296,7 @@ mod tests {
                 WorkerMsg::HostCall(mut task) => {
                     task(&mut mock_host);
                 }
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(res) => panic!("Expected InteractiveStarted, got Finished({:?})", res),
             }
@@ -12286,6 +13533,7 @@ mod tests {
         loop {
             match worker_rx.recv().unwrap() {
                 WorkerMsg::HostCall(mut task) => task(host),
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => return (c, done_rx),
                 WorkerMsg::Finished(r) => panic!("no prompt: {r:?}"),
             }
@@ -13707,6 +14955,7 @@ mod tests {
         let mut cmd = loop {
             match worker_rx.recv().unwrap() {
                 WorkerMsg::HostCall(mut task) => task(&mut mock_host),
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(r) => panic!("Expected InteractiveStarted, got Finished({:?})", r),
             }
@@ -13766,6 +15015,7 @@ mod tests {
         let mut cmd_del = loop {
             match worker_rx_del.recv().unwrap() {
                 WorkerMsg::HostCall(mut task) => task(&mut mock_host),
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(r) => panic!("Expected InteractiveStarted, got Finished({:?})", r),
             }
@@ -13802,6 +15052,7 @@ mod tests {
         let mut cmd2 = loop {
             match worker_rx2.recv().unwrap() {
                 WorkerMsg::HostCall(mut task) => task(&mut mock_host),
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(r) => panic!("Expected InteractiveStarted, got Finished({:?})", r),
             }
@@ -13963,6 +15214,7 @@ mod tests {
         let mut cmd = loop {
             match worker_rx.recv().unwrap() {
                 WorkerMsg::HostCall(mut task) => task(&mut mock_host),
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(r) => panic!("Unexpected early finish: {:?}", r),
             }
@@ -14078,6 +15330,7 @@ mod tests {
         let mut cmd2 = loop {
             match worker_rx2.recv().unwrap() {
                 WorkerMsg::HostCall(mut task) => task(&mut mock_host2),
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(r) => panic!("Unexpected early finish: {:?}", r),
             }
@@ -14141,6 +15394,7 @@ TSP=" (rtos r 2 2) "|" (if ss "ss" "nil") "|" (if b "pt" "nil")))
         let mut cmd = loop {
             match worker_rx.recv().unwrap() {
                 WorkerMsg::HostCall(mut task) => task(&mut mock_host),
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(r) => panic!("Unexpected early finish: {:?}", r),
             }
@@ -14229,6 +15483,7 @@ NEGF=empty"))
         let mut cmd = loop {
             match worker_rx.recv().unwrap() {
                 WorkerMsg::HostCall(mut task) => task(&mut mock_host),
+                WorkerMsg::Suspended(t) => panic!("unexpected suspend {t}"),
                 WorkerMsg::InteractiveStarted(c) => break c,
                 WorkerMsg::Finished(r) => panic!("Unexpected early finish: {:?}", r),
             }

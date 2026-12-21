@@ -113,9 +113,9 @@ fn block_alignment_reference_pose_preserves_native_frames_and_attributes() {
                 assert!(after.anchor.distance(cursor) < 1e-8);
                 let tangent = (b - a).normalize();
                 if perpendicular {
-                    assert!(after.direction.dot(tangent).abs() < 1e-9);
-                } else {
                     assert!(after.direction.cross(tangent).length() < 1e-9);
+                } else {
+                    assert!(after.direction.dot(tangent).abs() < 1e-9);
                 }
                 assert_eq!(scene.session.document.objects, before.objects);
                 for entity in before
@@ -313,5 +313,32 @@ fn block_alignment_clipped_unbounded_curves_keep_inside_origin() {
         assert_eq!(pieces.len(), 1);
         assert!((pieces[0].point_at(1.)[0] - 2.).abs() < 1e-8);
         assert!(pieces[0].point_at(0.)[0] <= 0.);
+    }
+}
+
+#[test]
+fn block_alignment_targets_each_multiline_element_line() {
+    let (mut scene, definition, insert) = fixture();
+    let EntityType::Insert(reference) = scene.session.document.get_entity_mut(insert).unwrap() else {
+        panic!()
+    };
+    reference.insert_point.z = 0.;
+    let alignment = grips(&scene.session.document, definition, insert).remove(0);
+    let mline = document::entities::MLine::from_points(&[
+        Vector3::new(0., 0., 0.),
+        Vector3::new(20., 10., 0.),
+    ]);
+    let elements = crate::entities::mline::mline_lines(&mline, &scene.session.document);
+    assert!(elements.len() >= 2, "the standard style draws two lines");
+    scene.session.document.add_entity(EntityType::MLine(mline)).unwrap();
+    let targets = Targets::from_scene(&scene, insert, alignment.plane);
+    assert_eq!(targets.curves.len(), elements.len());
+    for element in &elements {
+        let [a, b] = [element.points[0], element.points[1]].map(DVec3::from_array);
+        let cursor = a.lerp(b, 0.4);
+        let (destination, angle) = targets.pose(&alignment, cursor, None, false).unwrap();
+        assert!(destination.distance(cursor) < 1e-6, "{destination} {cursor}");
+        let rotated = glam::DQuat::from_axis_angle(alignment.plane.z, angle) * alignment.direction;
+        assert!(rotated.cross((b - a).normalize()).length() < 1e-6);
     }
 }

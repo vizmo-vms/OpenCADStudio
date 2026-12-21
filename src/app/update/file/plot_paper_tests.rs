@@ -410,6 +410,109 @@ fn metre_model_a3_layout_uses_millimetre_paper_space() {
 }
 
 #[test]
+fn landscape_letter_at_one_to_one_in_an_inch_drawing() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let i = app.active_tab;
+    app.tabs[i].scene.session.document.header.insertion_units = 1;
+    let _ = app.update(Message::Layout(LayoutMsg::Switch("Layout1".into())));
+    let _ = app.on_plot_dialog_open();
+    let _ = app.on_plot_dlg(PlotDlgMsg::Paper("Letter_(8.50_x_11.00_Inches)".into()));
+    let _ = app.on_plot_dlg(PlotDlgMsg::Orientation("Landscape".into()));
+    let _ = app.on_plot_dlg(PlotDlgMsg::Area("Layout".into()));
+    let _ = app.on_plot_dlg(PlotDlgMsg::PaperUnits("Inches".into()));
+    let _ = app.on_plot_dlg(PlotDlgMsg::SetCurrent);
+
+    let check_sheet = |app: &OpenCADStudio| {
+        let ((x0, y0), (x1, y1)) = app.tabs[app.active_tab].scene.paper_limits().unwrap();
+        let (w, h) = (x1 - x0, y1 - y0);
+        assert!(
+            (w - 11.0).abs() < 1e-9 && (h - 8.5).abs() < 1e-9,
+            "{w} x {h}"
+        );
+        let ps = layout_settings(app);
+        assert_eq!(ps.paper_units, document::objects::PlotPaperUnits::Inches);
+        assert_eq!((ps.scale_numerator, ps.scale_denominator), (1.0, 1.0));
+        assert!((ps.paper_width - 215.9).abs() < 1e-9);
+        assert!((ps.paper_height - 279.4).abs() < 1e-9);
+    };
+    check_sheet(&app);
+    let d = &app.plot_ui.plot_dialog;
+    assert_eq!(d.custom_scale_paper, "1");
+    assert_eq!(d.custom_scale_drawing, "1");
+    assert!(app
+        .command_line
+        .history_plain_text()
+        .contains("11 × 8.5 in"));
+    assert!((app.layout_plot_page().scale - 25.4).abs() < 1e-5);
+
+    let dir = tempfile::tempdir().unwrap();
+    // The PDF still measures 11 by 8.5 inches, in points (72 per inch).
+    let pdf = dir.path().join("letter.pdf");
+    app.export_pdf_direct(&pdf, false).unwrap();
+    let doc = lopdf::Document::load(pdf).unwrap();
+    let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+    let bounds = page.get(b"MediaBox").unwrap().as_array().unwrap();
+    assert!((bounds[2].as_float().unwrap() - 792.0).abs() < 0.01);
+    assert!((bounds[3].as_float().unwrap() - 612.0).abs() < 0.01);
+
+    let path = dir.path().join("letter.dxf");
+    let saved = app.automation_op(&serde_json::json!({"op":"save","path":path}).to_string());
+    assert_eq!(saved["ok"], true, "{saved}");
+    let mut reopened = OpenCADStudio::new_for_test();
+    let opened = reopened.automation_op(&serde_json::json!({"op":"open","path":path}).to_string());
+    assert_eq!(opened["ok"], true, "{opened}");
+    let _ = reopened.update(Message::Layout(LayoutMsg::Switch("Layout1".into())));
+    check_sheet(&reopened);
+}
+
+#[test]
+fn reapplying_an_inch_page_repairs_the_old_one_to_one_scale() {
+    use document::objects::{PlotPaperUnits, ScaledType};
+
+    let mut app = app_with_printer_named_sheet();
+    let i = app.active_tab;
+    app.tabs[i].scene.session.document.header.insertion_units = 1;
+    edit_layout_settings(&mut app, |ps| {
+        ps.paper_units = PlotPaperUnits::Inches;
+        ps.flags.use_standard_scale = false;
+        ps.scale_type = ScaledType::OneToOne;
+        ps.scale_numerator = 1.0;
+        ps.scale_denominator = 25.4;
+    });
+    let _ = app.on_plot_dialog_open();
+    let _ = app.on_plot_dlg(PlotDlgMsg::SetCurrent);
+    assert_eq!(layout_settings(&app).scale_denominator, 1.0);
+}
+
+#[test]
+fn inch_sheets_keep_their_scale_even_in_a_metric_drawing() {
+    use document::objects::{PlotPaperUnits, ScaledType};
+
+    for (standard, scale, denominator) in [
+        (true, ScaledType::OneToOne, 1.0),
+        (false, ScaledType::CustomScale, 2.0),
+    ] {
+        let mut app = app_with_printer_named_sheet();
+        edit_layout_settings(&mut app, |ps| {
+            ps.paper_units = PlotPaperUnits::Inches;
+            ps.flags.use_standard_scale = standard;
+            ps.scale_type = scale;
+            ps.scale_numerator = 1.0;
+            ps.scale_denominator = denominator;
+        });
+        let _ = app.on_plot_dialog_open();
+        let _ = app.on_plot_dlg(PlotDlgMsg::Paper("Letter_(8.50_x_11.00_Inches)".into()));
+        assert_eq!(
+            app.plot_ui.plot_dialog.custom_scale_drawing,
+            denominator.to_string()
+        );
+        let _ = app.on_plot_dlg(PlotDlgMsg::SetCurrent);
+        assert_eq!(layout_settings(&app).scale_denominator, denominator);
+    }
+}
+
+#[test]
 fn metre_model_inch_page_still_uses_millimetre_paper_space() {
     use document::objects::{PlotPaperUnits, PlotType};
 
@@ -1623,4 +1726,165 @@ fn a_fitted_window_fills_the_printable_area_exactly() {
         (inset - expected).abs() < 1e-6,
         "fit {inset}, printable area gives {expected}"
     );
+}
+
+/// A sheet set by size alone (a plug-in's new layout) names no medium and no
+/// device and has no margins. Exporting it to PDF took the margins of the
+/// plain sheet, and the layout's content moved against the paper by them.
+#[test]
+fn exporting_a_sheet_without_margins_leaves_the_layout_in_place() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let i = app.active_tab;
+    let _ = app.update(Message::Layout(LayoutMsg::Switch("Layout1".into())));
+    let mut stored = app.tabs[i].scene.session.plot_settings_for("Layout1").unwrap();
+    stored.paper_size.clear();
+    stored.printer_name.clear();
+    stored.paper_width = 420.0;
+    stored.paper_height = 297.0;
+    stored.rotation = document::objects::PlotRotation::None;
+    stored.margins = document::objects::PaperMargin::new(0.0, 0.0, 0.0, 0.0);
+    assert!(app.tabs[i].scene.set_layout_plot_settings("Layout1", &stored));
+    let _ = app.on_plot_dialog_open();
+    app.plot_ui.plot_dialog.printer_media = None;
+    let _ = app.on_plot_dlg(PlotDlgMsg::Printer(crate::ui::window::plot::OUT_PDF.into()));
+    // What Export writes into the layout ("Save changes to layout").
+    app.apply_dialog_to_layout();
+    let saved = app.tabs[i].scene.session.plot_settings_for("Layout1").unwrap();
+    assert_eq!(
+        saved.margins,
+        document::objects::PaperMargin::new(0.0, 0.0, 0.0, 0.0),
+        "{} on {}",
+        saved.paper_size,
+        saved.printer_name
+    );
+    // Another sheet picked there does take its own margins.
+    let _ = app.on_plot_dlg(PlotDlgMsg::Paper("ISO_A4_(210.00_x_297.00_MM)".into()));
+    app.apply_dialog_to_layout();
+    let saved = app.tabs[i].scene.session.plot_settings_for("Layout1").unwrap();
+    assert_eq!(saved.paper_size, "ISO_A4_(210.00_x_297.00_MM)");
+    assert!(saved.margins.left > 0.0, "{:?}", saved.margins);
+}
+
+/// A viewport that plots shaded as it displays is listed for the raster
+/// plot, and its model content leaves the vector plot when a raster stands
+/// in for it; a wireframe viewport keeps plotting as vectors.
+#[test]
+fn a_shaded_viewport_plots_as_its_raster_instead_of_vector_triangles() {
+    use document::entities::{Solid3D, ViewportRenderMode};
+    use document::EntityType;
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let i = app.active_tab;
+    let body = crate::scene::model::solid_model::box_solid([0.0, 0.0, 5.0], 20.0, 20.0, 10.0)
+        .expect("kernel box");
+    let sat = crate::scene::convert::acis_export::solid_to_sat(&body).expect("sat");
+    let mut solid = Solid3D::new();
+    solid.set_sat_document(&sat);
+    let solid = app.tabs[i].scene.add_entity(EntityType::Solid3D(solid));
+    let _ = app.update(Message::Layout(LayoutMsg::Switch("Layout1".into())));
+    let scene = &mut app.tabs[i].scene;
+    let mut add_viewport = |center: [f64; 2], size: [f64; 2], id: i16, mode: ViewportRenderMode| {
+        let mut viewport = document::entities::Viewport::new();
+        viewport.center = document::types::Vector3::new(center[0], center[1], 0.0);
+        viewport.width = size[0];
+        viewport.height = size[1];
+        viewport.id = id;
+        viewport.status = document::entities::ViewportStatusFlags::default_on();
+        viewport.view_height = 60.0;
+        viewport.render_mode = mode;
+        viewport.shade_plot_mode = 0;
+        let handle = scene
+            .session
+            .document
+            .add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1")
+            .unwrap();
+        scene.notify_viewport_changed(handle);
+        scene.bump_entities(&[(handle, crate::scene::ChangeKind::Added)]);
+        handle
+    };
+    let shaded = add_viewport([150.0, 105.0], [100.0, 80.0], 2, ViewportRenderMode::GouraudShadedWithEdges);
+    let _wire = add_viewport([40.0, 40.0], [40.0, 40.0], 3, ViewportRenderMode::Wireframe2D);
+    let scene = &app.tabs[i].scene;
+
+    let listed = scene.shaded_plot_viewports(None);
+    assert_eq!(listed, vec![(shaded, [100.0, 65.0, 200.0, 145.0])]);
+    assert!(
+        scene.shaded_plot_viewports(Some(ViewportRenderMode::Wireframe2D)).is_empty(),
+        "a plot forced to wireframe has nothing to rasterize"
+    );
+
+    let name = solid.value().to_string();
+    let solid_wires = |content: &crate::output::pdf_export::PlotContent| {
+        content.wires.iter().filter(|wire| wire.wire.name == name).count()
+    };
+    let vector = super::plot_scene_content(scene, false, None);
+    let image = crate::scene::model::image_model::ImageModel::from_rgba_rect(
+        vec![255; 4],
+        1,
+        1,
+        [100.0, 65.0, 200.0, 145.0],
+    )
+    .expect("one pixel");
+    let raster = super::plot_scene_content_with_rasters(
+        scene,
+        false,
+        None,
+        vec![(
+            shaded,
+            crate::scene::PlotImage {
+                image,
+                clips: Vec::new(),
+                raster_fade: 0,
+                region_adjustments: None,
+            },
+        )],
+    );
+    assert_eq!(raster.images.len(), vector.images.len() + 1, "the raster joins the images");
+    assert!(solid_wires(&raster) > 0, "the wireframe viewport still plots the solid");
+    assert!(
+        solid_wires(&raster) < solid_wires(&vector),
+        "the shaded viewport's triangles stayed in the vector plot"
+    );
+}
+
+#[test]
+fn an_rgba_rect_image_spans_its_rectangle_and_refuses_a_wrong_size() {
+    use crate::scene::model::image_model::ImageModel;
+    let image = ImageModel::from_rgba_rect(vec![0; 2 * 3 * 4], 2, 3, [10.0, 20.0, 30.0, 50.0])
+        .expect("matching size");
+    assert_eq!(image.corners[0], [10.0, 20.0, 0.0]);
+    assert_eq!(image.corners[2], [30.0, 50.0, 0.0]);
+    assert_eq!(image.verts.len(), 6);
+    assert!(ImageModel::from_rgba_rect(vec![0; 5], 2, 3, [0.0, 0.0, 1.0, 1.0]).is_none());
+}
+
+#[test]
+fn the_plot_quality_picks_the_shaded_viewport_resolution() {
+    use crate::app::control::shade_plot_dpi;
+    use document::objects::{PlotSettings, ShadePlotResolutionLevel};
+    assert_eq!(shade_plot_dpi("Low", None), 150.0);
+    assert_eq!(shade_plot_dpi("Normal", None), 300.0);
+    assert_eq!(shade_plot_dpi("High", None), 600.0);
+    let mut custom = PlotSettings::default();
+    custom.shade_plot_resolution = ShadePlotResolutionLevel::Custom;
+    custom.shade_plot_dpi = 450;
+    assert_eq!(shade_plot_dpi("High", Some(&custom)), 450.0);
+    assert_eq!(shade_plot_dpi("Normal", Some(&custom)), 300.0);
+    custom.shade_plot_dpi = 5000;
+    assert_eq!(shade_plot_dpi("High", Some(&custom)), 1200.0);
+}
+
+#[test]
+fn the_raster_edge_band_is_painted_and_the_inside_kept() {
+    let (w, h) = (10u32, 8u32);
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    crate::app::control::paint_raster_edges(&mut pixels, w, h, 2, [255; 4]);
+    let at = |x: u32, y: u32| pixels[((y * w + x) * 4) as usize];
+    assert_eq!(at(0, 0), 255);
+    assert_eq!(at(1, 4), 255);
+    assert_eq!(at(9, 7), 255);
+    assert_eq!(at(8, 4), 255);
+    assert_eq!(at(2, 2), 0);
+    assert_eq!(at(7, 5), 0);
 }

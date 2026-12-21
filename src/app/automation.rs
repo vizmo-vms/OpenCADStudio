@@ -87,6 +87,7 @@ pub fn export_headless(
         eprintln!("{refusal}");
         return 2;
     }
+    crate::servers::allow_chosen(input);
     let doc = match crate::io::load_file(input) {
         Ok(doc) => doc,
         Err(e) => {
@@ -95,6 +96,13 @@ pub fn export_headless(
             return 1;
         }
     };
+    let servers = crate::io::drawing_servers::refused_servers(&doc);
+    if !servers.is_empty() {
+        eprintln!(
+            "export: files on {} were not loaded: the server is not allowed",
+            servers.join(", ")
+        );
+    }
     let version = match target_version {
         Some(value) => match crate::io::parse_target_version(value) {
             Ok(version) => version,
@@ -1141,6 +1149,8 @@ impl OpenCADStudio {
         self.notify_plugins_selection_changed();
         #[cfg(not(target_arch = "wasm32"))]
         self.notify_plugins_document_changed();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.publish_command_state();
         // The `new` / `open` / template ops replace a tab's whole document;
         // announce it on the same post-op boundary (API v9).
         #[cfg(not(target_arch = "wasm32"))]
@@ -1179,6 +1189,8 @@ impl OpenCADStudio {
                 | "layers"
                 | "layouts"
                 | "xrefs"
+                | "ifc_elements"
+                | "ifc_semantics"
                 | "page_setup_get"
                 | "header"
                 | "history"
@@ -1226,6 +1238,7 @@ impl OpenCADStudio {
                 }
                 let i = self.active_tab;
                 self.tabs[i].scene.reset_to_new_drawing();
+                self.tabs[i].reset_automated_drawing_references();
                 self.tabs[i].scene.models.material_base_dir = None;
                 self.tabs[i].current_path = None;
                 // The headless session starts on the welcome (Start) tab, which
@@ -1248,6 +1261,7 @@ impl OpenCADStudio {
                     return err("open: missing \"path\"");
                 };
                 let path_buf = PathBuf::from(path);
+                crate::servers::allow_chosen(&path_buf);
                 let bytes = match self.read_drawing(&path_buf) {
                     Ok(b) => b,
                     Err(e) => return err(format!("open: {e}")),
@@ -1257,10 +1271,7 @@ impl OpenCADStudio {
                         let i = self.active_tab;
                         self.tabs[i].scene.clear();
                         self.tabs[i].scene.session.document = doc;
-                        self.tabs[i].xref_unloaded =
-                            crate::io::xref_model::UnloadSet::from_document(
-                                &self.tabs[i].scene.session.document,
-                            );
+                        self.tabs[i].reset_automated_drawing_references();
                         self.tabs[i].scene.sync_annotation_scale_from_header();
                         self.tabs[i].scene.bump_layout_epoch();
                         self.tabs[i].scene.bump_scale_epoch();
@@ -1273,7 +1284,7 @@ impl OpenCADStudio {
                         crate::app::style_ops::ensure_standard_styles(
                             &mut self.tabs[i].scene.session.document,
                         );
-                        self.tabs[i].adopt_active_ucs_from_header();
+                        self.tabs[i].adopt_saved_ucs_on_open();
                         self.tabs[i].current_path = Some(path_buf);
                         self.tabs[i].is_start = false;
                         // As the GUI open does: save stamps ORTHOMODE / OSMODE
@@ -1290,6 +1301,7 @@ impl OpenCADStudio {
                             crate::app::commands::extraction_eval::EVENT_OPEN,
                             None,
                         );
+                        self.report_refused_servers(i);
                         self.entity_summary()
                     }
                     Err(e) => err(format!("open: {e}")),
@@ -1383,6 +1395,8 @@ impl OpenCADStudio {
             "capabilities" => self.record_capabilities(),
             "layouts" => layout_listing(&self.tabs[self.active_tab].scene),
             "xrefs" => self.control_xrefs(&req),
+            "ifc_elements" => self.control_ifc_elements(&req),
+            "ifc_semantics" => self.control_ifc_semantics(&req),
             "page_setup_get" => page_setup_read(
                 &self.tabs[self.active_tab].scene,
                 req["layout"].as_str().unwrap_or(""),
@@ -3259,6 +3273,33 @@ mod tests {
     }
 
     #[test]
+    fn ifc_xref_timestamps_belong_to_one_automation_drawing() {
+        let mut app = super::OpenCADStudio::new_for_test();
+        let path = std::env::temp_dir().join(format!(
+            "ocs_xref_drawing_swap_{}.dxf",
+            std::process::id()
+        ));
+        let bytes = crate::io::save_to_bytes(
+            &document::Document::new(),
+            "dxf",
+            document::DxfVersion::AC1027,
+        )
+        .expect("save");
+        std::fs::write(&path, bytes).expect("write");
+        for request in [
+            serde_json::json!({"op": "new"}),
+            serde_json::json!({"op": "open", "path": path}),
+        ] {
+            let i = app.active_tab;
+            app.tabs[i].xref_stat_cache.insert(0x176f, std::time::SystemTime::now());
+            let result = app.automation_op(&request.to_string());
+            assert_eq!(result["ok"], true, "{result}");
+            assert!(app.tabs[i].xref_stat_cache.0.is_empty());
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn clayer_command_sets_layer_used_by_new_geometry() {
         let mut app = super::OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
@@ -3764,13 +3805,13 @@ mod tests {
         let _ = plugin_dispatch_log();
         let _ = app.update(crate::app::Message::DocumentFile(crate::ui::messages::DocumentFileMsg::FileOpened(
             7,
-            Ok((
+            Ok(Box::new((
                 "ocs_opened_dispatch.dxf".to_string(),
                 path.clone(),
                 document,
                 caches,
                 None,
-            )),
+            ))),
         )));
 
         let tab_id = app.tabs[app.active_tab].id;
@@ -4884,6 +4925,127 @@ DEAD
         ));
         let _ = std::fs::remove_file(sidecar);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A drawing with lines near UTM coordinates at elevation 600, a paper
+    /// layout, and two UCSs: the header's (moved onto the drawing and turned
+    /// -6.55°, as a file keeps it when it was saved while working inside a
+    /// paper viewport with its own UCS) and the `*Active` VPORT's world UCS.
+    /// Saved to a temporary DXF and opened in a fresh app.
+    fn open_drawing_with_header_and_active_vport_ucs(
+        tag: &str,
+        saved_in_model: bool,
+        vport_keeps_its_ucs: bool,
+    ) -> (OpenCADStudio, std::path::PathBuf) {
+        use document::types::Vector3;
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let doc = &mut app.tabs[i].scene.session.document;
+        let angle = (-6.55_f64).to_radians();
+        doc.header.model_space_ucs_origin = Vector3::new(350795.8164, 6297121.3087, 605.113);
+        doc.header.model_space_ucs_x_axis = Vector3::new(angle.cos(), angle.sin(), 0.0);
+        doc.header.model_space_ucs_y_axis = Vector3::new(-angle.sin(), angle.cos(), 0.0);
+        doc.header.show_model_space = saved_in_model;
+        for v in doc.vports.iter_mut() {
+            if v.name.trim_start_matches('*').eq_ignore_ascii_case("active") {
+                v.ucs_per_viewport = vport_keeps_its_ucs;
+                v.ucs_origin = Vector3::ZERO;
+                v.ucs_x_axis = Vector3::UNIT_X;
+                v.ucs_y_axis = Vector3::UNIT_Y;
+            }
+        }
+        for k in 0..=20 {
+            let x = 350000.0 + 100.0 * k as f64;
+            let mut line = document::entities::Line::new();
+            line.start = Vector3::new(x, 6297000.0, 600.0);
+            line.end = Vector3::new(x, 6298000.0, 600.0);
+            doc.add_entity(document::EntityType::Line(line)).unwrap();
+        }
+        doc.add_layout("Sheet").unwrap();
+        let path = std::env::temp_dir().join(format!("ocs_ucs_{tag}_{}.dxf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        crate::io::save(&app.tabs[i].scene.session.document, &path).unwrap();
+
+        let mut app = OpenCADStudio::new_for_test();
+        let p = path.to_string_lossy().replace('\\', "\\\\");
+        let opened = app.automation_op(&format!(r#"{{"op":"open","path":"{p}"}}"#));
+        assert_eq!(opened["ok"], true, "{}", opened["error"]);
+        (app, path)
+    }
+
+    /// To the sheet and back to Model, as a user opening the drawing does.
+    fn switch_to_model(app: &mut OpenCADStudio) {
+        let state = app.automation_op(r#"{"protocol":1,"op":"state"}"#);
+        let doc = state["document_id"].as_u64().unwrap();
+        for (k, name) in ["Sheet", "Model"].iter().enumerate() {
+            let r = app.automation_op(&format!(
+                r#"{{"protocol":1,"op":"layout_activate","request_id":"la-{k}","document_id":{doc},"name":"{name}"}}"#
+            ));
+            assert_eq!(r["ok"], true, "{}", r["error"]);
+            assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, *name);
+        }
+    }
+
+    fn remove_with_sidecar(path: &std::path::Path) {
+        let sidecar = path.with_file_name(format!(
+            ".{}.ocs.lock",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(sidecar);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Saved in a layout, the header holds the UCS of the paper viewport worked
+    // in last; the Model tab has its own in the `*Active` VPORT, which keeps
+    // one (UCSVP). Model opens in that one, so a window typed in world
+    // coordinates lands on the drawing instead of off in the turned UCS.
+    #[test]
+    fn a_drawing_saved_in_a_layout_opens_model_in_its_active_vport_ucs() {
+        let (mut app, path) = open_drawing_with_header_and_active_vport_ucs("layout", false, true);
+        assert!(!app.tabs[app.active_tab].scene.session.document.header.show_model_space);
+        switch_to_model(&mut app);
+        let i = app.active_tab;
+        assert!(
+            app.tabs[i].active_ucs.is_none(),
+            "Model took the header UCS of a paper viewport: {:?}",
+            app.tabs[i].active_ucs.as_ref().map(|u| (u.origin, u.x_axis))
+        );
+        app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600.0, 900.0);
+        let r = app.automation_op(r#"{"op":"run","cmd":"ZOOM W 350000,6297000 352000,6298000"}"#);
+        assert_eq!(r["ok"], true, "{}", r["error"]);
+        let target = app.tabs[i].scene.view_state.camera.borrow().target;
+        assert!(
+            (target.x - 351000.0).abs() < 1.0 && (target.y - 6297500.0).abs() < 1.0,
+            "ZOOM W framed {target:?}, not the window"
+        );
+        drop(app);
+        remove_with_sidecar(&path);
+    }
+
+    // Saved in Model, the header UCS is the Model tab's current one.
+    #[test]
+    fn a_drawing_saved_in_model_keeps_its_header_ucs() {
+        let (mut app, path) = open_drawing_with_header_and_active_vport_ucs("model", true, true);
+        let i = app.active_tab;
+        assert_eq!(app.tabs[i].scene.session.current_layout, "Model");
+        let ucs = app.tabs[i].active_ucs.as_ref().expect("the header UCS");
+        assert!((ucs.origin.x - 350795.8164).abs() < 1e-3 && (ucs.origin.y - 6297121.3087).abs() < 1e-3);
+        drop(app);
+        remove_with_sidecar(&path);
+    }
+
+    // An `*Active` VPORT that keeps no UCS of its own follows the current
+    // (header) one, also when the drawing was saved in a layout.
+    #[test]
+    fn an_active_vport_without_its_own_ucs_follows_the_header_ucs() {
+        let (mut app, path) = open_drawing_with_header_and_active_vport_ucs("noucsvp", false, false);
+        switch_to_model(&mut app);
+        let i = app.active_tab;
+        let ucs = app.tabs[i].active_ucs.as_ref().expect("the header UCS");
+        assert!((ucs.origin.x - 350795.8164).abs() < 1e-3 && (ucs.origin.y - 6297121.3087).abs() < 1e-3);
+        drop(app);
+        remove_with_sidecar(&path);
     }
 
     #[test]
@@ -7684,7 +7846,7 @@ DEAD
             let caches = crate::scene::build_derived_caches_with_progress(&doc, &|_| {}, None);
             app.update_root(Message::DocumentFile(crate::ui::messages::DocumentFileMsg::FileOpened(
                 id,
-                Ok(("x".into(), path.to_path_buf(), doc, caches, None)),
+                Ok(Box::new(("x".into(), path.to_path_buf(), doc, caches, None))),
             )))
         };
         let prompt_open = |app: &OpenCADStudio| {

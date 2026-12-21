@@ -242,6 +242,27 @@ pub enum MenuAction {
     OpenDrawing,
 }
 
+/// What a background external-block load should do once the source drawing is read.
+#[derive(Debug, Clone)]
+pub enum ExternalBlockLoad {
+    InsertDrawing {
+        path: PathBuf,
+        redefine: bool,
+        drop_at: Option<[f64; 3]>,
+    },
+    InsertNamed {
+        block_name: String,
+        redefine: bool,
+        drop_at: Option<[f64; 3]>,
+    },
+    RedefineDrawing {
+        path: PathBuf,
+    },
+    RedefineNamed {
+        block_name: String,
+    },
+}
+
 /// Every message the block palette emits. Wrapped in `Message::BlockPalette`.
 #[derive(Debug, Clone)]
 pub enum BlockPaletteMsg {
@@ -279,6 +300,11 @@ pub enum BlockPaletteMsg {
     /// Thumbnails read in the background, by drawing path (`None` when the
     /// drawing has none).
     Thumbnails(Vec<(PathBuf, Option<image::Handle>)>),
+    /// Block list of a library drawing read off the UI thread.
+    /// A library drawing read: each block's name with its preview wires.
+    LibraryDrawingLoaded(u64, PathBuf, Result<Vec<(String, Vec<WireModel>)>, String>),
+    /// External drawing read off the UI thread for block insert or redefine.
+    ExternalBlockLoaded(u64, u64, ExternalBlockLoad, Result<Box<document::Document>, String>),
 }
 
 /// What [`BlockPalette::shown_previews_changed`] compares.
@@ -462,8 +488,14 @@ impl BlockPalette {
     /// The items of the current tab that pass the filter.
     pub fn items(&self) -> Vec<Item> {
         let pattern = self.search.trim();
-        let pass =
-            |name: &str| pattern.is_empty() || crate::io::xref_model::wildcard_match(name, pattern);
+        // Plain text finds every name that holds it; `*` and `?` ask for a
+        // pattern the whole name must fit.
+        let pattern = if pattern.contains(['*', '?']) {
+            pattern.to_owned()
+        } else {
+            format!("*{pattern}*")
+        };
+        let pass = |name: &str| crate::io::xref_model::wildcard_match(name, &pattern);
         match self.tab {
             Tab::Current => self
                 .blocks
@@ -528,7 +560,9 @@ impl BlockPalette {
             .iter()
             .filter_map(|item| match item {
                 Item::Current(name) => Some(name.clone()),
-                Item::Ref(r) if !r.drawing => Some(r.name.clone()),
+                // A whole drawing inserted here is a block of this drawing
+                // too, named after the file.
+                Item::Ref(r) => Some(r.name.clone()),
                 _ => None,
             })
             .collect()
@@ -827,6 +861,14 @@ fn thumb<'a>(palette: &'a BlockPalette, item: &Item, size: f32) -> Element<'a, M
                         .height(Length::Fixed(size))
                         .into();
                 }
+            }
+            // A whole drawing already inserted here draws as its block does;
+            // the drawing's saved thumbnail stands in elsewhere.
+            if let Some(p) = preview(&r.name).filter(|p| r.drawing && p.wires().is_some()) {
+                return canvas(BlockPreviewCanvas::cached(p))
+                    .width(Fill)
+                    .height(Length::Fixed(size))
+                    .into();
             }
             match file_thumb(&r.source) {
                 Some(h) if r.drawing => image(h).width(Fill).height(Length::Fixed(size)).into(),
@@ -1577,6 +1619,27 @@ mod tests {
         palette.set_blocks(vec![entry("Wall")]);
         assert!(palette.current_entry("door").is_none());
         assert_eq!(palette.current_entry("wall").unwrap().name, "Wall");
+    }
+
+    #[test]
+    fn plain_text_finds_a_name_by_any_part_of_it() {
+        let mut palette = BlockPalette::default();
+        palette.tab = Tab::Current;
+        palette.blocks = vec![entry("BMPM(T) - Fuse"), entry("Door")];
+        for (search, found) in [
+            ("", 2),
+            ("bmp", 1),
+            (" fuse ", 1),
+            ("(t)", 1),
+            ("*BMP*", 1),
+            ("BMP*", 1),
+            ("fuse*", 0),
+            ("D??r", 1),
+            ("window", 0),
+        ] {
+            palette.search = search.into();
+            assert_eq!(palette.items().len(), found, "search {search:?}");
+        }
     }
 
     #[test]

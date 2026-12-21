@@ -103,12 +103,23 @@ pub fn screen_cursor() -> Option<iced::Point> {
 /// set where it is on the screen.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn winit_uses_wayland() -> bool {
-    cfg!(all(
+    if !cfg!(all(
         unix,
         not(target_os = "macos"),
         not(target_arch = "wasm32")
-    )) && (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty()))
+    )) {
+        return false;
+    }
+    if let Some(backend) = std::env::var_os("WINIT_UNIX_BACKEND") {
+        if backend.eq_ignore_ascii_case("x11") {
+            return false;
+        }
+        if backend.eq_ignore_ascii_case("wayland") {
+            return true;
+        }
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty())
 }
 
 /// Drawing hyperlinks may open web pages, never local files or custom handlers.
@@ -756,6 +767,7 @@ pub fn handle_path(h: &rfd::FileHandle) -> std::path::PathBuf {
     // Every dialog result funnels through here — remember its folder so the
     // next dialog opens where the user left off.
     crate::config::remember_dialog_dir(&p);
+    crate::servers::allow_chosen(&p);
     p
 }
 

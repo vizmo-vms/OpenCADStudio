@@ -174,6 +174,11 @@ impl IfccadSession {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         for (handle, marker, path, source) in sources.into_iter().flatten() {
+            // IFC definitions use their own recipe/continuity CAD mapping, not
+            // the DWG source-basis and FileDepList preparation below.
+            if source.source.format() == document::ifccad::IfccadExternalSourceFormat::Ifc {
+                continue;
+            }
             if source.source.format() != document::ifccad::IfccadExternalSourceFormat::Dwg {
                 return Err(format!(
                     "XREF {}: convert the external source to DWG before CAD export",
@@ -269,7 +274,8 @@ impl IfccadSession {
             .collect()
     }
 
-    /// Whether this session carries content that ordinary CAD formats cannot retain.
+    /// Whether retained roots lack CAD geometry (diagnostics only).
+    /// Save decisions must use `requires_ifccad_preservation` with the live document.
     pub fn has_blocked_entities(&self) -> bool {
         self.0.as_ref().is_some_and(|context| {
             context
@@ -278,6 +284,17 @@ impl IfccadSession {
                 .blocked_entities()
                 .next()
                 .is_some()
+        })
+    }
+
+    /// Whether a CAD save or recovery snapshot would omit retained source data.
+    /// Reassess the live document after edits, deletion and undo/redo.
+    pub fn requires_ifccad_preservation(&self, doc: &Document) -> bool {
+        self.0.as_ref().is_some_and(|context| {
+            context
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .requires_ifccad_preservation(doc)
         })
     }
 
@@ -300,7 +317,7 @@ impl IfccadSession {
             }
             document::validate_cad_external_sources(doc).map_err(|e| e.to_string())?;
         }
-        if super::is_ifccad_extension(ext) || !self.has_blocked_entities() {
+        if super::is_ifccad_extension(ext) || !self.requires_ifccad_preservation(doc) {
             Ok(())
         } else {
             Err("This drawing has retained IFCCAD content. Save it as .ifccad to keep that content.".into())
@@ -415,15 +432,8 @@ pub struct IfccadSourceRead {
 }
 
 pub fn read_ifccad_source(bytes: &[u8]) -> Result<IfccadSourceRead, String> {
-    if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        return Err("Zstd-compressed IFCCAD sources are unavailable in this host build".into());
-    }
     let read = || -> Result<_, Error> {
-        let drawing = if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
-            document::ifccad::load_ifccad_bytes(bytes, Default::default())?.into_document()
-        } else {
-            document::ifccad::load_ifccad_cbor_bytes(bytes, Default::default())?.into_document()
-        };
+        let drawing = read_native_drawing(bytes)?;
         let content = document::ifccad_external_source_content(&drawing)?;
         let (outcome, context) = document::Ifccad.import_ifccad_preserving(&drawing)?;
         Ok(IfccadSourceRead {
@@ -435,14 +445,24 @@ pub fn read_ifccad_source(bytes: &[u8]) -> Result<IfccadSourceRead, String> {
     read().map_err(|error| error.to_string())
 }
 
+fn read_native_drawing(bytes: &[u8]) -> Result<document::ifccad::IfccadDocument, Error> {
+    if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return Err("Zstd-compressed IFCCAD is unavailable in this host build".into());
+    }
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
+        Ok(document::ifccad::load_ifccad_bytes(bytes, Default::default())?.into_document())
+    } else {
+        Ok(document::ifccad::load_ifccad_cbor_bytes(bytes, Default::default())?.into_document())
+    }
+}
+
 /// Read IFCCAD for a drawing tab. A context is needed while it retains roots.
 pub fn read_ifccad_for_edit(
     bytes: &[u8],
 ) -> Result<(document::ReadOutcome, Option<IfccadSession>), String> {
     let read = || -> Result<_, Error> {
-        let file = document::ifccad::load_ifccad_bytes(bytes, Default::default())?;
-        let drawing = file.document();
-        let (outcome, context) = document::Ifccad.import_ifccad_preserving(drawing)?;
+        let drawing = read_native_drawing(bytes)?;
+        let (outcome, context) = document::Ifccad.import_ifccad_preserving(&drawing)?;
         let layouts = std::iter::once((drawing.model.id, "Model")).chain(
             drawing
                 .paper_layouts
@@ -480,6 +500,30 @@ pub fn read_ifccad_for_edit(
 
 /// Application filenames; the underlying IFCX codec and file contents stay unchanged.
 pub(super) struct IfccadFormat;
+
+pub(super) struct IfccadCborFormat;
+
+impl Format for IfccadCborFormat {
+    fn name(&self) -> &str {
+        "IFCCAD CBOR"
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["cbor"]
+    }
+
+    fn read(&self, bytes: &[u8]) -> Result<(Document, Vec<Loss>), Error> {
+        let drawing = document::ifccad::load_ifccad_cbor_bytes(bytes, Default::default())?;
+        let result = document::Ifccad.import_ifccad(drawing.document())?;
+        Ok((result.document, result.losses))
+    }
+
+    fn write(&self, doc: &Document) -> Result<(Vec<u8>, Vec<Loss>), Error> {
+        let result = document::Ifccad.export_ifccad(doc)?;
+        let encoded = document::ifccad::encode_ifccad_cbor_document(&result.drawing)?;
+        Ok((encoded.into_bytes(), result.losses))
+    }
+}
 
 impl Format for IfccadFormat {
     fn name(&self) -> &str {

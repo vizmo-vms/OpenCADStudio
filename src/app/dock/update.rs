@@ -114,6 +114,17 @@ impl OpenCADStudio {
                 }
             }
             DockMsg::FloatRaise(id) => self.dock_ui.dock.raise_float(id),
+            DockMsg::PanelPressed(id) => {
+                // A pallet in a window of its own gets its keys there.
+                if !self.dock_ui.dock.is_separate(id) {
+                    self.windows.keyboard_panel = Some(id);
+                }
+            }
+            DockMsg::PanelTab {
+                panel,
+                forward,
+                focus,
+            } => return self.on_panel_tab(panel, forward, focus),
             DockMsg::FloatOut(id) => {
                 // Float beside the edge it was docked on, near the top, with
                 // its title bar on that side.
@@ -232,6 +243,7 @@ impl OpenCADStudio {
             }
             DockMsg::Close(crate::ui::dock::PanelId::TraverseEditor) => return self.close_traverse_editor(),
             DockMsg::Close(crate::ui::dock::PanelId::ParcelLayoutTools) => return self.close_parcel_layout(),
+            DockMsg::Close(crate::ui::dock::PanelId::GradingTools) => return self.close_grading_tools(),
             DockMsg::Close(id) => return self.dock_set_open(id, false),
             DockMsg::Hover(_)
             | DockMsg::HoverEnd(_)
@@ -716,7 +728,7 @@ impl OpenCADStudio {
                         self.ribbon.set_graphic_attributes(true);
                         self.save_config();
                     }
-                    PanelId::BlockPalette => self.open_blocks_palette(None),
+                    PanelId::BlockPalette => task = self.open_blocks_palette(None),
                     PanelId::ParametersManager => {
                         self.panels_shown.show_parameters_manager = true;
                         self.dock_open_above_palettes(id);
@@ -768,11 +780,20 @@ impl OpenCADStudio {
                         }
                     }
                     PanelId::QuickCalc => self.palettes.quick_calc.show = true,
+                    PanelId::DesignCenter => {
+                        if self.dialogs.design_center.is_none() {
+                            self.open_design_center();
+                        }
+                    }
                     PanelId::Assistant => self.palettes.assistant.opened(),
                     PanelId::CreatePoints => self.palettes.points_menu.open = true,
                     PanelId::TraverseEditor => self.palettes.traverse.open = true,
                     PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = true,
                     PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = true,
+                    PanelId::GradingTools => self.dialogs.grading_dialogs.tools.open = true,
+                    PanelId::GradingVolumeTools => self.dialogs.grading_dialogs.volume.open = true,
+                    PanelId::GradingEditor => self.dialogs.grading_dialogs.editor.open = true,
+                    PanelId::GradingElevationEditor => self.dialogs.grading_dialogs.elevations.open = true,
                     PanelId::CommandHistory => {
                         self.panels_shown.show_command_history = true;
                         self.sync_command_history_panel();
@@ -886,11 +907,16 @@ impl OpenCADStudio {
             }
             PanelId::Laywalk => self.close_layer_walk(false),
             PanelId::QuickCalc => self.palettes.quick_calc.show = false,
+            PanelId::DesignCenter => self.dialogs.design_center = None,
             PanelId::Assistant => self.palettes.assistant.show = false,
             PanelId::CreatePoints => self.palettes.points_menu.open = false,
             PanelId::TraverseEditor => self.palettes.traverse.open = false,
             PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = false,
             PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = false,
+            PanelId::GradingTools => self.dialogs.grading_dialogs.tools.open = false,
+            PanelId::GradingVolumeTools => self.dialogs.grading_dialogs.volume.open = false,
+            PanelId::GradingEditor => self.dialogs.grading_dialogs.editor.open = false,
+            PanelId::GradingElevationEditor => self.dialogs.grading_dialogs.elevations.open = false,
             PanelId::CommandHistory => {
                 self.panels_shown.show_command_history = false;
                 self.save_config();
@@ -962,6 +988,10 @@ impl OpenCADStudio {
         if self.dock_ui.dock_peek == Some(id) {
             self.dock_ui.dock_peek = None;
         }
+        self.panel_list_release_keys(id);
+        if self.windows.keyboard_panel == Some(id) {
+            self.windows.keyboard_panel = None;
+        }
     }
 
     /// Whether `id` is currently rendered (not closed, not on the start screen /
@@ -995,10 +1025,12 @@ impl OpenCADStudio {
     /// Pallets whose open state only `DockState::reopen` keeps (#4738).
     /// The others have a setting of their own, need a drawing state to
     /// open (Block Editor, a walk, a section), or start a process.
-    pub(crate) const DOCK_REOPENED: [crate::ui::dock::PanelId; 9] = {
+    pub(crate) const DOCK_REOPENED: [crate::ui::dock::PanelId; 11] = {
         use crate::ui::dock::PanelId;
         [
             PanelId::Browser,
+            PanelId::NodeGraph,
+            PanelId::BricscadVisibility,
             PanelId::PointCloudManager,
             PanelId::Count,
             PanelId::GeometryCleanup,
@@ -1037,6 +1069,8 @@ impl OpenCADStudio {
             }
             match id {
                 PanelId::Browser => self.panels_shown.show_browser = true,
+                PanelId::NodeGraph => self.panels_shown.show_node_graph = true,
+                PanelId::BricscadVisibility => self.palettes.bricscad_visibility.show = true,
                 PanelId::PointCloudManager => self.palettes.pc_manager.show = true,
                 PanelId::Count => self.set_count_palette(true),
                 PanelId::GeometryCleanup => self.palettes.geometry_cleanup.show = true,
@@ -1091,11 +1125,16 @@ impl OpenCADStudio {
                 tab.layer_walk.is_some() && !(tab.layer_walk_picking && tab.active_cmd.is_some())
             }
             PanelId::QuickCalc => self.palettes.quick_calc.show,
+            PanelId::DesignCenter => self.dialogs.design_center.is_some(),
             PanelId::Assistant => self.palettes.assistant.show,
             PanelId::CreatePoints => self.palettes.points_menu.open,
             PanelId::TraverseEditor => self.palettes.traverse.open,
             PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open,
             PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open,
+            PanelId::GradingTools => self.dialogs.grading_dialogs.tools.open,
+            PanelId::GradingVolumeTools => self.dialogs.grading_dialogs.volume.open,
+            PanelId::GradingEditor => self.dialogs.grading_dialogs.editor.open,
+            PanelId::GradingElevationEditor => self.dialogs.grading_dialogs.elevations.open,
             PanelId::CommandHistory => self.panels_shown.show_command_history,
             PanelId::GraphicAttributes => self.panels_shown.show_graphic_attributes,
             PanelId::Plugin(num) => {
@@ -1120,7 +1159,7 @@ impl OpenCADStudio {
         } else {
             0.0
         };
-        let tab = &self.tabs[self.active_tab];
+        let tab = &self.tabs[self.main_window_tab_index()];
         let bottom = tab.dock_inset.map_or(0.0, |d| d.2);
         (self.win_size.0, tab.scene.selection.borrow().view.vp_size.1 + tabs + bottom)
     }
@@ -1158,7 +1197,9 @@ impl OpenCADStudio {
     /// Whether the drawing-tab bar sits over the drawing, between the
     /// docks, rather than across the window above them.
     pub(crate) fn doc_tabs_in_center(&self) -> bool {
-        self.panels_shown.show_file_tabs && !self.doc_tabs_ui.file_tabs_above_docks
+        self.panels_shown.show_file_tabs
+            && !self.doc_tabs_ui.file_tabs_above_docks
+            && !self.doc_tabs_ui.file_tabs_above_ribbon
     }
 
     /// The open pallets of group `gi` on `side`, top → bottom. Closed
@@ -1533,7 +1574,7 @@ mod ui_state_tests {
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
         app.open_layers_pallet();
-        app.open_blocks_palette(None);
+        let _ = app.open_blocks_palette(None);
         let _ = app.update(Message::Panels(PanelsMsg::ToggleFileTabs));
         let saved = app.current_config();
         assert!(saved.show_layers);

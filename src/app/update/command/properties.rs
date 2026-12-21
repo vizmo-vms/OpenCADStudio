@@ -364,6 +364,18 @@ impl OpenCADStudio {
         if matches!(field, crate::entities::civil::PARCEL_STYLE | crate::entities::civil::PARCEL_AREA_LABEL_STYLE | crate::entities::civil::PARCEL_PINNED | crate::entities::civil::PARCEL_SHOW_TOOLTIPS) {
             return self.write_parcel_property(field, value);
         }
+        if field == crate::entities::civil::SURFACE_STYLE {
+            return self.write_surface_style(value);
+        }
+        if field == crate::entities::civil::PIPE_PART_SIZE {
+            return self.write_pipe_part_size(value);
+        }
+        if crate::entities::civil::STRUCTURE_SIZE_FIELDS.iter().any(|f| f.1 == field) {
+            return self.write_structure_part_size(field, value);
+        }
+        if !crate::entities::civil::surface_style_parts(field).is_empty() {
+            return self.write_surface_style_part(field, value == "Yes" || value == crate::t!("Yes"));
+        }
         let value = if field == "transparency" {
             let Some(transparency) =
                 crate::scene::creation_style::parse_current_transparency(&value)
@@ -1890,11 +1902,20 @@ impl OpenCADStudio {
             }
             return Task::none();
         }
+        if field == crate::entities::civil::SURFACE_MINOR_INTERVAL || field == crate::entities::civil::SURFACE_MAJOR_INTERVAL {
+            return self.commit_surface_interval(field);
+        }
         if field == crate::entities::civil::COGO_POINT_NAME {
             return self.commit_cogo_point_name();
         }
         if field == crate::entities::civil::NETWORK_PART_NAME {
             return self.commit_network_part_name();
+        }
+        if [crate::entities::civil::STRUCTURE_EASTING, crate::entities::civil::STRUCTURE_NORTHING, crate::entities::civil::STRUCTURE_ELEVATION].contains(&field) {
+            return self.commit_structure_position(field);
+        }
+        if field == crate::entities::civil::PIPE_SLOPE {
+            return self.commit_pipe_slope();
         }
         if field == crate::entities::civil::PARCEL_NUMBER_FIELD {
             return self.commit_parcel_number();
@@ -2819,12 +2840,32 @@ impl OpenCADStudio {
         };
         self.push_undo_snapshot(i, "ATTEDIT");
         for &handle in &handles {
-            if let Some(document::EntityType::Insert(ins)) =
-                self.tabs[i].scene.session.document.get_entity_mut(handle)
-            {
-                if let Some(attr) = ins.attributes.iter_mut().filter(|a| a.tag == tag).nth(nth) {
-                    attr.set_value(val.clone());
+            let doc = &mut self.tabs[i].scene.session.document;
+            // A block-content leader stores the value per definition of its
+            // block (#4926).
+            let leader_target = match doc.get_entity(handle) {
+                Some(document::EntityType::MultiLeader(ml)) => {
+                    crate::entities::multileader::block_content_definitions(doc, ml)
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| d.tag == tag)
+                        .nth(nth)
+                        .map(|(index, d)| (d.common.handle, index))
                 }
+                _ => None,
+            };
+            match doc.get_entity_mut(handle) {
+                Some(document::EntityType::Insert(ins)) => {
+                    if let Some(attr) = ins.attributes.iter_mut().filter(|a| a.tag == tag).nth(nth) {
+                        attr.set_value(val.clone());
+                    }
+                }
+                Some(document::EntityType::MultiLeader(ml)) => {
+                    if let Some((definition, index)) = leader_target {
+                        crate::entities::multileader::set_block_attribute_value(ml, definition, index, &val);
+                    }
+                }
+                _ => {}
             }
         }
         self.invalidate_property_targets(i, &handles);

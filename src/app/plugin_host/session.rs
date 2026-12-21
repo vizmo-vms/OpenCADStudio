@@ -1,6 +1,7 @@
 // Undo groups, dirty state, system variables and the output stream.
 
 use super::*;
+use crate::modules::draw::draw::hatch;
 
 impl<'a> HostSession<'a> {
     pub fn push_undo(&mut self, label: &str) {
@@ -97,12 +98,52 @@ impl<'a> HostSession<'a> {
                 self.document().header.current_layer_name.clone(),
             )),
             "SNAPANG" => Some(HostSettingValue::Number(self.app.prefs.snap_angle_deg as f64)),
+            // What the next HATCH starts with (#5263); HPANG in degrees.
+            "HPNAME" => Some(HostSettingValue::Text(hatch::hpname())),
+            "HPSCALE" => Some(HostSettingValue::Number(hatch::hpscale())),
+            "HPANG" => Some(HostSettingValue::Number(hatch::hpang())),
             "CTAB" => Some(HostSettingValue::Text(
                 self.app.tabs[self.tab].scene.session.current_layout.clone(),
             )),
             "CTEXTSTYLE" => Some(HostSettingValue::Text(
                 self.document().header.current_text_style_name.clone(),
             )),
+            // The program a routine runs in, for routines that branch on it
+            // (#5223).
+            "PRODUCT" => Some(HostSettingValue::Text("OpenCAD Studio".to_string())),
+            "_VERNUM" => Some(HostSettingValue::Text(env!("CARGO_PKG_VERSION").to_string())),
+            "_PKSER" => Some(HostSettingValue::Text(String::new())),
+            // The drawing's file. A drawing never saved is in the Documents
+            // folder, where a first save offers to put it (#5223).
+            "DWGNAME" | "DWGPREFIX" | "DWGTITLED" => {
+                let path = self
+                    .document()
+                    .source_path
+                    .as_deref()
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::Path::new);
+                Some(match name.to_ascii_uppercase().as_str() {
+                    "DWGTITLED" => HostSettingValue::Number(f64::from(u8::from(path.is_some()))),
+                    "DWGNAME" => HostSettingValue::Text(
+                        path.and_then(|path| path.file_name())
+                            .map(|file| file.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Drawing1.dwg".to_string()),
+                    ),
+                    _ => {
+                        let folder = match path {
+                            Some(path) => path.parent().map(std::path::Path::to_path_buf),
+                            None => crate::sys::documents_dir(),
+                        };
+                        let mut prefix = folder
+                            .map(|folder| folder.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if !prefix.is_empty() && !prefix.ends_with(['/', '\\']) {
+                            prefix.push(std::path::MAIN_SEPARATOR);
+                        }
+                        HostSettingValue::Text(prefix)
+                    }
+                })
+            }
             "CELTYPE" => Some(HostSettingValue::Text(
                 self.document().header.current_linetype_name.clone(),
             )),
@@ -169,7 +210,19 @@ impl<'a> HostSession<'a> {
             ("SNAPANG", HostSettingValue::Number(_)) => {
                 Err("SNAPANG: finite number required".to_owned())
             }
-            ("CLAYER", _) | ("SNAPANG", _) => {
+            ("HPNAME", HostSettingValue::Text(pattern)) => {
+                let pattern = hatch::hpname_value(&pattern)
+                    .ok_or_else(|| format!("HPNAME: no hatch pattern named {pattern:?}"))?;
+                hatch::set_hpname(&pattern);
+                Ok(HostSettingValue::Text(pattern))
+            }
+            ("HPSCALE", HostSettingValue::Number(scale)) => hatch::set_hpscale(scale)
+                .then(|| HostSettingValue::Number(hatch::hpscale()))
+                .ok_or_else(|| "HPSCALE: positive number required".to_owned()),
+            ("HPANG", HostSettingValue::Number(angle)) => hatch::set_hpang(angle)
+                .then(|| HostSettingValue::Number(hatch::hpang()))
+                .ok_or_else(|| "HPANG: finite number required".to_owned()),
+            ("CLAYER", _) | ("SNAPANG", _) | ("HPNAME", _) | ("HPSCALE", _) | ("HPANG", _) => {
                 Err(format!("{}: wrong value type", name.to_ascii_uppercase()))
             }
             _ => Err(format!("unsupported system variable {name:?}")),

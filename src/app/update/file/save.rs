@@ -1085,7 +1085,7 @@ impl OpenCADStudio {
             } else if matches!(self.pending.pending_close, Some(crate::app::PendingClose::Quit)) {
                 // Mirror the native Quit continuation: offer to save the
                 // next dirty tab, or finish the quit.
-                if self.tabs.iter().any(|tab| tab.dirty) {
+                if self.next_unsaved_at_quit().is_some() {
                     return self.open_unsaved_dialog_window();
                 }
                 return Task::batch([self.close_unsaved_dialog_window(), self.exit_app()]);
@@ -1742,6 +1742,7 @@ impl OpenCADStudio {
                         );
                     }
                     self.tabs[i].current_path = Some(outcome.path.clone());
+                    self.persist_session_drawings();
                     self.tabs[i].scene.session.document.version = outcome.version;
                     if matches!(
                         outcome.purpose,
@@ -1796,7 +1797,7 @@ impl OpenCADStudio {
                     // EXIT on the command line asks about the next drawing.
                     tasks.push(self.close_unsaved_dialog_window());
                     tasks.push(self.exit_from_command_line());
-                } else if self.tabs.iter().any(|tab| tab.dirty) {
+                } else if self.next_unsaved_at_quit().is_some() {
                     self.pending.pending_close = Some(crate::app::PendingClose::Quit);
                     tasks.push(self.open_unsaved_dialog_window());
                 } else {
@@ -2486,7 +2487,7 @@ impl OpenCADStudio {
     ) -> Option<Vec<String>> {
         let Some(format) = ocs_save::external_format(ext) else {
             // An older DWG or DXF target has no place for some drawing
-            // properties or MTEXT data: both are listed.
+            // properties, MTEXT data or multiline review notes: all are listed.
             let mut losses = self
                 .drawing_properties_loss(i, ext, version)
                 .unwrap_or_default();
@@ -2497,6 +2498,7 @@ impl OpenCADStudio {
                         .into_iter()
                         .map(|(loss, count)| loss.message(count)),
                 );
+                losses.extend(crate::io::review_note_losses_on_save(doc, ext, version));
             }
             return (!losses.is_empty()).then_some(losses);
         };
@@ -2573,7 +2575,7 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn needs_ifccad_alpha_consent(&self, i: usize, ext: &str) -> bool {
         (cfg!(target_arch = "wasm32") || self.windows.main_window.is_some())
-            && (ext.eq_ignore_ascii_case("ifccad") || ext.eq_ignore_ascii_case("ifcx"))
+            && ocs_save::is_ifccad_extension(ext)
             && !self.tabs[i].ifccad_alpha_acknowledged
     }
 
@@ -2687,7 +2689,15 @@ impl OpenCADStudio {
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_default()
         ));
-        let Some(copy) = [self.autosave_target(i), beside].into_iter().find(|copy| {
+        let target = self.autosave_target(i);
+        // A copy that startup already moved aside (#5064).
+        let recovered = target.with_file_name(
+            target
+                .file_name()
+                .map(|n| n.to_string_lossy().replace(".ocs-autosave.sv$", ".ocs-recovered.sv$"))
+                .unwrap_or_default(),
+        );
+        let Some(copy) = [target, recovered, beside].into_iter().find(|copy| {
             modified(copy)
                 .zip(modified(path))
                 .is_some_and(|(copy_time, file_time)| copy_time > file_time)

@@ -2,7 +2,7 @@
 //! `cfg(feature = "secureplan")`. With no SecurePlan activity they leave the
 //! editor exactly as upstream draws and runs it.
 //!
-//! Hook points in upstream files (paths as of Open CAD Studio 2026.51):
+//! Hook points in upstream files (paths as of Open CAD Studio 2026.52):
 //! - `src/main.rs`: the update helper (`--secureplan-update-helper`) runs
 //!   before anything else; a process started by links alone decides before
 //!   any window whether to start, and then starts without the editor window;

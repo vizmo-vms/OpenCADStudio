@@ -19,7 +19,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::output::pdf_export::{adapt_to_paper, dash_ranges, MIN_PLOT_PATTERN_MM};
+use crate::output::pdf_export::{adapt_to_paper, dash_ranges, index_to_paper, MIN_PLOT_PATTERN_MM};
 use crate::output::plot::{PlotImage, PlotOptions, PlotPage, PlotQuality, PlotWire};
 use crate::io::plot_style::PlotStyleTable;
 use crate::output::svg_export::{plot_stamp_label, plotted_color, stamp_wire_from_atlas};
@@ -572,7 +572,7 @@ fn emit_wire(stream: &mut Stream, wire: &WireModel, context: &Context) {
         }
     }
     if !color_overridden && (wire.aci != 0 || [r, g, b] == [1.0; 3]) {
-        [r, g, b] = adapt_to_paper([r, g, b]);
+        [r, g, b] = index_to_paper(wire.aci, [r, g, b]);
     }
     let color = rgb_bytes(plotted_color([r, g, b], a, screening, context.options));
     let scale = context.map.scale;
@@ -586,9 +586,11 @@ fn emit_wire(stream: &mut Stream, wire: &WireModel, context: &Context) {
 
     // A dashed wire is cut into its dashes as the screen lays them out. A
     // pattern shorter on paper than a pen resolves plots as a solid line.
-    let dashed = wire.pattern_length > 1e-6
-        && wire.pattern.iter().any(|v| *v != 0.0)
-        && wire.pattern_length * scale as f32 >= MIN_PLOT_PATTERN_MM;
+    let pattern_len = wire.pattern_length();
+    let pattern = wire.pattern();
+    let dashed = pattern_len > 1e-6
+        && pattern.iter().any(|v| *v != 0.0)
+        && pattern_len * scale as f32 >= MIN_PLOT_PATTERN_MM;
     let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
     if dashed {
         let dashes = crate::scene::pipeline::wire_gpu::wire_distances(wire);
@@ -610,8 +612,8 @@ fn emit_wire(stream: &mut Stream, wire: &WireModel, context: &Context) {
                 dashes.dists[index],
                 dashes.dists[index + 1],
                 dashes.run_totals[index],
-                wire.pattern_length,
-                &wire.pattern,
+                pattern_len,
+                &pattern,
             );
             if ranges.is_empty() {
                 runs.push(std::mem::take(&mut run));
@@ -719,7 +721,7 @@ fn emit_wire_fills(stream: &mut Stream, wire: &WireModel, context: &Context) {
             }
         }
         if !color_overridden && (wire.aci != 0 || [r, g, b] == [1.0; 3]) {
-            [r, g, b] = adapt_to_paper([r, g, b]);
+            [r, g, b] = index_to_paper(wire.aci, [r, g, b]);
         }
         [r, g, b] = plotted_color([r, g, b], a, screening, context.options);
     }
@@ -775,7 +777,7 @@ fn emit_hatch(stream: &mut Stream, hatch: &HatchModel, context: &Context) {
         && hatch.aci != 0
         && !(hatch.aci == 7 && matches!(hatch.pattern, HatchPattern::Solid))
     {
-        [r, g, b] = adapt_to_paper([r, g, b]);
+        [r, g, b] = index_to_paper(hatch.aci, [r, g, b]);
     }
     [r, g, b] = plotted_color([r, g, b], a, screening, context.options);
 
@@ -1279,7 +1281,7 @@ fn emit_text(stream: &mut Stream, wire: &WireModel, context: &Context) {
     let plotted = |[r, g, b, a]: [f32; 4]| {
         let rgb = style_color.unwrap_or_else(|| {
             if wire.aci != 0 || [r, g, b] == [1.0; 3] {
-                adapt_to_paper([r, g, b])
+                index_to_paper(wire.aci, [r, g, b])
             } else {
                 [r, g, b]
             }
@@ -3285,8 +3287,7 @@ mod tests {
             vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
             [0.0, 0.0, 0.0, 1.0],
         );
-        dashed.pattern_length = 10.0;
-        dashed.pattern = [6.0, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        dashed.set_dash_pattern(10.0, [6.0, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
 
         let sheet = read(&page(wires(vec![dashed]), 297.0, 210.0));
 

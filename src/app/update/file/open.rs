@@ -603,17 +603,28 @@ impl OpenCADStudio {
         i: usize,
         mut caches: crate::scene::DerivedCaches,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tab = &mut self.tabs[i];
+            tab.ifc_reload_cache = Default::default();
+            tab.ifc_reload_cache.remember(&tab.scene.session.document, &caches.xrefs);
+        }
         self.tabs[i].scene.display_settings.local_extent_max = caches.local_extent_max;
         self.tabs[i].scene.display_settings.local_center = caches.local_center;
         self.tabs[i].scene.models.hatches = caches.hatches;
         self.tabs[i].scene.models.images = caches.images;
         self.tabs[i].scene.models.meshes = caches.meshes;
         self.tabs[i].scene.models.block_meshes = caches.block_meshes;
+        // Before the edge angle below can rebuild meshes: the solids the open
+        // left are not meshed on this thread.
+        let deferred = std::mem::take(&mut caches.deferred_meshes);
+        self.tabs[i].scene.models.pending_meshes = deferred.iter().copied().collect();
         // The caches hold the meshes at the default VSEDGESMOOTH.
         self.tabs[i].scene.display_settings.edge_smooth = crate::entities::mesh::DEFAULT_EDGE_SMOOTH;
         self.tabs[i].scene.set_edge_smooth(self.theme.model_space.edge_smooth);
         self.tabs[i].scene.caches.object_data_cache = caches.object_data;
         let prepared_geometry = caches.prepared_geometry.take();
+        self.refresh_review_notes(i);
         // Invalidate the wire cache so the new document is tessellated.
         self.tabs[i].scene.bump_geometry();
         if let Some(mut prepared) = prepared_geometry {
@@ -625,6 +636,10 @@ impl OpenCADStudio {
                 scene.install_prepared_sheet(*ready, epoch, block_epoch);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.start_deferred_meshes(i, &deferred);
+        #[cfg(target_arch = "wasm32")]
+        self.tabs[i].scene.finish_pending_meshes();
     }
 
     pub(in crate::app) fn on_file_opened(
@@ -842,10 +857,16 @@ impl OpenCADStudio {
         self.install_native_edit_guard(i, &path, opened_fingerprint);
         self.tabs[i].scene.models.material_base_dir = path.parent().map(std::path::Path::to_path_buf);
         self.tabs[i].scene.session.document = doc;
+        // The tab may be the starting drawing's, whose layouts were never
+        // opened. The opened file's layouts show as it saved them: one with
+        // the same name is not fitted to its page on its first showing.
+        self.tabs[i].scene.layout_setup.unopened_layouts.clear();
         self.tabs[i].xref_unloaded =
             crate::io::xref_model::UnloadSet::from_document(&self.tabs[i].scene.session.document);
         self.tabs[i].ifccad_alpha_acknowledged = false;
-        if let Some(session) = ifccad_session.as_ref().filter(|s| s.has_blocked_entities()) {
+        if let Some(session) = ifccad_session.as_ref().filter(|session| {
+            session.requires_ifccad_preservation(&self.tabs[i].scene.session.document)
+        }) {
             for (id, reason) in session.blocked_entities() {
                 self.command_line.push_info(
                     crate::tf!("IFCCAD entity {id} retained without geometry: {reason}").as_ref(),
@@ -884,7 +905,7 @@ impl OpenCADStudio {
             &mut self.tabs[i].scene.session.document,
         );
         // Follow the file's saved current UCS from the moment it opens.
-        self.tabs[i].adopt_active_ucs_from_header();
+        self.tabs[i].adopt_saved_ucs_on_open();
         // Adopt the drawing's own Ortho ($ORTHOMODE) and running OSNAP
         // ($OSMODE) so each file keeps its own state.
         self.adopt_header_sysvars(i);
@@ -1033,12 +1054,15 @@ impl OpenCADStudio {
         // boundary announces `DocumentOpened` to native plugins exactly once
         // for this load (API v9).
         self.tabs[i].note_document_loaded(ifccad_session);
+        self.check_servers_of_opened(i);
         // Create Cropped Surface waiting for this drawing.
         self.crop_into_opened(i);
         // The tab list just changed (and the active tab with it): remember
         // it for the next boot's restore flow (web session memory).
         #[cfg(target_arch = "wasm32")]
         self.persist_web_session();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.persist_session_drawings();
         // A running script or an automation open does not stop at the
         // recovery dialog; the report is already written and the repairs
         // were on the command line.
@@ -1050,39 +1074,13 @@ impl OpenCADStudio {
             self.active_modal = Some(crate::app::ModalKind::Recovery);
             Task::none()
         } else {
+            // The servers come first: a font can be on one of them.
+            let ask_task = self.ask_about_servers();
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                // A drawing referencing fonts this machine lacks offers to
-                // fetch them from the community repository before the user
-                // studies garbled substitute text (unless recovery already
-                // owns the modal slot).
-                let mut missing =
-                    crate::io::font_repo::missing_shx_fonts(&self.tabs[i].scene.session.document);
-                missing.retain(|name| {
-                    !self
-                        .missing_fonts_ui.suppressed_missing_fonts
-                        .contains(&crate::io::font_repo::font_key(name))
-                });
-                // Read-only/MCP evaluation sessions must remain non-blocking:
-                // report missing fonts through control state, but never offer
-                // a network/download mutation from a read-only launch.
-                // A running script, or a user who turned the window off, gets
-                // them on the command line instead of a dialog.
-                let automated = self.control.enabled && self.control.automation_seen;
-                if !missing.is_empty()
-                    && (self.script_answers() || !self.prefs.check_missing_fonts || automated)
-                {
-                    let list = format!("{}: {}", crate::t!("Missing fonts"), missing.join(", "));
-                    self.command_line.push_warning(&list);
-                } else if !missing.is_empty() && self.prefs.check_missing_fonts && !self.lifecycle.read_only {
-                    self.missing_fonts_ui.font_source_input = self.prefs.font_source_url.clone();
-                    self.missing_fonts_ui.missing_fonts = Some(missing);
-                    self.missing_fonts_ui.missing_fonts_path = self.tabs[i].current_path.clone();
-                    self.missing_fonts_ui.missing_fonts_downloading = false;
-                    self.active_modal = Some(crate::app::ModalKind::MissingFonts);
-                }
+            if self.active_modal.is_none() {
+                self.offer_missing_fonts(i);
             }
-            self.drain_pending_open()
+            Task::batch([ask_task, self.drain_pending_open()])
         };
         let startup_script_task = if !self.pending.pending_startup_script_lines.is_empty() {
             let lines = std::mem::take(&mut self.pending.pending_startup_script_lines);
@@ -1099,5 +1097,39 @@ impl OpenCADStudio {
             sheet_set_task,
             enter_viewport_task,
         ])
+    }
+
+    /// A drawing referencing fonts this machine lacks offers to fetch them
+    /// from the community repository before the user studies garbled
+    /// substitute text.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn offer_missing_fonts(&mut self, i: usize) {
+        let mut missing =
+            crate::io::font_repo::missing_shx_fonts(&self.tabs[i].scene.session.document);
+        missing.retain(|name| {
+            !self
+                .missing_fonts_ui
+                .suppressed_missing_fonts
+                .contains(&crate::io::font_repo::font_key(name))
+        });
+        // Read-only/MCP evaluation sessions must remain non-blocking:
+        // report missing fonts through control state, but never offer
+        // a network/download mutation from a read-only launch.
+        // A running script, or a user who turned the window off, gets
+        // them on the command line instead of a dialog.
+        let automated = self.control.enabled && self.control.automation_seen;
+        if !missing.is_empty()
+            && (self.script_answers() || !self.prefs.check_missing_fonts || automated)
+        {
+            let list = format!("{}: {}", crate::t!("Missing fonts"), missing.join(", "));
+            self.command_line.push_warning(&list);
+        } else if !missing.is_empty() && self.prefs.check_missing_fonts && !self.lifecycle.read_only
+        {
+            self.missing_fonts_ui.font_source_input = self.prefs.font_source_url.clone();
+            self.missing_fonts_ui.missing_fonts = Some(missing);
+            self.missing_fonts_ui.missing_fonts_path = self.tabs[i].current_path.clone();
+            self.missing_fonts_ui.missing_fonts_downloading = false;
+            self.active_modal = Some(crate::app::ModalKind::MissingFonts);
+        }
     }
 }

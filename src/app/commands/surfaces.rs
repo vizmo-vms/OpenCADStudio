@@ -62,7 +62,7 @@ fn crop_lists(doc: &document::Document) -> (Vec<String>, String, Vec<LayerRow>) 
 
 /// The new layer typed in Layer Selection: added to the list and picked
 /// (an existing name is picked instead).
-fn new_layer(list: &mut LayerList) {
+pub(super) fn new_layer(list: &mut LayerList) {
     let name = list.new_name.trim().to_string();
     let bad = name.is_empty() || name.contains(['<', '>', '/', '\\', '"',':', ';', '?', '*', '|', ',', '=', '`']);
     if bad {
@@ -80,7 +80,7 @@ fn new_layer(list: &mut LayerList) {
 
 /// A drawing's layers by name with their colours and the Layer Selection
 /// columns (colour, linetype, lineweight, plot style, plot).
-fn layer_colours(doc: &document::Document) -> Vec<LayerRow> {
+pub(super) fn layer_colours(doc: &document::Document) -> Vec<LayerRow> {
     use document::types::{Color, LineWeight};
     let mut layers: Vec<LayerRow> = doc
         .layers
@@ -121,7 +121,7 @@ fn new_layer_columns() -> [String; 5] {
 /// The classes of surface entities.
 const SURFACE_CLASSES: [&str; 4] = ["AECC_TIN_SURFACE", "AECC_GRID_SURFACE", "AECC_TIN_VOLUME_SURFACE", "AECC_GRID_VOLUME_SURFACE"];
 
-fn arch_entity(e: &document::EntityType) -> Option<&document::classes::arch::ArchEntityData> {
+pub(super) fn arch_entity(e: &document::EntityType) -> Option<&document::classes::arch::ArchEntityData> {
     match e {
         document::EntityType::Extended(x) => match &x.data {
             document::entities::ExtendedEntityData::Arch(a) => Some(a),
@@ -131,7 +131,7 @@ fn arch_entity(e: &document::EntityType) -> Option<&document::classes::arch::Arc
     }
 }
 
-fn arch(o: &ObjectType) -> Option<&document::classes::arch::ArchObject> {
+pub(super) fn arch(o: &ObjectType) -> Option<&document::classes::arch::ArchObject> {
     match o {
         ObjectType::Arch(a) => Some(a),
         _ => None,
@@ -140,7 +140,7 @@ fn arch(o: &ObjectType) -> Option<&document::classes::arch::ArchObject> {
 
 /// A surface's name: the reader's, else the first text after the two
 /// leading empty ones (the shell of a surface keeps no definitions).
-fn surface_name(a: &document::classes::arch::ArchEntityData) -> String {
+pub(super) fn surface_name(a: &document::classes::arch::ArchEntityData) -> String {
     a.surface_name().or_else(|| a.decode().strings.get(2).filter(|s| !s.is_empty()).cloned()).unwrap_or_default()
 }
 
@@ -157,14 +157,8 @@ pub(crate) fn surfaces(doc: &document::Document) -> Vec<(String, u64)> {
 }
 
 /// The drawing's surface styles by name, sorted.
-fn surface_styles(doc: &document::Document) -> Vec<(String, u64)> {
-    let mut v: Vec<(String, u64)> = doc
-        .objects
-        .iter()
-        .filter_map(|(h, o)| arch(o).filter(|a| a.dxf_name == "AECC_SURFACE_STYLE").map(|a| (a.decode().strings.into_iter().next().filter(|s| !s.is_empty()).unwrap_or_else(|| "Standard".into()), h.value())))
-        .collect();
-    v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-    v
+pub(super) fn surface_styles(doc: &document::Document) -> Vec<(String, u64)> {
+    crate::entities::civil::surface_style_choices(doc).into_iter().map(|(name, h)| (name, h.value())).collect()
 }
 
 /// A name `base (n)` with the lowest `n` from 1 no surface has (measured:
@@ -175,7 +169,7 @@ pub(super) fn numbered(base: &str, taken: &[String]) -> String {
 
 /// The site a grading group grades on: its first reference, a site itself
 /// or a parcel of one; "Site" when the group keeps none.
-fn site_of(doc: &document::Document, parcel: Option<u64>) -> Option<String> {
+pub(super) fn site_of(doc: &document::Document, parcel: Option<u64>) -> Option<String> {
     let record = |h: u64| doc.get_entity(Handle::new(h)).and_then(arch_entity).filter(|a| a.dxf_name == "AECC_PARCEL");
     parcel.and_then(record).and_then(|p| match p.parcel_site() {
         Some(site) => record(site),
@@ -203,7 +197,7 @@ impl OpenCADStudio {
         // Surface's, or Create Grading Group's for a grading's surface).
         let command = match purpose {
             Purpose::Create | Purpose::PointCloud => "AeccCreateSurface",
-            Purpose::Detach(_) => "AeccCreateGradingGroup",
+            Purpose::Detach(_) | Purpose::Grading(..) => "AeccCreateGradingGroup",
         };
         let default = c3d::command_surface_style(doc, command).or_else(|| c3d::default_surface_style(doc)).map(|h| h.value());
         let style = default.and_then(|d| styles.iter().position(|s| s.1 == d)).unwrap_or(0);
@@ -214,7 +208,7 @@ impl OpenCADStudio {
         }));
         let kinds = match purpose {
             Purpose::Create => SurfaceKind::ALL.to_vec(),
-            Purpose::Detach(_) | Purpose::PointCloud => vec![SurfaceKind::Tin],
+            Purpose::Detach(_) | Purpose::PointCloud | Purpose::Grading(..) => vec![SurfaceKind::Tin],
         };
         // Measured: the point cloud surface starts with no description and
         // ByBlock render material.
@@ -315,6 +309,7 @@ impl OpenCADStudio {
                 picked: picked.and_then(|h| clouds.iter().position(|c| c.0 == h)).unwrap_or(0),
                 names: clouds.iter().map(|c| c.1.clone()).collect(),
                 clouds: Some(clouds.iter().map(|c| c.0).collect()),
+                list_keys: Default::default(),
             });
             self.active_modal = Some(ModalKind::SurfaceList);
             return;
@@ -410,9 +405,17 @@ impl OpenCADStudio {
             })
             .flatten()
             .collect();
+        // Then the groups no tree lists (made here); a group graded from no
+        // parcel goes under the drawing's first site.
+        let mut members = members;
+        let listed = members.clone();
+        let mut rest: Vec<u64> = doc.objects.iter().filter(|(h, o)| !listed.contains(&h.value()) && matches!(arch(o).and_then(|a| a.grading_group()), Some(c3d::GradingGroupRecord::Group(_)))).map(|(h, _)| h.value()).collect();
+        rest.sort_unstable();
+        members.extend(rest);
+        let first = sites.first().map(|s| s.0.clone());
         for h in members {
             let Some(c3d::GradingGroupRecord::Group(g)) = doc.objects.get(&Handle::new(h)).and_then(arch).and_then(|a| a.grading_group()) else { continue };
-            let Some(site) = site_of(doc, g.parcel) else { continue };
+            let Some(site) = site_of(doc, g.parcel).or_else(|| g.parcel.is_none().then(|| first.clone()).flatten()) else { continue };
             first_site.get_or_insert_with(|| site.clone());
             match sites.iter_mut().find(|s| s.0 == site) {
                 Some(s) => s.1.push((g.name.clone(), h)),
@@ -492,6 +495,11 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn on_surface_dialog(&mut self, message: M) -> Task<Message> {
         let i = self.active_tab;
+        // The Name Template and Object Layer steps of the Grading menu's
+        // windows.
+        if self.active_modal == Some(ModalKind::Grading) {
+            return self.grading_surface_step(message);
+        }
         if let Some(w) = self.dialogs.surface_dialogs.create.as_mut() {
             w.error = None;
         }
@@ -861,7 +869,7 @@ impl OpenCADStudio {
 
     /// The layer `name` (made when missing, as the application makes the
     /// object layer); `false` when it cannot be made.
-    fn ensure_layer(&mut self, i: usize, name: &str) -> bool {
+    pub(super) fn ensure_layer(&mut self, i: usize, name: &str) -> bool {
         let doc = &mut self.tabs[i].scene.session.document;
         if doc.layers.get(name).is_some() {
             return true;
@@ -930,10 +938,11 @@ impl OpenCADStudio {
             Purpose::Create => "CREATESURFACE",
             Purpose::Detach(_) => "CREATEDETACHEDGRADINGSURF",
             Purpose::PointCloud => "CREATESURFACEFROMPOINTCLOUD",
+            Purpose::Grading(..) => "CREATEGRADINGGROUP",
         };
         // The grading group's own surface, copied.
         let source = match w.purpose {
-            Purpose::Create | Purpose::PointCloud => None,
+            Purpose::Create | Purpose::PointCloud | Purpose::Grading(..) => None,
             Purpose::Detach(group) => {
                 let doc = &self.tabs[i].scene.session.document;
                 let surface = doc
@@ -947,15 +956,18 @@ impl OpenCADStudio {
                     })
                     .into_iter()
                     .flatten()
-                    .find_map(|h| doc.get_entity(Handle::new(h)).and_then(arch_entity).filter(|a| a.dxf_name == "AECC_TIN_SURFACE").and_then(|a| a.tin_surface()))
-                    .filter(|t| !t.triangles.is_empty());
+                    .chain(crate::scene::grading::group_surfaces(doc, Handle::new(group)).0.map(|h| h.value()))
+                    .find_map(|h| doc.get_entity(Handle::new(h)).and_then(arch_entity).filter(|a| a.dxf_name == "AECC_TIN_SURFACE").and_then(|a| a.tin_surface()).filter(|t| !t.triangles.is_empty()));
                 match surface {
                     Some(s) => Some(s),
                     None => return fail(self, crate::t!("The grading group has no surface to copy.").into_owned()),
                 }
             }
         };
-        self.push_undo_snapshot(i, label);
+        // A grading group's surface is part of the group's own step.
+        if !matches!(w.purpose, Purpose::Grading(..)) {
+            self.push_undo_snapshot(i, label);
+        }
         if !self.ensure_layer(i, &layer) {
             return fail(self, crate::t!("The layer cannot be made.").into_owned());
         }
@@ -997,10 +1009,16 @@ impl OpenCADStudio {
                         _ => common.material_flags = 0,
                     }
                 }
-                self.dialogs.surface_dialogs.create = None;
-                self.close_active_modal();
+                // The group's automatic surface: linked, then built from
+                // the group's gradings.
+                if let Purpose::Grading(group, base, spacing, angle) = w.purpose {
+                    if let Err(e) = crate::scene::grading::set_group_surfaces(doc, Handle::new(group), Some(h), base.map(Handle::new), (spacing, angle)) {
+                        self.command_line.push_error(&e);
+                    }
+                }
                 self.tabs[i].dirty = true;
                 self.tabs[i].scene.bump_entities(&[(h, ChangeKind::Added)]);
+                self.close_active_modal();
             }
             Err(e) => fail(self, e.to_string()),
         }
@@ -1492,3 +1510,174 @@ fn cloud_points(doc: &document::Document) -> Vec<(Handle, String, Vec<[f64; 3]>,
         })
         .collect()
 }
+
+fn start_surface_tool(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    use crate::command::CadCommand;
+    let kind = crate::modules::civil::surface_tools::Kind::of(command_text)?;
+    let c = crate::modules::civil::surface_tools::SurfaceToolCommand::new(kind, &app.tabs[i].scene.session.document);
+    if !c.has_surfaces() {
+        app.command_line.push_error(&crate::tr!("surface-tools", "no-surfaces"));
+        return Some(Task::none());
+    }
+    app.command_line.push_info(&c.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(c));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandMatch {
+    matches: |cmd| crate::modules::civil::surface_tools::Kind::of(cmd).is_some(),
+    start: start_surface_tool,
+});
+
+fn start_surface_derive(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.surface_derive(i, &command_text[crate::modules::civil::surface_tools::DERIVE.len()..]);
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: crate::modules::civil::surface_tools::DERIVE,
+    start: start_surface_derive,
+});
+
+impl OpenCADStudio {
+    /// Adds the smoothed (`S`) or simplified (`P`) copy of a surface as a
+    /// new surface: `rest` is `<S|P> <handle> <value>`.
+    fn surface_derive(&mut self, i: usize, rest: &str) {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let [kind, handle, value] = words[..] else { return };
+        let (Ok(handle), Ok(value)) = (u64::from_str_radix(handle, 16), value.parse::<f64>()) else { return };
+        let doc = &self.tabs[i].scene.session.document;
+        let Some(tin) = crate::entities::civil::engine_tin(doc, Handle::new(handle)) else {
+            self.command_line.push_error(&crate::tr!("surface-tools", "off-surface"));
+            return;
+        };
+        let taken: Vec<String> = surfaces(doc).into_iter().map(|s| s.0).collect();
+        let base = surfaces(doc).into_iter().find(|s| s.1 == handle).map_or_else(|| "Surface".to_string(), |s| s.0);
+        let (out, base, label) = match kind {
+            "S" => (tin.smoothed(value as usize, 0.5), format!("{base} {}", crate::tr!("surface-tools", "smoothed")), "SURFACESMOOTH"),
+            _ => (tin.simplified(value), format!("{base} {}", crate::tr!("surface-tools", "simplified")), "SURFACESIMPLIFY"),
+        };
+        let name = if taken.contains(&base) { numbered(&base, &taken) } else { base };
+        // The drawn triangles only, on the points they use: the writer
+        // fills the rest.
+        let mut index = std::collections::HashMap::new();
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        for (t, _) in out.triangles.iter().zip(&out.drawn).filter(|(_, d)| **d) {
+            triangles.push(t.map(|v| {
+                *index.entry(v).or_insert_with(|| {
+                    vertices.push(crate::entities::civil::drawing_point(out.vertices[v]));
+                    vertices.len() - 1
+                })
+            }));
+        }
+        if triangles.is_empty() {
+            self.command_line.push_error(&crate::tr!("surface-tools", "off-surface"));
+            return;
+        }
+        self.push_undo_snapshot(i, label);
+        let layer = self.tabs[i].active_layer.clone();
+        let hidden = vec![false; triangles.len()];
+        match c3d::add_tin_surface_from_triangles(&mut self.tabs[i].scene.session.document, &name, &vertices, &triangles, &hidden, Some(layer.as_str())) {
+            Ok(h) => {
+                self.tabs[i].scene.bump_entities(&[(h, ChangeKind::Added)]);
+                self.tabs[i].dirty = true;
+                self.command_line.push_output(&crate::tr!("surface-tools", "added", name = name));
+            }
+            Err(e) => self.command_line.push_error(&e.to_string()),
+        }
+    }
+}
+
+fn start_surface_drape(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.surface_drape(i, &command_text[crate::modules::civil::surface_tools::DRAPE.len()..]);
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: crate::modules::civil::surface_tools::DRAPE,
+    start: start_surface_drape,
+});
+
+impl OpenCADStudio {
+    /// Drapes the object `rest` (its handle) on the first surface it
+    /// crosses: one 3D polyline per stretch over the surface.
+    fn surface_drape(&mut self, i: usize, rest: &str) {
+        let Ok(handle) = u64::from_str_radix(rest.trim(), 16) else { return };
+        let doc = &self.tabs[i].scene.session.document;
+        let Some(polylines) = crate::modules::civil::surface_tools::drape(doc, Handle::new(handle)) else {
+            self.command_line.push_error(&crate::tr!("surface-tools", "no-path"));
+            return;
+        };
+        if polylines.is_empty() {
+            self.command_line.push_error(&crate::tr!("surface-tools", "nothing"));
+            return;
+        }
+        self.push_undo_snapshot(i, "SURFACEDRAPE");
+        for p in polylines {
+            self.tabs[i].scene.add_entity_clone(p);
+        }
+        self.tabs[i].dirty = true;
+    }
+}
+
+fn start_surface_edit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.surface_edit(i, &command_text[crate::modules::civil::surface_tools::EDIT.len()..]);
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: crate::modules::civil::surface_tools::EDIT,
+    start: start_surface_edit,
+});
+
+impl OpenCADStudio {
+    /// Records an edit in a surface's definition and rebuilds it: `rest`
+    /// is `<handle> A x y z`, `D x y`, `W x y` or `R d`.
+    fn surface_edit(&mut self, i: usize, rest: &str) {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let Some((handle, args)) = words.split_first().and_then(|(h, a)| Some((u64::from_str_radix(h, 16).ok()?, a))) else { return };
+        let n: Vec<f64> = args.iter().skip(1).filter_map(|w| w.parse().ok()).collect();
+        let v2 = |x: f64, y: f64| document::types::Vector2::new(x, y);
+        let (operation, label) = match (args.first().copied(), n.as_slice()) {
+            (Some("A"), &[x, y, z]) => (c3d::TinOperation::AddVertex(document::types::Vector3::new(x, y, z)), "SURFACEADDPOINT"),
+            (Some("D"), &[x, y]) => (c3d::TinOperation::DeleteVertex(v2(x, y)), "SURFACEDELETEPOINT"),
+            (Some("W"), &[x, y]) => (c3d::TinOperation::SwapEdge(v2(x, y)), "SURFACESWAPEDGE"),
+            (Some("R"), &[d]) => (c3d::TinOperation::Raise(d), "SURFACERAISE"),
+            _ => return,
+        };
+        self.push_undo_snapshot(i, label);
+        match c3d::add_tin_surface_edit(&mut self.tabs[i].scene.session.document, Handle::new(handle), operation) {
+            Ok(()) => {
+                crate::entities::civil::refresh_elevation_ranges(&mut self.tabs[i].scene.session.document, Handle::new(handle));
+                self.tabs[i].scene.bump_entities(&[(Handle::new(handle), ChangeKind::Modified)]);
+                self.tabs[i].dirty = true;
+            }
+            Err(e) => {
+                // A refused edit changes nothing.
+                self.discard_last_undo_entry(i);
+                self.command_line.push_error(&crate::tr!("surface-tools", "edit-refused", reason = e.to_string()));
+            }
+        }
+    }
+}
+
+fn start_surface_volume(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let rest = &command_text[crate::modules::civil::surface_tools::VOLUME.len()..];
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    if let [x, y, h] = words[..] {
+        if let (Ok(x), Ok(y), Ok(h)) = (x.parse::<f64>(), y.parse::<f64>(), u64::from_str_radix(h, 16)) {
+            let doc = &app.tabs[i].scene.session.document;
+            match crate::modules::civil::surface_tools::bounded_volume_report(doc, [x, y], Handle::new(h)) {
+                Ok(line) => app.command_line.push_output(&line),
+                Err(e) => app.command_line.push_error(&e),
+            }
+        }
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: crate::modules::civil::surface_tools::VOLUME,
+    start: start_surface_volume,
+});

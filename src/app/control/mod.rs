@@ -10,6 +10,21 @@ mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use transport::{serve_headless, subscribe};
 
+fn ifc_preview_info(dialog: &crate::ui::window::ifc_plan::IfcPlanDialog) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = &dialog.preview;
+        json!({
+            "status":p.status(), "cut_and_depth":dialog.elevations(),
+            "lines":p.picture.as_ref().map(|f| f.count),
+            "elapsed_ms":p.picture.as_ref().map(|f| f.elapsed_ms),
+            "error":p.failure
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    { let _ = dialog; Value::Null }
+}
+
 pub(super) fn session_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -714,7 +729,12 @@ impl OpenCADStudio {
             "ifc_plan":self.dialogs.import_dialogs.ifc_plan.as_ref().map(|d|json!({
                 "file":d.filename,"loading":d.pending,"error":d.error,"warning":d.warning,
                 "storeys":d.model.as_ref().map_or(Vec::new(),|m|m.storeys.iter().enumerate().map(|(i,s)|json!({"index":i,"name":s.name,"global_id":s.global_id,"elevation":s.elevation})).collect()),
-                "storey":d.selected.as_ref().map(|c|c.index),"height":d.height,"depth":d.depth})),
+                "storey":d.selected.as_ref().map(|c|c.index),"height":d.height,"depth":d.depth,
+                "object_layers":d.model.as_ref().map(|m|m.object_layers()),
+                "preview":ifc_preview_info(d),
+                "rotation":d.options.rotation,
+                "coordinate_units":d.coordinate_unit(),"plan_units":"m","output":format!("{:?}", d.options.output),"layers":format!("{:?}", d.options.layers),
+                "placement":format!("{:?}", d.options.location),"x":d.options.x,"y":d.options.y})),
             "layout":tab.scene.session.current_layout,
             "block_editor":tab.active_block_edit
                 .and_then(|index| tab.block_edits.get(index))
@@ -738,6 +758,8 @@ impl OpenCADStudio {
         let response = self.control_request_unguarded(req);
         #[cfg(all(test, not(target_arch = "wasm32")))]
         crate::app::update::undo_record_guard::end(self, undo_guard);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.publish_command_state();
         response
     }
 
@@ -786,6 +808,8 @@ impl OpenCADStudio {
                 | "layers"
                 | "layouts"
                 | "xrefs"
+                | "ifc_elements"
+                | "ifc_semantics"
                 | "page_setup_get"
                 | "header"
                 | "history"
@@ -1605,6 +1629,13 @@ impl OpenCADStudio {
             "xref_set_path" => self.control_xref_set_path(req)?,
             "xref_set_type" => self.control_xref_set_type(req)?,
             "entities_delete" => self.control_entities_delete(req)?,
+            "clip" => {
+                let result = self
+                    .control_clip(req)
+                    .map_err(|error| failure("invalid_request", error))?;
+                self.set_control_result(result);
+                Task::none()
+            }
             "entities_transform" => self.control_entities_transform(req)?,
             "node_graph" => self.control_node_graph(req)?,
             "entities_copy_to" => self.control_entities_copy_to(req)?,
@@ -3572,6 +3603,7 @@ pub(crate) mod http_bridge;
 mod interactive;
 mod node_graph;
 mod offscreen_capture;
+pub(in crate::app) use offscreen_capture::{paint_raster_edges, shade_plot_dpi, shaded_viewport_rasters};
 #[cfg(not(target_arch = "wasm32"))]
 mod offscreen_gpu;
 mod plugins;

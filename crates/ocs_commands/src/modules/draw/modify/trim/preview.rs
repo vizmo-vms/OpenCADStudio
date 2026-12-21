@@ -114,12 +114,20 @@ pub fn uncovered_runs(points: &[[f32; 3]], covers: &[&[[f32; 3]]]) -> Vec<Vec<[f
         _ => 0.25 * longest,
     }
     .max(1.0e-6);
+    // Only the stretch a cover spans covers: a point past a kept piece's
+    // end is removed however near that end it lies, so the mark reaches the
+    // cut rather than stopping a tolerance short of it (#5217).
     let distance = |p: [f32; 3]| {
         segments()
             .map(|(a, b)| {
                 let d = sub(b, a);
                 let len2 = dot(d, d);
-                let t = if len2 > 0.0 { (dot(sub(p, a), d) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                let t = if len2 > 0.0 { dot(sub(p, a), d) / len2 } else { 0.0 };
+                let slack = if len2 > 0.0 { 0.01 * tolerance / len2.sqrt() } else { 0.0 };
+                if t < -slack || t > 1.0 + slack {
+                    return f32::INFINITY;
+                }
+                let t = t.clamp(0.0, 1.0);
                 let q = [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t];
                 dot(sub(p, q), sub(p, q)).sqrt()
             })
@@ -217,8 +225,8 @@ pub fn entity_pts(e: &EntityType) -> Vec<[f32; 3]> {
             let far_y = by + r.direction.y * 20.0;
             let far_z = bz + r.direction.z * 20.0;
             vec![
-                [bx as f32, bz as f32, by as f32],
-                [far_x as f32, far_z as f32, far_y as f32],
+                [bx as f32, by as f32, bz as f32],
+                [far_x as f32, far_y as f32, far_z as f32],
             ]
         }
         _ => vec![],
@@ -354,8 +362,7 @@ pub fn extend_tail_preview(
         return None;
     }
     let mut w = WireModel::solid(name.into(), tail, [0.3, 1.0, 1.0, 1.0], false);
-    w.pattern_length = 0.8;
-    w.pattern = [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    w.set_dash_pattern(0.8, [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     w.line_weight_px = 1.6;
     Some(w)
 }
@@ -466,8 +473,7 @@ pub fn implied_cut_guides(
                             OPT_YELLOW,
                             false,
                         );
-                        w.pattern_length = 0.8;
-                        w.pattern = [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                        w.set_dash_pattern(0.8, [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
                         out.push(w);
                         continue 'cuts;
                     }
@@ -500,8 +506,7 @@ pub fn implied_cut_guides(
                             .collect();
                         let mut w =
                             WireModel::solid(format!("edge_guide_{ci}"), pts, OPT_YELLOW, false);
-                        w.pattern_length = 0.8;
-                        w.pattern = [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                        w.set_dash_pattern(0.8, [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
                         out.push(w);
                         continue 'cuts;
                     }

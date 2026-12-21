@@ -245,6 +245,18 @@ impl<'a> HostSession<'a> {
         let has_newline = cmd.ends_with('\n') || cmd.ends_with('\r');
         let trimmed = cmd.trim();
 
+        // `_AFTERPAUSE <line>`: a routine that ran a command up to a pause
+        // waits for the user's answer, then `line` resumes it (#5218). False
+        // when no pause waits: the routine goes on at once.
+        if let Some(line) = trimmed.strip_prefix("_AFTERPAUSE ") {
+            let tab = &mut self.app.tabs[self.tab];
+            if tab.pending_pause_tokens.is_none() || tab.active_cmd.is_none() {
+                return false;
+            }
+            tab.after_pause = Some(line.trim().to_string());
+            return true;
+        }
+
         // The same two guards `run_command` applies: this is the other route a
         // script reaches the command line by, so it cannot be the unguarded one.
         // Cancelling stays allowed, as it does there. A running command takes
@@ -281,8 +293,8 @@ impl<'a> HostSession<'a> {
             {
                 queue.push("ENTER".to_string());
             } else {
-                for part in trimmed.split_whitespace() {
-                    queue.push(part.to_string());
+                for part in crate::app::command_driver::quoted_words(trimmed) {
+                    queue.push(crate::app::command_driver::unquote(part).to_string());
                 }
                 if has_newline {
                     queue.push("ENTER".to_string());
@@ -315,7 +327,11 @@ impl<'a> HostSession<'a> {
         self.app.plugin_ui.suppress_plugin_dispatch = true;
         let task = if self.app.tabs[tab].active_cmd.is_some() {
             // A running command owns these tokens: they answer its prompts.
-            let mut queue: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+            // A quoted word is one answer, spaces and all (#5220).
+            let mut queue: Vec<String> = crate::app::command_driver::quoted_words(trimmed)
+                .into_iter()
+                .map(|word| crate::app::command_driver::unquote(word).to_string())
+                .collect();
             if has_newline {
                 queue.push("ENTER".to_string());
             }

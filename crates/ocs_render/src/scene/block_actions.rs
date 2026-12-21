@@ -23,6 +23,8 @@ pub mod instance;
 pub mod options;
 mod representation;
 mod stretch;
+#[cfg(test)]
+mod stretch_targets_tests;
 mod targets;
 
 /// Smallest signed distance between two angles in radians, accounting for the
@@ -112,7 +114,7 @@ pub struct Parameter {
 
 impl Parameter {
     pub fn is_move_target(&self) -> bool {
-        self.point || self.linear || self.flip
+        self.point || self.linear || self.flip || self.rotation
     }
 
     pub(super) fn is_flip_target(&self) -> bool {
@@ -178,8 +180,86 @@ pub fn all_listed_parameters(doc: &Document, definition: Handle) -> Vec<Paramete
     result
 }
 
+fn constraint_parameter_expression(doc: &Document, handle: Handle) -> Option<&str> {
+    let ObjectType::DynamicBlock(object) = doc.objects.get(&handle)? else {
+        return None;
+    };
+    match &object.data {
+        DynamicBlockData::LinearConstraintParameter(p)
+        | DynamicBlockData::HorizontalConstraintParameter(p)
+        | DynamicBlockData::VerticalConstraintParameter(p)
+        | DynamicBlockData::AlignedConstraintParameter(p) => Some(&p.expression_name),
+        _ => None,
+    }
+}
+
+fn solve_block_constraint_parameters(
+    baseline: &Document,
+    definition: Handle,
+    staged: &Document,
+    bases: Option<&std::collections::BTreeMap<Handle, DVec3>>,
+) -> Result<std::collections::HashMap<Handle, EntityType>, &'static str> {
+    let params = all_parameters(baseline, definition);
+    let mut updates = Vec::new();
+    for q in &params {
+        let Some(name) = constraint_parameter_expression(baseline, q.handle) else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let base = bases
+            .and_then(|map| map.get(&q.handle))
+            .copied()
+            .unwrap_or(q.base);
+        let end = current(staged, q);
+        let length = end.distance(base);
+        if length.is_finite() && length > 1e-9 {
+            updates.push((name.to_owned(), length));
+        }
+    }
+    if updates.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let mut drawing_params = super::named_parameters::ParameterTable::default();
+    let Some(mut set) = super::dwg_native_constraints::native_constraint_set(
+        baseline,
+        definition,
+        &mut drawing_params,
+    ) else {
+        return Ok(std::collections::HashMap::new());
+    };
+    if set.constraints.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    for (name, value) in &updates {
+        let _ = set.local_parameters.set(name, &format!("{value:.12}"));
+    }
+    let view: Vec<_> = set.constraints.iter().collect();
+    let empty = std::collections::HashMap::new();
+    let Some((solved, _, _, _)) = super::parametric_solve::solve_scope(
+        baseline,
+        &drawing_params,
+        &set.local_parameters,
+        &view,
+        &[],
+        false,
+        false,
+        &empty,
+        &[],
+        &empty,
+        false,
+    ) else {
+        return Ok(std::collections::HashMap::new());
+    };
+    Ok(solved.into_iter().collect())
+}
+
 /// Resolve native action association for runtime grip interaction.
 pub fn has_action(doc: &Document, definition: Handle, parameter: Handle) -> bool {
+    if constraint_parameter_expression(doc, parameter).is_some() {
+        return true;
+    }
     let Some(p) = all_parameters(doc, definition)
         .into_iter()
         .find(|p| p.handle == parameter)
@@ -286,6 +366,12 @@ pub fn set_value(
     let eval = match &mut object.data {
         DynamicBlockData::PointParameter(p) => &mut p.parameter.parameter.element.eval,
         DynamicBlockData::LinearParameter(p) => &mut p.parameter.parameter.element.eval,
+        DynamicBlockData::LinearConstraintParameter(p)
+        | DynamicBlockData::HorizontalConstraintParameter(p)
+        | DynamicBlockData::VerticalConstraintParameter(p)
+        | DynamicBlockData::AlignedConstraintParameter(p) => {
+            &mut p.constraint.parameter.parameter.element.eval
+        }
         DynamicBlockData::PolarParameter(p) => &mut p.parameter.parameter.element.eval,
         DynamicBlockData::XYParameter(p) => &mut p.parameter.parameter.element.eval,
         DynamicBlockData::RotationParameter(p) => &mut p.parameter.parameter.element.eval,
@@ -506,6 +592,30 @@ fn parameters_at(doc: &Document, definition: Handle, kind: Kind, graph: Handle) 
     result
 }
 
+pub fn supported_for(kind: Kind, e: &EntityType) -> bool {
+    supported(e)
+        || (needs_frame(kind)
+            && matches!(
+                e,
+                EntityType::Spline(_)
+                    | EntityType::Polyline3D(_)
+                    | EntityType::MLine(_)
+                    | EntityType::Face3D(_)
+                    | EntityType::Mesh(_)
+                    | EntityType::PolygonMesh(_)
+                    | EntityType::PolyfaceMesh(_)
+                    | EntityType::Ray(_)
+                    | EntityType::Solid3D(_)
+                    | EntityType::Region(_)
+                    | EntityType::Helix(_)
+                    | EntityType::RasterImage(_)
+                    | EntityType::Shape(_)
+                    | EntityType::Tolerance(_)
+                    | EntityType::Table(_)
+                    | EntityType::XLine(_)
+            ))
+}
+
 pub fn supported(e: &EntityType) -> bool {
     let in_xy = |normal: Vector3| normal.x == 0. && normal.y == 0. && normal.z == 1.;
     match e {
@@ -685,7 +795,7 @@ pub fn create_with_frame_points(
         .entity_handles;
     if targets.iter().any(|h| {
         if let Some(entity) = doc.get_entity(*h) {
-            !members.contains(h) || !supported(entity) || entity.common().owner_handle != definition
+            !members.contains(h) || !supported_for(kind, entity) || entity.common().owner_handle != definition
         } else {
             match kind {
                 Kind::Move => chains::frame_target(doc, definition, p.id, *h).is_none(),
@@ -1017,7 +1127,7 @@ pub fn retarget_frame_points(
         .entity_handles;
     if targets.iter().any(|h| {
         if let Some(entity) = doc.get_entity(*h) {
-            !members.contains(h) || entity.common().owner_handle != definition || !supported(entity)
+            !members.contains(h) || entity.common().owner_handle != definition || !supported_for(kind, entity)
         } else {
             match kind {
                 Kind::Move => chains::frame_target(doc, definition, id, *h).is_none(),
@@ -1381,6 +1491,12 @@ pub fn current(doc: &Document, p: &Parameter) -> DVec3 {
     let eval = match &object.data {
         DynamicBlockData::PointParameter(p) => &p.parameter.parameter.element.eval,
         DynamicBlockData::LinearParameter(p) => &p.parameter.parameter.element.eval,
+        DynamicBlockData::LinearConstraintParameter(p)
+        | DynamicBlockData::HorizontalConstraintParameter(p)
+        | DynamicBlockData::VerticalConstraintParameter(p)
+        | DynamicBlockData::AlignedConstraintParameter(p) => {
+            &p.constraint.parameter.parameter.element.eval
+        }
         DynamicBlockData::PolarParameter(p) => &p.parameter.parameter.element.eval,
         DynamicBlockData::XYParameter(p) => &p.parameter.parameter.element.eval,
         DynamicBlockData::RotationParameter(p) => &p.parameter.parameter.element.eval,
@@ -1915,9 +2031,9 @@ fn evaluate_impl(
             let DynamicBlockData::StretchAction(s) = &o.data else {
                 continue;
             };
-            for code in &s.codes {
+            for (code, _, _) in stretch_transports(baseline, definition, s, all[i].3) {
                 for (j, (_, _, _, owner_id)) in all.iter().enumerate() {
-                    if j != i && *owner_id == code.code && seen_edges.insert((i, j)) {
+                    if j != i && *owner_id == code && seen_edges.insert((i, j)) {
                         edges.entry(i).or_default().push(j);
                         indegree[j] += 1;
                     }
@@ -1950,6 +2066,28 @@ fn evaluate_impl(
         }
     };
     let mut affected = std::collections::BTreeSet::new();
+    let mut directions = std::collections::BTreeMap::new();
+    for (handle, _, kind, owner) in &all {
+        if *kind != Kind::Stretch {
+            continue;
+        }
+        if let Some(ObjectType::DynamicBlock(o)) = baseline.objects.get(handle) {
+            if let DynamicBlockData::StretchAction(s) = &o.data {
+                let (sin, cos) = s.offsets.angle_offset.sin_cos();
+                if sin.abs() < 1e-9 {
+                    *directions.entry(*owner).or_insert(0u8) |= if cos < 0.0 { 1 } else { 2 };
+                }
+            }
+        }
+    }
+    let opposed: std::collections::BTreeSet<_> = all.iter()
+        .filter(|(h, _, kind, owner)| {
+            *kind == Kind::Scale && directions.get(owner) == Some(&3)
+                && options::base(baseline, *h).is_some_and(|b| b.dependent)
+        })
+        .map(|a| a.3)
+        .collect();
+    let mut stretch_origins = std::collections::BTreeMap::new();
     let mut geometric_targets = std::collections::BTreeMap::new();
     let mut prepared = std::collections::BTreeMap::new();
     let mut array_plans = std::collections::BTreeMap::new();
@@ -1958,6 +2096,8 @@ fn evaluate_impl(
     // actions' `codes` bindings: (base point, end point) displacements.
     let mut transported: std::collections::BTreeMap<Handle, (DVec3, DVec3)> =
         std::collections::BTreeMap::new();
+    // Parameters a Stretch carries whole (both frame points).
+    let mut carried_whole = std::collections::BTreeSet::new();
     for &action_idx in &prepare_order {
         let (action_handle, a, kind, id) = &all[action_idx];
         if *kind == Kind::Stretch {
@@ -2059,26 +2199,33 @@ fn evaluate_impl(
         // when the transporting action runs later in schedule order.
         // Parameters without incoming transports keep the plain
         // definition-relative delta.
-        let codes_target = {
-            let params = all_parameters(baseline, definition);
-            all.iter().any(|(h, _, k, _)| {
-                *k == Kind::Stretch
-                    && matches!(
-                        baseline.objects.get(h),
-                        Some(ObjectType::DynamicBlock(o)) if matches!(
-                            &o.data,
-                            DynamicBlockData::StretchAction(s)
-                                if s.codes.iter().any(|c| {
-                                    params.iter().any(|p| p.handle == q.handle && p.id == c.code)
-                                })
-                        )
+        // Opposed stretches sharing a scale pivot act on the change in
+        // span. Rotating the base translation with each stretch would
+        // shear members selected by more than one of those actions.
+        let shared_pivot = q.linear && *kind == Kind::Stretch && opposed.contains(id);
+        if shared_pivot {
+            for target in &a.dependencies {
+                stretch_origins.insert(*target, base - q.base);
+            }
+        }
+        let codes_target = all.iter().any(|(h, _, k, source)| {
+            *k == Kind::Stretch
+                && matches!(
+                    baseline.objects.get(h),
+                    Some(ObjectType::DynamicBlock(o)) if matches!(
+                        &o.data,
+                        DynamicBlockData::StretchAction(s)
+                            if stretch_transports(baseline, definition, s, *source)
+                                .iter()
+                                .any(|(code, _, _)| *code == q.id)
                     )
-            })
-        };
+                )
+        });
         let transported_off = transported.get(&q.handle).copied().unwrap_or_default();
         let (q_ctx, own_base, own_end) =
             if transported_off.0 != DVec3::ZERO
                 || transported_off.1 != DVec3::ZERO
+                || shared_pivot
                 || codes_target
             {
                 let mut c = q.clone();
@@ -2213,16 +2360,19 @@ fn evaluate_impl(
                 let delta = *delta;
                 if let DynamicBlockData::StretchAction(s) = &action_object.data {
                     let params = all_parameters(baseline, definition);
-                    for code in &s.codes {
-                        let Some(tp) = params.iter().find(|p| p.id == code.code) else {
+                    for (code, base, end) in stretch_transports(baseline, definition, s, *id) {
+                        let Some(tp) = params.iter().find(|p| p.id == code) else {
                             continue;
                         };
                         let entry = transported.entry(tp.handle).or_default();
-                        if code.indexes.contains(&0) {
+                        if base {
                             entry.0 += delta;
                         }
-                        if code.indexes.contains(&1) {
+                        if end {
                             entry.1 += delta;
+                        }
+                        if base && end {
+                            carried_whole.insert(tp.handle);
                         }
                     }
                 }
@@ -2277,10 +2427,11 @@ fn evaluate_impl(
             {
                 continue;
             }
-            // A Stretch only carries the base point when it binds it
-            // explicitly with a (node, [0]) secondary binding. Reference
-            // files may list the parameter in dependencies/action_ids
-            // without that binding; their base point then stays put.
+            // A Stretch carries the base point when it binds it explicitly
+            // with a (node, [0]) secondary binding, or when its frame holds
+            // the point, as it moves any selected object it holds whole.
+            // Reference files may list the parameter in dependencies and
+            // action_ids with the point outside the frame; it stays put then.
             if kind == Kind::Stretch {
                 let bound = matches!(
                     baseline.objects.get(&action),
@@ -2288,6 +2439,7 @@ fn evaluate_impl(
                         &o.data,
                         DynamicBlockData::StretchAction(s)
                             if s.codes.iter().any(|c| c.code == node && c.indexes == [0])
+                                || stretch::frame_holds(s, v(baseline_point.point))
                     )
                 );
                 if !bound {
@@ -2376,6 +2528,33 @@ fn evaluate_impl(
                     end,
                     polar_partners[&action_handle],
                 )?;
+            }
+            DynamicBlockData::RotateAction(rotation) if rotation.action.dependent => {
+                // A preceding Move may have translated both this entity and
+                // the rotation parameter. Rotate around the carried center.
+                let mut carried = DVec3::ZERO;
+                for &index in &order {
+                    let (handle, action, kind, _) = all[index];
+                    if handle == action_handle {
+                        break;
+                    }
+                    if kind == Kind::Move
+                        && action.dependencies.contains(&entity.common().handle)
+                        && (action.dependencies.contains(&q.handle)
+                            || action.dependencies.contains(&q.grip))
+                    {
+                        if let Some((_, _, _, crate::entities::transform::EntityTransform::Translate(d))) =
+                            prepared.get(&handle)
+                        {
+                            carried += *d;
+                        }
+                    }
+                }
+                let mut moved = transform.clone();
+                if let crate::entities::transform::EntityTransform::Rotate { center, .. } = &mut moved {
+                    *center += carried;
+                }
+                crate::entities::dispatch::apply_transform(entity, &moved);
             }
             _ => crate::entities::dispatch::apply_transform(entity, transform),
         }
@@ -2475,14 +2654,22 @@ fn evaluate_impl(
             )
         })
         .collect();
-    for h in affected {
-        let mut entity = baseline
-            .get_entity(h)
-            .cloned()
-            .ok_or("An action target is unavailable.")?;
-        if !supported(&entity) {
-            return Err("This action contains an unsupported object type.");
+    let solved_constraints =
+        solve_block_constraint_parameters(baseline, definition, staged, evaluation.bases)?;
+    for (h, mut solved_entity) in solved_constraints.iter().map(|(h, e)| (*h, e.clone())) {
+        if !affected.contains(&h) {
+            if let Some(existing) = staged.get_entity_mut(h) {
+                solved_entity.common_mut().invisible = existing.common().invisible;
+                *existing = solved_entity;
+            }
         }
+    }
+    for h in affected {
+        let mut entity = solved_constraints
+            .get(&h)
+            .cloned()
+            .or_else(|| baseline.get_entity(h).cloned())
+            .ok_or("An action target is unavailable.")?;
         // State flags may have changed through the existing visibility grip.
         if let Some(e) = staged.get_entity(h) {
             entity.common_mut().invisible = e.common().invisible;
@@ -2502,6 +2689,9 @@ fn evaluate_impl(
                     }));
             if !a.dependencies.contains(&h) && !associated {
                 continue;
+            }
+            if !supported_for(kind, &entity) {
+                return Err("This action contains an unsupported object type.");
             }
             if kind == Kind::Array {
                 if !ordered_arrays.contains(index)
@@ -2542,6 +2732,12 @@ fn evaluate_impl(
                 }
             }
         }
+        if let Some(delta) = stretch_origins.get(&h) {
+            crate::entities::dispatch::apply_transform(
+                &mut entity,
+                &crate::entities::transform::EntityTransform::Translate(*delta),
+            );
+        }
         *staged
             .get_entity_mut(h)
             .ok_or("An action target was removed.")? = entity;
@@ -2567,6 +2763,38 @@ fn evaluate_impl(
             }
         }
     }
+    // A parameter carried whole by Stretch bindings keeps its own length and
+    // sits where the transport puts its definition frame; publish that frame,
+    // or its grips stay behind while the geometry it measures moves.
+    let mut carried_frames = Vec::new();
+    for handle in &carried_whole {
+        if *handle == parameter
+            || evaluation
+                .resolved_frames
+                .as_deref()
+                .is_some_and(|frames| frames.contains_key(handle))
+        {
+            continue;
+        }
+        let Some(p) = all_parameters(baseline, definition)
+            .into_iter()
+            .find(|p| p.handle == *handle && p.linear)
+        else {
+            continue;
+        };
+        // Opposed stretches sharing a scale pivot also shift what they carry
+        // by their pivot's move (`stretch_origins`), the parameter included.
+        let (offset, _) = transported[handle];
+        let base = p.base + offset + stretch_origins.get(handle).copied().unwrap_or_default();
+        let end = base + (current(staged, &p) - base_for(&p));
+        carried_frames.push((p, instance::ParameterFrame { base, end }));
+    }
+    for (p, frame) in carried_frames {
+        set_value(staged, &p, Value::Point(frame.end))?;
+        if let Some(frames) = evaluation.resolved_frames.as_deref_mut() {
+            frames.insert(p.handle, frame);
+        }
+    }
     for (p, frame) in detached_points {
         if !p.flip {
             set_value(staged, &p, Value::Point(frame.end))?;
@@ -2590,6 +2818,43 @@ fn evaluate_impl(
     Ok(true)
 }
 
+/// The parameter points a Stretch carries, as (parameter id, base, end):
+/// its secondary `codes` bindings, and any other parameter its selection
+/// holds without one. Like geometry without a vertex binding, such a
+/// parameter moves the points the frame holds, or whole when the frame holds
+/// neither or both.
+fn stretch_transports(
+    doc: &Document,
+    definition: Handle,
+    action: &BlockStretchAction,
+    source: i32,
+) -> Vec<(i32, bool, bool)> {
+    let mut out: Vec<(i32, bool, bool)> = action
+        .codes
+        .iter()
+        .map(|code| (code.code, code.indexes.contains(&0), code.indexes.contains(&1)))
+        .collect();
+    for p in all_parameters(doc, definition) {
+        if p.id == source
+            || !p.linear
+            || !action.action.dependencies.contains(&p.handle)
+            || action.codes.iter().any(|code| code.code == p.id)
+        {
+            continue;
+        }
+        let (base, end) = (
+            stretch::frame_holds(action, p.base),
+            stretch::frame_holds(action, p.end),
+        );
+        out.push(if base == end {
+            (p.id, true, true)
+        } else {
+            (p.id, base, end)
+        });
+    }
+    out
+}
+
 fn supported_parameter(doc: &Document, handle: Handle) -> bool {
     let Some(ObjectType::DynamicBlock(o)) = doc.objects.get(&handle) else {
         return false;
@@ -2610,6 +2875,10 @@ fn supported_parameter(doc: &Document, handle: Handle) -> bool {
         DynamicBlockData::FlipParameter(_) | DynamicBlockData::PointParameter(_) => true,
         DynamicBlockData::RotationParameter(p) => valid_value_set(&p.value_set),
         DynamicBlockData::LinearParameter(p) => valid_value_set(&p.value_set),
+        DynamicBlockData::LinearConstraintParameter(p)
+        | DynamicBlockData::HorizontalConstraintParameter(p)
+        | DynamicBlockData::VerticalConstraintParameter(p)
+        | DynamicBlockData::AlignedConstraintParameter(p) => valid_value_set(&p.value_set),
         DynamicBlockData::XYParameter(p) => {
             valid_value_set(&p.x_value_set) && valid_value_set(&p.y_value_set)
         }
@@ -2873,6 +3142,15 @@ pub(super) fn constrain_parameter_position(
     };
     match &object.data {
         DynamicBlockData::LinearParameter(parameter) => {
+            let axis = (p.end - p.base).normalize();
+            let length = (position - p.base).dot(axis);
+            let length = constrain_value_set(length, &parameter.value_set);
+            position = p.base + axis * length;
+        }
+        DynamicBlockData::LinearConstraintParameter(parameter)
+        | DynamicBlockData::HorizontalConstraintParameter(parameter)
+        | DynamicBlockData::VerticalConstraintParameter(parameter)
+        | DynamicBlockData::AlignedConstraintParameter(parameter) => {
             let axis = (p.end - p.base).normalize();
             let length = (position - p.base).dot(axis);
             let length = constrain_value_set(length, &parameter.value_set);

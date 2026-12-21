@@ -244,6 +244,7 @@ Generated from the command registry of OpenCADStudio `main` (commit f664c42, 202
 | `BOUNDARY` | `BO` | Creates a region or closed polyline automatically from an enclosed area by clicking an internal point. *Tip:* Far faster than tracing complex overlapping geometry. Similar to the pick-point behavior in HATCH. |
 | `BSAVE` | `BS` | Ribbon: Save Block. |
 | `BSAVEAS` | — | Ribbon: Save Block As. |
+| `BSAVEFILE` | — | Ribbon: Save Block to File. |
 | `BYLAYER` | — | Ribbon: ByLayer. |
 | `CHANGELOG` | — | Displays commit history and recent feature release notes. |
 | `CIRCLE` | `C` | Creates a circle using center-radius, center-diameter, 2-point, 3-point, or Tangent-Tangent-Radius (TTR). *Tip:* Default prompt asks for center and radius; enter D to specify diameter instead. Use 2P for fitting between two parallel lines. |
@@ -604,10 +605,10 @@ Generated from the command registry of OpenCADStudio `main` (commit f664c42, 202
 | Command | Aliases | Description |
 |---|---|---|
 | `SPACEMOUSE` | — | Opens the 3Dconnexion SpaceMouse settings. † |
-| `SPACEMOUSE3D` | — | SpaceMouse: 3D navigation mode. † |
-| `SPACEMOUSEAUTO` | — | SpaceMouse: automatic mode. † |
-| `SPACEMOUSEPAN` | — | SpaceMouse: pan only. † |
-| `SPACEMOUSEPANZOOM` | — | SpaceMouse: pan and zoom. † |
+| `SPACEMOUSE3D` | — | SpaceMouse: 3D. † |
+| `SPACEMOUSEAUTO` | — | SpaceMouse: 3D, as `SPACEMOUSE3D`. † |
+| `SPACEMOUSEPAN` | — | SpaceMouse: 2D, pan only. † |
+| `SPACEMOUSEPANZOOM` | — | SpaceMouse: 2D, pan and zoom. † |
 | `SPACEMOUSEPAUSE` | — | SpaceMouse: pauses input. † |
 
 ### System & Utilities (65)

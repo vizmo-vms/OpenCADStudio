@@ -145,6 +145,8 @@ pub enum LayerImportMsg {
     Pick,
     #[cfg(not(target_arch = "wasm32"))]
     Picked(std::path::PathBuf),
+    #[cfg(not(target_arch = "wasm32"))]
+    Loaded(u64, u64, String, Result<Box<document::Document>, String>),
     /// Web: the picked drawing, already parsed.
     #[cfg(target_arch = "wasm32")]
     PickedWeb(Result<Option<(String, Box<document::Document>)>, String>),
@@ -167,6 +169,8 @@ pub enum ContextMenuEditMsg {
     Draft(String),
     /// Add the typed command.
     Add,
+    /// Add a suggested command, as (command, label).
+    AddCommand(String, String),
     Remove(usize),
     /// Move a user command up (`true`) or down.
     Move(usize, bool),
@@ -188,7 +192,7 @@ pub enum ContextMenuNav {
 /// Which in-canvas modal dialog is currently open (Plan B). At most one shows
 /// at a time; dialog-specific data lives in its own fields. Closed via the
 /// modal's ✕ (`Message::CloseModal`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModalKind {
     /// FILTER (and the Layer Manager's Layer Filter): a floating window.
     Filter,
@@ -250,12 +254,22 @@ pub enum ModalKind {
     CorridorSurfaces,
     /// Create Cropped Surface.
     CropSurface,
+    /// The Grading menu's windows (the one on top of its stack).
+    Grading,
     /// Create Parcels - From objects / - Layout.
     ParcelCreate,
     /// Create Right Of Way.
     ParcelRow,
     /// Site Properties of a site, Renumber/Rename Parcels and its Site window.
     ParcelMisc,
+    /// Create Feature Lines / Create Feature Line from Alignment and the
+    /// windows after it (Assign Elevations, Weed Vertices).
+    FeatureLineCreate,
+    /// Select Alignment, Select Surface or Select Feature Line of the
+    /// Feature Line menu.
+    FeatureLineList,
+    /// Extract Corridor Feature Lines.
+    FeatureLineCorridor,
     PointBlocks,
     BlockDuplicate,
     DuplicatePoint,
@@ -307,10 +321,11 @@ pub enum ModalKind {
     BlockEditChanges,
     BlockEditPicker,
     Rename,
-    DesignCenter,
     Purge,
     DrawingProperties,
     GeographicLocation,
+    /// REVIEWNOTE: a review note's conversation.
+    ReviewNote,
     SelectSimilarSettings,
     BlockSaveAs,
     BlockVisibility,
@@ -320,13 +335,28 @@ pub enum ModalKind {
     Recovery,
     /// Fonts referenced by the drawing are missing on this machine.
     MissingFonts,
+    /// References of the drawing are on a server that is not allowed yet.
+    ServerPrompt,
     RecoveryPrompt,
+    /// The recovery copies (`.sv$`) of drawings a session that ended left
+    /// unsaved: open or delete each (DRAWINGRECOVERY, #5064).
+    DrawingRecovery,
     Options,
     FindReplace,
     /// OVERKILL settings for the selected objects.
     Overkill,
+    /// ARRAYCLASSIC: a rectangular or polar array set up in one window.
+    ArrayClassic,
     /// CONFORMSURFACE: the surface conformance report's settings.
     ConformSurface,
+    /// SHRINKWRAP: closed lines around objects or in the spaces between.
+    ShrinkWrap,
+    /// CREATECOMPOSITESURFACE: a composite surface's sources and method.
+    CompositeSurface,
+    /// SURFACEELEVATIONS: a surface's colors by elevation.
+    SurfaceElevations,
+    /// SURFACEOFFSET: a surface offset inside boundaries.
+    SurfaceOffset,
     /// CONFORMSTRING: the string conformance report's settings.
     ConformString,
     /// CONFORMDRAINAGE: the drainage conformance report's settings.
@@ -860,6 +890,7 @@ impl ModalKind {
             | K::SaveDialog
             | K::Recovery
             | K::RecoveryPrompt
+            | K::DrawingRecovery
             | K::ConversionLoss
             | K::AecDropWarning
             | K::ImportFile
@@ -873,7 +904,8 @@ impl ModalKind {
             | K::SheetSet
             | K::PluginDialog
             | K::ExtractionOutdated
-            | K::DataExtractionUnsaved => ToolScope::App,
+            | K::DataExtractionUnsaved
+            | K::ServerPrompt => ToolScope::App,
             #[cfg(not(target_arch = "wasm32"))]
             K::FileInUse | K::ExternalChange => ToolScope::App,
             #[cfg(target_arch = "wasm32")]
@@ -910,7 +942,8 @@ impl ModalKind {
             | K::TraverseNotice
             | K::TraverseUnsaved
             | K::TraverseAdjust
-            | K::DataExtractionUnsaved => true,
+            | K::DataExtractionUnsaved
+            | K::ServerPrompt => true,
             #[cfg(not(target_arch = "wasm32"))]
             K::FileInUse | K::ExternalChange => true,
             _ => false,
@@ -1170,6 +1203,7 @@ pub enum SpaceMouseMsg {
     Focus(iced::window::Id, bool),
     Enabled(bool),
     Mode(crate::input::spacemouse::NavigationMode),
+    Zoom(bool),
     PanSpeed(u16),
     PanReversed(bool),
     Pause,
@@ -1209,6 +1243,13 @@ pub enum LayoutMsg {
     RenameCommit,
     /// Cancel an in-progress rename (Escape).
     RenameCancel,
+    /// Template drawing read off the UI thread for `-LAYOUT TEMPLATE`.
+    TemplateLoaded {
+        tab_id: u64,
+        path: String,
+        pattern: String,
+        result: Result<Box<document::Document>, String>,
+    },
 }
 
 /// The drawing tabs and their context menu: the messages it sends the application.
@@ -1306,6 +1347,10 @@ pub enum RecoveryMsg {
     Decline,
     SaveAs,
     ShowLog,
+    /// Drawing Recovery: open this recovery copy in a tab of its own.
+    CopyOpen(std::path::PathBuf),
+    /// Drawing Recovery: delete this recovery copy.
+    CopyDelete(std::path::PathBuf),
 }
 
 /// The point style dialog: the messages it sends the application.
@@ -1334,6 +1379,8 @@ pub enum ViewCubeMsg {
     SnapWorld(crate::scene::CubeRegion),
     /// ViewCube home button → jump to the default isometric view.
     Home,
+    /// ViewCube lock button → turn the 2D lock of this drawing on or off.
+    PlanLock(bool),
     /// ViewCube roll arrow → roll the view 90° (true = clockwise).
     Roll(bool),
     /// ViewCube nudge triangle → tip / spin the view 90°.
@@ -1360,6 +1407,8 @@ pub enum ControlMsg {
     CaptureFrame {
         redrew: bool,
     },
+    /// What a `dialog_inspect` request found in the dialog: its result.
+    DialogInspected(serde_json::Value),
     Toggle,
     /// Copy a ready-to-paste MCP client config for this install (#2401).
     CopySetup,
@@ -1547,6 +1596,7 @@ pub enum BlockEditMsg {
     ChangesCancel,
     PickerName(String),
     PickerSelect(String),
+    PickerListScrolled(crate::ui::list_keys::ListView),
     PickerApply,
     /// Switch to an already-open BEDIT block tab.
     Switch(String),
@@ -1777,6 +1827,7 @@ pub enum ToleranceDialogMsg {
 #[derive(Debug, Clone)]
 pub enum BlockCycleMsg {
     Select(usize),
+    ListScrolled(crate::ui::list_keys::ListView),
     Enable(usize, bool),
     Move(usize, bool),
     Apply,
@@ -1841,6 +1892,21 @@ pub enum TabMsg {
         from: usize,
         to: usize,
         after: bool,
+    },
+    /// Detach the drawing tab with this stable document id into its own peer OS window.
+    #[cfg(not(target_arch = "wasm32"))]
+    Detach(u64),
+    /// Re-attach a detached drawing tab back into the main window's tab bar.
+    #[cfg(not(target_arch = "wasm32"))]
+    Reattach {
+        tab_id: u64,
+        insert_before: Option<usize>,
+    },
+    /// User dragged a drawing tab vertically past the tear-out threshold off the tab bar.
+    #[cfg(not(target_arch = "wasm32"))]
+    TearOut {
+        from_idx: usize,
+        grab_offset: iced::Point,
     },
     /// Close the tab with this document id. Carries the stable id, not a
     /// vector index: iced dispatches every message built from one view
@@ -1946,8 +2012,12 @@ pub enum StatusBarMsg {
     ToggleTransparencyDisplay,
     /// Toggle the Quick Properties floating panel.
     ToggleQuickProperties,
+    /// Show or hide the current workspace's name on the status bar (#4930).
+    ToggleWorkspaceLabel,
     /// Toggle selection cycling for overlapping objects.
     ToggleSelectionCycling,
+    /// Toggle press-and-drag lasso selection (PICKAUTO bit 4).
+    ToggleLasso,
     /// Toggle the selection-filter type picker open/closed.
     ToggleSelectionFilterPopup,
     /// Close the selection-filter type picker.
@@ -2002,6 +2072,10 @@ pub enum PanelsMsg {
     ToggleFileTabs,
     /// Toggle the layout tabs at the bottom (LAYOUTTAB).
     ToggleLayoutTabs,
+    /// Toggle the floating Table Cell panel.
+    ToggleTableCellPanel,
+    /// Toggle the floating Hatch panel (HPDLGMODE).
+    ToggleHatchPanel,
     /// Toggle clean-screen mode (hide ribbon + side panels).
     ToggleCleanScreen,
     /// Toggle a ribbon dropdown open/closed.
@@ -2282,12 +2356,14 @@ pub enum AttachFileMsg {
     AttachPicked(std::path::PathBuf, u32),
 }
 
-/// A LANDXMLIMPORT read: the `<CgPoint>` survey points and the TIN surfaces,
+/// A LANDXMLIMPORT read: the `<CgPoint>` survey points, the TIN surfaces and
+/// the alignments,
 /// in drawing coordinates (x = easting, y = northing).
 #[derive(Debug, Clone, Default)]
 pub struct LandXmlData {
     pub points: Vec<[f64; 3]>,
     pub surfaces: Vec<LandXmlSurface>,
+    pub alignments: ocs_survey::landxml_read::Alignments,
 }
 
 /// A LandXML `<Surface>` TIN definition: its points and faces as given,
@@ -2502,6 +2578,36 @@ pub enum WindowMsg {
     Opened(window::Id, f32, f32),
     /// The user clicked the title-bar ✕ (fires before the window closes).
     CloseRequested(window::Id),
+    /// Whether the Wayland compositor advertised `xdg-toplevel-drag-v1`.
+    #[cfg(not(target_arch = "wasm32"))]
+    WaylandToplevelDragSupported(bool),
+    /// A platform drag-and-drop session entered `window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragEntered {
+        window: window::Id,
+        mime_types: Vec<String>,
+        position: iced::Point,
+    },
+    /// A platform drag-and-drop session moved within `window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragMoved {
+        window: window::Id,
+        position: iced::Point,
+    },
+    /// A platform drag-and-drop session left `window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragLeft(window::Id),
+    /// A platform drag-and-drop payload was dropped onto `window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragDropped {
+        window: window::Id,
+        mime: String,
+        data: Vec<u8>,
+        position: iced::Point,
+    },
+    /// A drag session started via `iced::window::start_drag` finished.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragFinished(window::DragOutcome),
 }
 
 /// Picking a dynamic block's visibility state or lookup entry: the messages it sends the application.
@@ -2576,12 +2682,18 @@ pub enum SelectionEditMsg {
 /// A drawing opened, dropped, made from a template or cleared: the messages it sends the application.
 #[derive(Debug, Clone)]
 pub enum DocumentFileMsg {
+    /// A file is being dragged over the window (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    FileHovered(iced::window::Id),
+    /// A dragged file left the window without being dropped (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    FilesHoveredLeft(iced::window::Id),
+    /// A file was dragged from the desktop and dropped on a specific OS window.
+    #[cfg(not(target_arch = "wasm32"))]
+    FileDroppedOn(iced::window::Id, std::path::PathBuf),
     /// A file was dragged from the desktop and dropped on the window (#344).
     FileDropped(std::path::PathBuf),
-    FileOpened(
-        u64,
-        Result<crate::loader::OpenedDrawing, crate::io::OpenLoadError>,
-    ),
+    FileOpened(u64, crate::loader::OpenDrawingResult),
     /// NEW: the picked template a new drawing starts from (`None` = cancelled).
     NewFromTemplate(Option<std::path::PathBuf>),
     /// Drop every entity from the active drawing.

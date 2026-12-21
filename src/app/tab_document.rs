@@ -104,7 +104,9 @@ pub(super) fn component_for_role(role: crate::command::DynRole) -> DynComponent 
         DynRole::X | DynRole::Width => DynComponent::X,
         DynRole::Y | DynRole::Height => DynComponent::Y,
         DynRole::Z => DynComponent::Z,
-        DynRole::Distance | DynRole::Radius | DynRole::Diameter => DynComponent::Distance,
+        DynRole::Distance | DynRole::LengthChange | DynRole::Radius | DynRole::Diameter => {
+            DynComponent::Distance
+        }
         DynRole::Angle => DynComponent::Angle,
         DynRole::Factor | DynRole::Count => DynComponent::Scalar,
     }
@@ -151,6 +153,7 @@ pub(super) struct DocumentTab {
     pub(super) id: u64,
     pub(super) scene: Box<Scene>,
     pub(super) table_grip: Option<super::visibility::TableGrip>,
+    pub(super) lookup_grip: Option<super::visibility::TableGrip>,
     pub(super) current_path: Option<PathBuf>,
     /// Persistent native edit lease for the drawing currently at
     /// `current_path`. The sidecar portion survives atomic file replacement.
@@ -187,6 +190,10 @@ pub(super) struct DocumentTab {
     /// thread) checks it before touching the drawing: the tab keeps its id,
     /// the document does not.
     pub(super) document_generation: u64,
+    /// The document generation, edit revision and geometry epoch at which the drawing
+    /// views were last compared with the model, so opening a layout repeats no work while
+    /// nothing in model space has changed.
+    pub(super) drawing_views_seen: Option<(u64, u64, u64)>,
     /// A whole document replaced this tab's content (file open, template new,
     /// system open) and native plugins have not been told yet: the
     /// message boundary (`OpenCADStudio::notify_plugins_document_opened`,
@@ -229,6 +236,9 @@ pub(super) struct DocumentTab {
     pub(super) measurement: super::measurement::MeasurementDisplay,
     /// Remaining command tokens queued behind a PAUSE (or `\`) awaiting user interaction.
     pub(super) pending_pause_tokens: Option<Vec<String>>,
+    /// The line a plugin routine resumes with once the pause it is waiting on
+    /// is answered, or the command ends (`_AFTERPAUSE`, #5218).
+    pub(super) after_pause: Option<String>,
     /// The last LAYISO state for this drawing. It is intentionally kept on the
     /// tab rather than globally, so LAYUNISO never crosses drawing tabs.
     pub(super) layiso_state: Option<LayisoState>,
@@ -396,6 +406,8 @@ pub(super) struct DocumentTab {
     /// Load-time mtimes per reference key (Task 8b). Written on every
     /// palette refresh; `Stale` is detectable from the second refresh on.
     pub(super) xref_stat_cache: crate::io::xref_model::RefStatCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) ifc_reload_cache: crate::io::xref::ifc_slice::continuity::reuse::ReloadCache,
     /// References already reported as changed on disk (XREFNOTIFY), until
     /// they are current again.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -427,6 +439,9 @@ pub(super) struct DocumentTab {
     /// Interactive 3-D orbit mode. While active, a left-button drag follows
     /// the same camera-orbit path as Shift + middle-button drag.
     pub(super) orbit_mode: bool,
+    /// Servers that this drawing has already asked about: see
+    /// `server_prompt.rs`.
+    pub(super) servers_asked: rustc_hash::FxHashSet<String>,
     /// The 2D lock (PLANLOCK) of this document's view: see `plan_lock.rs`.
     pub(super) plan_lock: super::plan_lock::TabPlanLock,
     /// Interactive ZOOM Dynamic mode. A left drag pans horizontally and zooms
@@ -448,15 +463,20 @@ pub(super) struct DocumentTab {
     pub(super) last_crossing_window: Option<([f64; 2], [f64; 2])>,
     /// Colours picked in this drawing this session, newest first. Not saved.
     pub(super) recent_colors: Vec<document::types::Color>,
+    /// The viewport VPMAX maximized in this drawing; `None` while none is.
+    pub(super) vpmax_state: Option<super::VpMaxState>,
 }
 
 impl DocumentTab {
     /// Remember `cmd` as the command Enter repeats. The commands a plugin
-    /// sends on its own behalf (LISP's `LSPFLUSH`, Python's `PY_RESUME`) are
+    /// sends on its own behalf (LISP's `LSPFLUSH` and `LSPRESUME`, Python's `PY_RESUME`) are
     /// not the user's, so the command that sent them stays the one (#4320).
     pub(super) fn remember_command(&mut self, cmd: &str) {
         let verb = cmd.split_whitespace().next().unwrap_or(cmd);
-        if !verb.eq_ignore_ascii_case("LSPFLUSH") && !verb.eq_ignore_ascii_case("PY_RESUME") {
+        if !verb.eq_ignore_ascii_case("LSPFLUSH")
+            && !verb.eq_ignore_ascii_case("LSPRESUME")
+            && !verb.eq_ignore_ascii_case("PY_RESUME")
+        {
             self.last_cmd = Some(cmd.to_string());
         }
     }
@@ -909,6 +929,47 @@ impl DocumentTab {
         self.refresh_active_ucs();
     }
 
+    /// [`Self::adopt_active_ucs_from_header`] for a drawing just read from a file:
+    /// first settle which UCS is the Model tab's own. Saved in a paper layout,
+    /// the header holds the UCS of the viewport worked in last; the Model tab
+    /// keeps its own in the `*Active` VPORT when that record says so (UCSVP), and
+    /// that is the one the Model tab shows on its first visit. Taken into the
+    /// header's model-space UCS, which the Model tab reads and saves.
+    pub(super) fn adopt_saved_ucs_on_open(&mut self) {
+        self.adopt_model_ucs_from_active_vport();
+        self.refresh_active_ucs();
+    }
+
+    fn adopt_model_ucs_from_active_vport(&mut self) {
+        let doc = &mut self.scene.session.document;
+        if doc.header.show_model_space {
+            return;
+        }
+        let Some(vport) = doc
+            .vports
+            .iter()
+            .find(|v| v.name.trim_start_matches('*').eq_ignore_ascii_case("active"))
+        else {
+            return;
+        };
+        if !vport.ucs_per_viewport {
+            return;
+        }
+        let (origin, x_axis, y_axis, named) =
+            (vport.ucs_origin, vport.ucs_x_axis, vport.ucs_y_axis, vport.named_ucs_handle);
+        let name = doc
+            .ucss
+            .iter()
+            .find(|ucs| !named.is_null() && ucs.handle == named)
+            .map(|ucs| ucs.name.clone())
+            .unwrap_or_default();
+        let header = &mut doc.header;
+        header.model_space_ucs_origin = origin;
+        header.model_space_ucs_x_axis = x_axis;
+        header.model_space_ucs_y_axis = y_axis;
+        header.model_space_ucs_name = name;
+    }
+
     /// Push the active UCS rotation into the scene so the ViewCube composes with
     /// it. Call after any change to `active_ucs`.
     pub(super) fn sync_ucs_to_scene(&mut self) {
@@ -956,6 +1017,7 @@ impl DocumentTab {
             ifccad_session: None,
             edit_revision: 0,
             document_generation: 0,
+            drawing_views_seen: None,
             document_opened_pending: true,
             prev_selection: Vec::new(),
             tab_title: format!("Drawing{}", n),
@@ -970,6 +1032,7 @@ impl DocumentTab {
             pending_set_snapshot: None,
             measurement: super::measurement::MeasurementDisplay::default(),
             pending_pause_tokens: None,
+            after_pause: None,
             layiso_state: None,
             layiso_mode: LayisoMode::Off,
             last_cmd: None,
@@ -1004,6 +1067,7 @@ impl DocumentTab {
             action_bars: Default::default(),
             visibility_grip: None,
             table_grip: None,
+            lookup_grip: None,
             wireframe: false,
             render_mode: document::entities::ViewportRenderMode::Wireframe2D,
             visual_style: "Wireframe 2D".into(),
@@ -1040,6 +1104,8 @@ impl DocumentTab {
             xref_unloaded: crate::io::xref_model::UnloadSet::default(),
             xref_relative_on_save: rustc_hash::FxHashSet::default(),
             xref_stat_cache: crate::io::xref_model::RefStatCache::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ifc_reload_cache: Default::default(),
             xref_notified: rustc_hash::FxHashSet::default(),
             xref_missing: 0,
             xref_report: Vec::new(),
@@ -1048,6 +1114,7 @@ impl DocumentTab {
             pan_mode: false,
             orbit_mode: false,
             plan_lock: Default::default(),
+            servers_asked: Default::default(),
             zoom_dynamic_mode: false,
             plugin_state: HashMap::new(),
             suspended_cmd: None,
@@ -1055,6 +1122,7 @@ impl DocumentTab {
             transparent_resume: false,
             last_crossing_window: None,
             recent_colors: Vec::new(),
+            vpmax_state: None,
             layer_walk: None,
             layer_walk_rows: Vec::new(),
             layer_walk_picking: false,
@@ -1082,15 +1150,40 @@ impl DocumentTab {
         // gone, and its coordinates are not the new document's.
         crate::modules::draw::draw::attdef::session().forget_place_of(self.id);
         crate::modules::annotate::text::forget_place_of(self.id);
+        // So is the viewport VPMAX maximized in it.
+        self.vpmax_state = None;
+        // The 2D locks and the plan views they remember belonged to it too.
+        self.plan_lock = Default::default();
+        for tile in self.scene.view_state.model_tiles.borrow_mut().iter_mut() {
+            tile.plan_lock = Default::default();
+        }
+        self.servers_asked.clear();
         self.document_generation = self.document_generation.wrapping_add(1);
         self.ifccad_session = ifccad_session;
         self.document_opened_pending = true;
+    }
+
+    /// Automation replaces the document in place without installing the GUI
+    /// open worker's caches. A handle can recur in an unrelated drawing.
+    pub(super) fn reset_automated_drawing_references(&mut self) {
+        self.xref_unloaded =
+            crate::io::xref_model::UnloadSet::from_document(&self.scene.session.document);
+        self.xref_relative_on_save.clear();
+        self.xref_stat_cache = Default::default();
+        self.xref_notified.clear();
+        self.xref_missing = 0;
+        self.xref_report.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ifc_reload_cache = Default::default();
+        }
     }
 
     /// A fresh drawing replaced this tab's content in place, without a file
     /// load to announce (CLEAR and its ribbon tool): work started against the
     /// cleared drawing sees the new generation and drops its result.
     pub(super) fn note_drawing_cleared(&mut self) {
+        self.vpmax_state = None;
         self.document_generation = self.document_generation.wrapping_add(1);
     }
 

@@ -143,14 +143,14 @@ impl OpenCADStudio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // Where the platform has a registered SVG format, the markup
-            // goes there as well as text, in one write; drawing programs
-            // read it from there (#2018); on Windows a metafile goes with it
-            // (#3431). Elsewhere the toolkit writes text.
-            if crate::sys::clipboard_svg::write(&svg, &strokes) {
-                Task::none()
-            } else {
-                iced::clipboard::write(svg).discard()
+            // goes there, never as text (#4974); drawing programs read it
+            // from there (#2018); on Windows a metafile goes with it
+            // (#3431). Elsewhere nothing is written, and a paste here takes
+            // the drawing's own copy whatever text the clipboard holds.
+            if !crate::sys::clipboard_svg::write(&svg, &strokes) {
+                self.copied.system_clipboard_hash = None;
             }
+            Task::none()
         }
     }
 
@@ -171,6 +171,7 @@ impl OpenCADStudio {
         self.copied.clipboard_deps = deps;
         self.copied.clipboard_source_tab = self.tabs.get(i).map(|tab| tab.id);
         self.copied.system_clipboard_hash = None;
+        self.copied.table_cells = None;
         count
     }
 
@@ -564,6 +565,10 @@ impl OpenCADStudio {
                             }
                             if reload_keys.is_empty() && !pattern.is_empty() && pattern != "*" {
                                 return Some(self.finish_dispatch(cmd));
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(task) = self.start_ifc_reload(Some(reload_keys.clone()), Vec::new()) {
+                                return Some(Task::batch([task, self.finish_dispatch(cmd)]));
                             }
                             self.push_undo_snapshot(i, "XREF-RELOAD");
                             let handles: rustc_hash::FxHashSet<document::types::Handle> = self.tabs
@@ -1116,6 +1121,10 @@ fn start_copyclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
             None => Some(Task::none()),
         };
     }
+    // Picked table cells are copied, not the table they are in.
+    if let Some(task) = app.copy_table_cells(i) {
+        return Some(task);
+    }
     let handles: Vec<_> = app.tabs[i]
         .scene
         .selected_entities()
@@ -1174,6 +1183,9 @@ inventory::submit!(crate::app::commands::AppCommandStart::new(
 ));
 
 fn start_cutclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if let Some(task) = app.cut_table_cells(i) {
+        return Some(task);
+    }
     let handles = app.clipboard_selection(i, true);
     if handles.is_empty() {
         use crate::modules::draw::select::SelectObjectsCommand;
@@ -1431,8 +1443,8 @@ inventory::submit!(crate::app::commands::AppCommandStart::internal(
 fn start_insert_2(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     app.command_line
         .push_output("*Insert a block from the Blocks palette");
-    app.open_blocks_palette(Some(crate::ui::window::block_palette::Tab::Current));
-    Some(app.finish_dispatch(command_text))
+    let task = app.open_blocks_palette(Some(crate::ui::window::block_palette::Tab::Current));
+    Some(Task::batch([task, app.finish_dispatch(command_text)]))
 }
 
 inventory::submit!(crate::app::commands::AppCommandStart::new(
@@ -1968,8 +1980,8 @@ fn start_blockspalette_args(app: &mut OpenCADStudio, command_text: &str, _i: usi
         "LIBRARIES" => Tab::Libraries,
         _ => Tab::Current,
     };
-    app.open_blocks_palette(Some(tab));
-    Some(app.finish_dispatch(command_text))
+    let task = app.open_blocks_palette(Some(tab));
+    Some(Task::batch([task, app.finish_dispatch(command_text)]))
 }
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
@@ -1984,16 +1996,12 @@ fn start_pdfimportfile_args(app: &mut OpenCADStudio, command_text: &str, _i: usi
         .trim()
         .trim_matches('"')
         .to_string();
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            crate::scene::model::pdf_raster::register_source(
-                &path,
-                std::sync::Arc::new(bytes),
-            );
-            return Some(app.open_pdf_import_file(&path));
-        }
-        Err(_) => app.command_line.push_error(&format!("{path} not found.")),
+    if crate::scene::model::pdf_raster::registered_source_bytes(&path).is_some()
+        || std::path::Path::new(&path).is_file()
+    {
+        return Some(app.open_pdf_import_file(&path));
     }
+    app.command_line.push_error(&format!("{path} not found."));
     Some(app.finish_dispatch(command_text))
 }
 
@@ -2219,6 +2227,11 @@ inventory::submit!(crate::app::commands::AppCommandStart::new(
 ));
 
 fn start_xreload(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.check_servers_again(i);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(task) = app.start_ifc_reload(None, Vec::new()) {
+        return Some(Task::batch([task, app.finish_dispatch(command_text)]));
+    }
     // Reload all xrefs for the current drawing. Every direct key
     // leaves the session-unloaded set (reloaded content is live
     // again) with fresh stat baselines on the next refresh. Web:
@@ -2244,14 +2257,50 @@ fn start_xreload(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
             .iter()
             .map(|e| e.key)
             .collect();
-            app.push_undo_snapshot(i, "XREF-RELOAD");
-            let (infos, upgrades) = crate::io::xref::resolve_xrefs_with_ifc_upgrades(
-                &mut app.tabs[i].scene.session.document,
-                base_dir,
-            );
+            #[cfg(not(target_arch = "wasm32"))]
+            let unchanged = {
+                let tab = &app.tabs[i];
+                let mut unchanged = tab.ifc_reload_cache.unchanged(&tab.scene.session.document, base_dir);
+                unchanged.retain(|key| !tab.xref_unloaded.contains(&key.value()));
+                unchanged
+            };
+            #[cfg(target_arch = "wasm32")]
+            let unchanged = std::collections::HashSet::<document::Handle>::new();
+            if !unchanged.is_empty() {
+                let names: Vec<_> = app.tabs[i].scene.session.document.block_records.iter()
+                    .filter(|block| unchanged.contains(&block.handle))
+                    .map(|block| block.name.clone())
+                    .collect();
+                for name in names {
+                    app.command_line.push_info(&crate::tr!("ifc-xref", "source-unchanged", name = name));
+                }
+            }
+            let pending: rustc_hash::FxHashSet<_> = app.tabs[i].scene.session.document.block_records
+                .iter()
+                .filter(|block| (block.flags.is_xref || block.flags.is_xref_overlay)
+                    && !block.xref_path.is_empty() && !unchanged.contains(&block.handle))
+                .map(|block| block.handle)
+                .collect();
+            let (infos, upgrades) = if unchanged.is_empty() {
+                app.push_undo_snapshot(i, "XREF-RELOAD");
+                crate::io::xref::resolve_xrefs_with_ifc_upgrades(
+                    &mut app.tabs[i].scene.session.document, base_dir,
+                )
+            } else if pending.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                app.push_undo_snapshot(i, "XREF-RELOAD");
+                crate::io::xref::resolve_xrefs_for_keys_with_ifc_upgrades(
+                    &mut app.tabs[i].scene.session.document, base_dir, &pending, None,
+                )
+            };
+            let reload_keys: Vec<_> = reload_keys.into_iter()
+                .filter(|key| !unchanged.contains(&document::Handle::new(*key))).collect();
             app.finish_xref_reload_flags(i, &reload_keys, &upgrades, &infos);
             let reloaded=infos.iter().any(|info|matches!(info.status,crate::io::xref::XrefStatus::Loaded|crate::io::xref::XrefStatus::Recovered));
-            if !reloaded {app.discard_last_undo_entry(i);}
+            if !reloaded && (unchanged.is_empty() || !pending.is_empty()) {
+                app.discard_last_undo_entry(i);
+            }
             // `resolve_xrefs` re-merges ALL references — refresh stat
             // baselines for every currently-Loaded entry so no row
             // reports false Stale.
@@ -2283,6 +2332,11 @@ fn start_xreload(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
             #[cfg(target_arch = "wasm32")]
             app.warn_unresolved_xrefs(&infos);
             if reloaded {app.post_ref_op(i);}
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let tab = &mut app.tabs[i];
+                tab.ifc_reload_cache.remember(&tab.scene.session.document, &infos);
+            }
         }
     } else {
         app.command_line.push_error(
@@ -2300,6 +2354,14 @@ inventory::submit!(crate::app::commands::AppCommandStart::new(
 
 fn start_paste(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     if app.copied.clipboard.is_empty() {
+        // Paste from a menu or the ribbon goes into the picked cells too.
+        if app.tabs[i].scene.session.selection_set.table_cells.is_some() {
+            return Some(Task::done(Message::Clipboard(
+                crate::ui::messages::ClipboardMsg::PasteShortcutResolved(
+                    crate::ui::messages::PasteFocus::None,
+                ),
+            )));
+        }
         return Some(app.read_system_clipboard_for_paste());
     } else {
         let wires = app.tabs[i].scene.wires_for_entities(&app.copied.clipboard);
@@ -2353,8 +2415,8 @@ inventory::submit!(crate::app::commands::AppCommandStart::new(
 /// BLOCKSPALETTE opens the Blocks palette; BLOCKSPALETTECLOSE
 /// closes it. `_BLOCKSPALETTE <tab>` opens it on a tab.
 fn start_blockpalette(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
-    app.open_blocks_palette(None);
-    Some(app.finish_dispatch(command_text))
+    let task = app.open_blocks_palette(None);
+    Some(Task::batch([task, app.finish_dispatch(command_text)]))
 }
 
 inventory::submit!(crate::app::commands::AppCommandStart::new(
@@ -3980,14 +4042,8 @@ mod svg_clipboard_format_tests {
             .iter()
             .map(|(format, _)| format.as_ref())
             .collect();
-        if cfg!(target_os = "windows") {
-            assert_eq!(formats, ["CF_UNICODETEXT", "image/svg+xml"]);
-        } else {
-            assert_eq!(
-                formats,
-                ["UTF8_STRING", "text/plain;charset=utf-8", "image/svg+xml"]
-            );
-        }
+        // No text format: text-only programs got the markup (#4974).
+        assert_eq!(formats, ["image/svg+xml"]);
         let (_, svg) = written[0]
             .iter()
             .find(|(format, _)| *format == "image/svg+xml")
@@ -4016,10 +4072,6 @@ inventory::submit!(crate::command::CommandStart::new(
 inventory::submit!(crate::command::CommandStart::new(&["IMAGECLIP"], || {
     Box::new(crate::modules::insert::pdf_clip::PdfClipCommand::image())
 }));
-
-inventory::submit!(crate::command::CommandStart::new(&["VPCLIP"], || Box::new(
-    crate::modules::layout::mview::MviewCommand::vpclip_select()
-)));
 
 fn start_ifc_v2_reload(app:&mut OpenCADStudio,command_text:&str,i:usize)->Option<Task<Message>> {
     #[cfg(target_arch="wasm32")]

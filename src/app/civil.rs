@@ -52,6 +52,29 @@ fn arch(document: &document::Document, handle: Handle) -> Option<&document::clas
     }
 }
 
+/// The drawing's own network label of class `dxf`: its typed form and its
+/// label style (the record's fourth reference). A new label is written in
+/// that form: the record's class run and settings come from a label the
+/// application saved, not from values made up here.
+fn network_label_form(document: &document::Document, dxf: &str) -> Option<(c3d::NetworkPartLabel, Handle)> {
+    document.entities().find_map(|e| match e {
+        EntityType::Extended(x) => match &x.data {
+            document::entities::ExtendedEntityData::Arch(a) if a.dxf_name == dxf => {
+                let label = a.network_part_label()?;
+                let style = a.typed_handles().get(3).map(|r| r.0).filter(|h| *h != 0)?;
+                Some((label, Handle::new(style)))
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// The refusal for a network label of class `dxf` the drawing has no form of.
+fn no_label_form(dxf: &str) -> String {
+    crate::tf!("The drawing has no {} to carry the new label's form and style.", dxf).into_owned()
+}
+
 /// The newest profile of `alignment`.
 fn newest_profile(document: &document::Document, alignment: Handle) -> Option<Handle> {
     arch(document, alignment)?
@@ -340,7 +363,9 @@ pub(in crate::app) fn vertices(entity: &EntityType) -> Result<Vec<(Vector3, f64)
 fn feature_line_vertices(document: &document::Document, line: Handle) -> Option<Vec<c3d::FeatureLineVertex>> {
     let container = arch(document, line)?.feature_line_container()?;
     let document::objects::ObjectType::Arch(o) = document.objects.get(&Handle::new(container))? else { return None };
-    let index = o.site_members().iter().position(|h| *h == line.value())?;
+    // A siteless line's own container lists no members.
+    let members = o.site_members();
+    let index = members.iter().position(|h| *h == line.value()).or_else(|| members.is_empty().then_some(0))?;
     let topology = o.topology()?;
     let mut run = topology.edges.get(index)?.clone();
     // A closed edge repeats its first point last.
@@ -582,6 +607,9 @@ fn alignment_label_group(
             }
             group.point_kinds = (1..=13).map(|k| 0x100 | k).collect();
         }
+        // The codec creates these from a recorded class run or record, which
+        // ADDALIGNMENTLABELGROUP does not offer.
+        Kind::StaEqu | Kind::DesignSpeed | Kind::SuperElevation | Kind::VerticalGeomPoint | Kind::Cant => return None,
     }
     (!group.labels.is_empty()).then_some(group)
 }
@@ -603,22 +631,12 @@ impl OpenCADStudio {
                 }
                 self.push_undo_snapshot(i, name);
                 let doc = &mut self.tabs[i].scene.session.document;
-                let mut failed = None;
-                for p in &req.points {
-                    match c3d::add_cogo_point(doc, None, Vector3::new(p.x, p.y, p.z), None, None, layer) {
-                        Ok(h) => changes.push((h, ChangeKind::Added)),
-                        Err(e) => {
-                            failed = Some(refused(e));
-                            break;
-                        }
-                    }
-                }
-                match failed {
-                    // Nothing written: the drawing is as it was.
-                    Some(error) if changes.is_empty() => return Err(error),
-                    Some(error) => format!("{} {error}", crate::tf!("{} point(s) created.", changes.len())),
-                    None => crate::tf!("{} point(s) created.", changes.len()).into_owned(),
-                }
+                // One pass over the point database for all of them.
+                let new: Vec<_> = req.points.iter().map(|p| (None, Vector3::new(p.x, p.y, p.z), None)).collect();
+                // Nothing written on a refusal: the drawing is as it was.
+                let handles = c3d::create::add_cogo_points(doc, &new, layer).map_err(refused)?;
+                changes.extend(handles.into_iter().map(|h| (h, ChangeKind::Added)));
+                crate::tf!("{} point(s) created.", changes.len()).into_owned()
             }
             "CREATEPOINTLABELSTYLE" => {
                 let points = req.objects[0].clone();
@@ -628,12 +646,22 @@ impl OpenCADStudio {
                     return Err(crate::t!("The text height must be positive and the color 1 to 255.").into_owned());
                 }
                 let orientation = req.text("orientation").and_then(|t| crate::modules::civil::LABEL_ORIENTATIONS.iter().position(|o| *o == t)).map(|o| o as i32);
+                // The height is given as plotted, as the style editor shows
+                // it: millimetres, or inches in an imperial drawing; the
+                // style keeps it in drawing units.
+                let units = self.tabs[i].scene.session.document.header.insertion_units;
+                let typed_mm = if matches!(units, 1 | 2 | 3 | 10 | 21) { 25.4 } else { 1.0 };
+                let height = match crate::entities::units::insunits_to_mm(units) {
+                    Some(unit_mm) if units != 0 => height.map(|h| h * typed_mm / unit_mm),
+                    _ => height,
+                };
+                let named = req.text("name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
                 self.push_undo_snapshot(i, name);
                 let doc = &mut self.tabs[i].scene.session.document;
-                // The first free "Point Label Style n".
+                // The name given, else the first free "Point Label Style n".
                 let mut k = 1;
                 let (style, h) = loop {
-                    let style = format!("Point Label Style {k}");
+                    let style = named.clone().unwrap_or_else(|| format!("Point Label Style {k}"));
                     let made = c3d::add_point_label_style(doc, &style, |s| {
                         if orientation.is_some() {
                             s.settings.orientation = orientation;
@@ -649,6 +677,9 @@ impl OpenCADStudio {
                     });
                     match made {
                         Ok(h) => break (style, h),
+                        Err(e) if named.is_some() && e.to_string().contains("exists") => {
+                            return Err(crate::tf!("A label style named {} already exists.", style).into_owned());
+                        }
                         Err(e) if k < 1000 && e.to_string().contains("exists") => k += 1,
                         Err(e) => return Err(refused(e)),
                     }
@@ -793,25 +824,32 @@ impl OpenCADStudio {
             "-CREATESURFACE" => {
                 let doc = &self.tabs[i].scene.session.document;
                 let cogo = c3d::cogo_points(doc);
+                // The first COGO point of each number, as a search from the start finds it.
+                let mut by_number = std::collections::HashMap::new();
+                for c in &cogo {
+                    by_number.entry(c.number).or_insert(c.position);
+                }
                 let mut points: Vec<Vector3> = Vec::new();
+                let mut taken = std::collections::HashSet::new();
                 for h in &req.objects[0] {
                     let p = match doc.get_entity(*h) {
                         Some(EntityType::Point(p)) => Some(p.location),
                         Some(EntityType::Extended(x)) => match &x.data {
                             document::entities::ExtendedEntityData::Arch(a) => a
                                 .cogo_point_number()
-                                .and_then(|n| cogo.iter().find(|c| c.number == n))
-                                .map(|c| c.position),
+                                .and_then(|n| by_number.get(&n).copied()),
                             _ => None,
                         },
                         _ => None,
                     };
                     // A surface takes one point per plan position.
-                    if let Some(p) = p.filter(|p| !points.iter().any(|q| q.x == p.x && q.y == p.y)) {
+                    // As `==` has it: -0.0 is 0.0 (+ 0.0 makes it so), and NaN matches nothing.
+                    if let Some(p) = p.filter(|p| p.x.is_nan() || p.y.is_nan() || taken.insert(((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()))) {
                         points.push(p);
                     }
                 }
-                if points.len() < 3 {
+                // Standard breaklines add their own vertices, so strings alone make a surface.
+                if points.len() < 3 && req.objects[1].is_empty() {
                     return Err(crate::t!("A surface needs three or more points apart in plan.").into_owned());
                 }
                 let count = points.len();
@@ -823,15 +861,20 @@ impl OpenCADStudio {
                     texts: texts.iter().map(|t| t.to_string()).collect(),
                     sources: sources.iter().map(|h| h.value()).collect(),
                 };
+                // A feature line's arcs become chords within 1 mm.
+                let mid_ordinate = 0.001 * 1000.0 / super::commands::units_mm(doc.header.insertion_units);
                 let lines = |sources: &[Handle]| c3d::TinLines {
                     objects: sources.len() as u32,
                     polylines: Vec::new(),
-                    mid_ordinate: 1.0,
+                    mid_ordinate,
                     maximum_distance: 0.0,
                     weeding_distance: 0.0,
                     weeding_angle: 0.0,
                 };
-                let mut definitions = vec![definition(c3d::TinOperation::AddPoints(points), &[], &[])];
+                let mut definitions = Vec::new();
+                if !points.is_empty() {
+                    definitions.push(definition(c3d::TinOperation::AddPoints(points), &[], &[]));
+                }
                 if let breaklines @ [_, ..] = req.objects[1].as_slice() {
                     let operation = c3d::TinOperation::Breaklines(c3d::TinBreaklineType::Standard, lines(breaklines));
                     definitions.push(definition(operation, &["Breaklines"], breaklines));
@@ -844,7 +887,10 @@ impl OpenCADStudio {
                 self.push_undo_snapshot(i, name);
                 let h = c3d::add_tin_surface_with(&mut self.tabs[i].scene.session.document, &surface, &definitions, false, layer).map_err(refused)?;
                 changes.push((h, ChangeKind::Added));
-                crate::tf!("Surface {} created from {} point(s).", surface, count).into_owned()
+                match req.objects[1].len() {
+                    0 => crate::tf!("Surface {} created from {} point(s).", surface, count).into_owned(),
+                    lines => crate::tf!("Surface {} created from {} point(s) and {} breakline(s).", surface, count, lines).into_owned(),
+                }
             }
             "CREATEPROFILE" => {
                 let alignment = *req.objects[0].first().ok_or("no alignment")?;
@@ -881,6 +927,84 @@ impl OpenCADStudio {
                 changes.push((alignment, ChangeKind::Modified));
                 changes.push((h, ChangeKind::Added));
                 crate::tf!("Profile {} created.", profile).into_owned()
+            }
+            "SURFACEINTERSECT" => {
+                let pick = |slot: usize| req.objects[slot].first().copied().ok_or_else(|| crate::t!("Select a TIN surface.").into_owned());
+                let (a, b) = (pick(0)?, pick(1)?);
+                let min_length = req.value("min_length", 0.001);
+                if min_length.is_nan() || min_length < 0.0 {
+                    return Err(crate::t!("The minimum length cannot be negative.").into_owned());
+                }
+                let layer = self.tabs[i].active_layer.clone();
+                // Worked out before the undo snapshot, so a refused pick leaves no empty undo step.
+                let result = crate::scene::surface_intersect::compute(&self.tabs[i].scene.session.document, a, b, min_length)?;
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                let (h, report) = crate::scene::surface_intersect::add(doc, a, b, &layer, min_length, &result)?;
+                changes.push((h, ChangeKind::Added));
+                let mut message = crate::tf!("Surface intersection: {} string(s), {} closed, {} long.", report.strings, report.closed, crate::entities::common::format_length(report.length)).into_owned();
+                if report.coincident_edges > 0 {
+                    message.push(' ');
+                    message.push_str(&crate::tf!("The surfaces coincide over {}, outlined by {} grey string(s).", crate::entities::common::format_area(report.coincident_area), report.coincident_edges));
+                }
+                message
+            }
+            "SURFACETIE" => {
+                use crate::scene::surface_tie::{self as tie, Corners, Missing, TieLink, TieSettings, TieSide};
+                let base = req.objects[0].first().copied().ok_or_else(|| crate::t!("Select a base string.").into_owned())?;
+                let target = req.objects[1].first().copied().ok_or_else(|| crate::t!("Select a TIN surface.").into_owned())?;
+                let slope = |key: &str, default: &str| tie::parse_slope(req.text(key).unwrap_or(default)).ok_or_else(|| crate::t!("A slope is 1 in x, x:1 or a percentage.").into_owned());
+                let (cut_grade, fill_grade) = (slope("cut", "1 in 2")?, slope("fill", "1 in 4")?);
+                let (interval, max_distance) = (req.value("interval", 1.0), req.value("max_distance", 50.0));
+                if !(interval > 0.0 && interval.is_finite() && max_distance > 0.0 && max_distance.is_finite()) {
+                    return Err(crate::t!("The interval and the longest batter must be more than 0.").into_owned());
+                }
+                let chainage = |key: &str| match req.text(key).map(str::trim) {
+                    None | Some(".") => Ok(None),
+                    Some(text) => crate::entities::common::parse_typed_length(text).filter(|v| v.is_finite()).map(Some).ok_or_else(|| crate::t!("A chainage is a number, or . for the end of the string.").into_owned()),
+                };
+                let (start, stop) = (chainage("start")?, chainage("stop")?);
+                if matches!((start, stop), (Some(a), Some(b)) if b < a) {
+                    return Err(crate::t!("The end chainage is before the start chainage.").into_owned());
+                }
+                let side = match req.text("side") {
+                    Some("Left") => TieSide::Left,
+                    Some("Both") => TieSide::Both,
+                    _ => TieSide::Right,
+                };
+                let corners = if req.text("corners") == Some("Square") { Corners::Square } else { Corners::Round };
+                let yes = |key: &str| req.text(key) == Some("Yes");
+                let settings = TieSettings { side, cut_grade, fill_grade, interval, corners, start, stop, max_distance, batter_lines: yes("lines") };
+                let link = TieLink { base, target, alignment: req.objects[2].first().copied(), surface: None, settings };
+                let layer = self.tabs[i].active_layer.clone();
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                let (h, report) = tie::create(doc, link, &layer, yes("surface"))?;
+                changes.push((h, ChangeKind::Added));
+                let mut message = crate::tf!("Surface tie: {} batter(s), {} daylight string(s).", report.stations, report.strings).into_owned();
+                if !report.missing.is_empty() {
+                    let why = |m: Missing| match m {
+                        Missing::OffSurface => crate::t!("off the surface"),
+                        Missing::NotReached => crate::t!("not reached"),
+                        Missing::InGap => crate::t!("in a gap"),
+                    };
+                    let mut listed: Vec<String> = report.missing.iter().take(20).map(|m| format!("{} ({})", crate::entities::common::format_length(m.chainage), why(m.why))).collect();
+                    if report.missing.len() > 20 {
+                        listed.push("...".into());
+                    }
+                    message.push(' ');
+                    message.push_str(&crate::tf!("No daylight at {} station(s): {}.", report.missing.len(), listed.join(", ")));
+                }
+                if report.trimmed > 0 {
+                    message.push(' ');
+                    message.push_str(&crate::tf!("{} batter(s) cut off at inside corners.", report.trimmed));
+                }
+                if let Some(surface) = report.surface {
+                    changes.push((surface, ChangeKind::Added));
+                    message.push(' ');
+                    message.push_str(&crate::t!("The batters' TIN surface is made too."));
+                }
+                message
             }
             "CREATESURFACEPROFILE" => {
                 let alignment = *req.objects[0].first().ok_or("no alignment")?;
@@ -1038,6 +1162,10 @@ impl OpenCADStudio {
                 c3d::set_feature_line_vertices(&mut self.tabs[i].scene.session.document, line, &vertices).map_err(refused)?;
                 // The site's container is written again: redraw everything.
                 crate::t!("Feature line edited.").into_owned()
+            }
+            "CREATEFEATURELINES" => {
+                self.start_feature_lines_from_objects(&req.objects[0])?;
+                return Ok(String::new());
             }
             "CREATEPARCELFROMOBJECTS" => {
                 self.start_parcel_from_objects(&req.objects[0], &req.picks[0])?;
@@ -1403,6 +1531,104 @@ impl OpenCADStudio {
                 }
                 crate::tf!("Pressure network {} created with {} pipe(s).", network, req.points.len() - 1).into_owned()
             }
+            "ADDPRESSUREPART" => {
+                let part = *req.objects[0].first().ok_or("no pressure part")?;
+                let at = *req.points.first().ok_or("no point")?;
+                let doc = &self.tabs[i].scene.session.document;
+                // A pressure part's first reference is its network.
+                let network = arch(doc, part)
+                    .and_then(|a| a.typed_handles().first().map(|r| r.0))
+                    .filter(|h| *h != 0)
+                    .map(Handle::new)
+                    .ok_or_else(|| crate::t!("The part names no pressure network.").into_owned())?;
+                let description = match req.text("part") {
+                    Some(d) => d.to_owned(),
+                    None => c3d::pressure_part_descriptions()
+                        .into_iter()
+                        .find(|d| !d.starts_with("pipe-"))
+                        .ok_or("no fitting")?
+                        .to_owned(),
+                };
+                let rotation = req.value("rotation", 0.0).to_radians();
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                let h = c3d::add_pressure_part(doc, network, &description, Vector3::new(at.x, at.y, at.z), rotation).map_err(refused)?;
+                changes.push((network, ChangeKind::Modified));
+                changes.push((h, ChangeKind::Added));
+                crate::tf!("{} added.", description).into_owned()
+            }
+            "ADDNETWORKPARTPLANLABEL" => {
+                let parts = req.objects[0].clone();
+                if parts.is_empty() {
+                    return Ok(String::new());
+                }
+                let doc = &self.tabs[i].scene.session.document;
+                let mut plan = Vec::new();
+                for part in parts {
+                    let dxf = if civil_class(doc.get_entity(part).ok_or("no part")?) == Some("AECC_PIPE") { "AECC_PIPE_LABEL" } else { "AECC_STRUCTURE_LABEL" };
+                    let (form, style) = network_label_form(doc, dxf).ok_or_else(|| no_label_form(dxf))?;
+                    plan.push((part, dxf, form, style));
+                }
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                for (part, dxf, form, style) in &plan {
+                    let h = if *dxf == "AECC_PIPE_LABEL" {
+                        c3d::add_pipe_label(doc, *part, *style, layer, form)
+                    } else {
+                        c3d::add_structure_label(doc, *part, *style, layer, form)
+                    }
+                    .map_err(refused)?;
+                    changes.push((h, ChangeKind::Added));
+                }
+                crate::tf!("{} network label(s) added.", plan.len()).into_owned()
+            }
+            "ADDSPANNINGPIPEPLANLABEL" => {
+                let pipe = *req.objects[0].first().ok_or("no pipe")?;
+                let members: Vec<Handle> = req.objects[1].iter().copied().filter(|h| *h != pipe).collect();
+                if members.is_empty() {
+                    return Err(crate::t!("A spanning label needs at least one further pipe or structure.").into_owned());
+                }
+                let dxf = "AECC_SPANNING_PIPE_LABEL";
+                let (form, style) = network_label_form(&self.tabs[i].scene.session.document, dxf).ok_or_else(|| no_label_form(dxf))?;
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                let h = c3d::add_spanning_pipe_label(doc, pipe, &members, style, layer, &form).map_err(refused)?;
+                changes.push((h, ChangeKind::Added));
+                crate::t!("Spanning pipe label added.").into_owned()
+            }
+            "ADDNETWORKPARTPROFLABEL" => {
+                let parts = req.objects[0].clone();
+                let view = *req.objects[1].first().ok_or("no profile view")?;
+                let doc = &self.tabs[i].scene.session.document;
+                let mut plan = Vec::new();
+                for drawn in parts {
+                    // The pipe or structure the drawn part shows: the reference that names one.
+                    let shown = arch(doc, drawn)
+                        .map(|a| a.typed_handles())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find_map(|r| doc.get_entity(Handle::new(r.0)).and_then(civil_class).filter(|c| matches!(*c, "AECC_PIPE" | "AECC_STRUCTURE")))
+                        .ok_or_else(|| crate::t!("A selected part in the profile view shows no pipe or structure.").into_owned())?;
+                    let dxf = if shown == "AECC_PIPE" { "AECC_PIPE_PROFILE_LABEL" } else { "AECC_STRUCTURE_PROFILE_LABEL" };
+                    let (form, style) = network_label_form(doc, dxf).ok_or_else(|| no_label_form(dxf))?;
+                    plan.push((drawn, dxf, form, style));
+                }
+                if plan.is_empty() {
+                    return Ok(String::new());
+                }
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                for (drawn, dxf, form, style) in &plan {
+                    let h = if *dxf == "AECC_PIPE_PROFILE_LABEL" {
+                        c3d::add_pipe_profile_label(doc, *drawn, view, *style, layer, form)
+                    } else {
+                        c3d::add_structure_profile_label(doc, *drawn, view, *style, layer, form)
+                    }
+                    .map_err(refused)?;
+                    changes.push((h, ChangeKind::Added));
+                }
+                crate::tf!("{} network label(s) added.", plan.len()).into_owned()
+            }
             "CREATESITE" => {
                 let description = req.text("description").unwrap_or("").to_owned();
                 let base = next_name(&self.tabs[i].scene.session.document, "AECC_PARCEL", "Site");
@@ -1630,23 +1856,6 @@ impl OpenCADStudio {
                 changes.push((h, ChangeKind::Added));
                 crate::t!("Parcel segment label added.").into_owned()
             }
-            "CREATEGRADINGGROUP" => {
-                let doc = &self.tabs[i].scene.session.document;
-                let members = req.objects[0].clone();
-                let group = next_name(doc, "AECC_GRADING_GROUP", "Grading Group");
-                self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.session.document;
-                // With gradings the group lists them (all grading from one site); without,
-                // the application's own fresh empty group.
-                let h = if members.is_empty() {
-                    c3d::create::add_grading_group_named(doc, &group)
-                } else {
-                    c3d::create::add_grading_group_with_members(doc, &group, &members)
-                }
-                .map_err(refused)?;
-                changes.push((h, ChangeKind::Added));
-                crate::tf!("Grading group {} created with {} member(s).", group, members.len()).into_owned()
-            }
             _ => return Err(crate::t!("Unknown civil command.").into_owned()),
         };
         self.tabs[i].dirty = true;
@@ -1767,9 +1976,11 @@ impl OpenCADStudio {
                     }
                 }
                 let doc = &self.tabs[i].scene.session.document;
-                // Coordinates as the drawing's units show them: 4 places, m or '.
+                // Coordinates as the drawing's units show them: its coordinate
+                // precision (4 places where it keeps none), m or '.
                 let unit = crate::modules::civil::point_alignment::unit_mark(doc.header.insertion_units);
-                let (n, e) = (format!("{:.4}{unit}", at.y), format!("{:.4}{unit}", at.x));
+                let places = c3d::ambient_precision(doc).coordinate.map_or(4, |p| p as usize);
+                let (n, e) = (format!("{:.*}{unit}", places, at.y), format!("{:.*}{unit}", places, at.x));
                 self.tabs[i].dirty = true;
                 self.tabs[i].scene.bump_entities(&[(point, ChangeKind::Added)]);
                 if echo {
@@ -1797,6 +2008,168 @@ impl OpenCADStudio {
                 Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
                 Err(e) => self.command_line.push_error(&e.to_string()),
                 Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// The Slope row of the selected pipes: the typed fall in percent
+    /// (`2`, `2%` or `-1.5 %`), each pipe's start held and its end's
+    /// elevation moved.
+    pub(super) fn commit_pipe_slope(&mut self) -> iced::Task<crate::app::Message> {
+        let i = self.active_tab;
+        let field = crate::entities::civil::PIPE_SLOPE;
+        self.tabs[i].properties.active_field = None;
+        let Some(typed) = self.tabs[i].properties.edit_buf.remove(&crate::ui::properties::FieldKey::Geom(field)) else {
+            return iced::Task::none();
+        };
+        let Some(percent) = typed.trim().trim_end_matches('%').trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+            self.command_line.push_error(&crate::t!("Invalid input"));
+            self.refresh_properties();
+            return iced::Task::none();
+        };
+        let handles = self.property_target_handles(i);
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            match c3d::set_pipe_slope(&mut self.tabs[i].scene.session.document, h, c3d::PipeSlope::Fall(percent / 100.0)) {
+                Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
+                Err(e) => self.command_line.push_error(&e.to_string()),
+                Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// An insertion-point row of the selected structures (Easting, Northing
+    /// or Elevation): the structure moves, its connected pipes' ends with it.
+    pub(super) fn commit_structure_position(&mut self, field: &'static str) -> iced::Task<crate::app::Message> {
+        use crate::entities::civil as cv;
+        let i = self.active_tab;
+        self.tabs[i].properties.active_field = None;
+        let Some(typed) = self.tabs[i].properties.edit_buf.remove(&crate::ui::properties::FieldKey::Geom(field)) else {
+            return iced::Task::none();
+        };
+        let Some(value) = typed.trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+            self.command_line.push_error(&crate::t!("Invalid input"));
+            self.refresh_properties();
+            return iced::Task::none();
+        };
+        let handles = self.property_target_handles(i);
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            let doc = &mut self.tabs[i].scene.session.document;
+            let at = match doc.get_entity(h) {
+                Some(EntityType::Extended(x)) => match &x.data {
+                    document::entities::ExtendedEntityData::Arch(a) => a.structure_position(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(mut at) = at else { continue };
+            match field {
+                cv::STRUCTURE_EASTING => at.x = value,
+                cv::STRUCTURE_NORTHING => at.y = value,
+                _ => at.z = value,
+            }
+            match c3d::set_structure_values(doc, h, &c3d::StructureValuesUpdate { insertion: Some(at), rotation: None }) {
+                Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
+                Err(e) => self.command_line.push_error(&e.to_string()),
+                Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// The Part Size row of the selected pipes: each takes the chosen
+    /// catalog size, its inverts kept.
+    pub(in crate::app) fn write_pipe_part_size(&mut self, size: String) -> iced::Task<crate::app::Message> {
+        let i = self.active_tab;
+        let handles = self.property_target_handles(i);
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            match c3d::set_pipe_part_size(&mut self.tabs[i].scene.session.document, h, &size) {
+                Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
+                Err(e) => self.command_line.push_error(&e.to_string()),
+                Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// A size field row of the selected structures (`field` one of
+    /// `STRUCTURE_SIZE_FIELDS`): each takes its family's size with that field
+    /// at `value` (inches) and its other size fields as they are.
+    pub(in crate::app) fn write_structure_part_size(&mut self, field: &'static str, value: String) -> iced::Task<crate::app::Message> {
+        use crate::entities::civil as cv;
+        let i = self.active_tab;
+        let Some(&(code, _, _)) = cv::STRUCTURE_SIZE_FIELDS.iter().find(|f| f.1 == field) else {
+            return iced::Task::none();
+        };
+        let Some(value) = value.trim().trim_end_matches('"').trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+            self.command_line.push_error(&crate::t!("Invalid input"));
+            self.refresh_properties();
+            return iced::Task::none();
+        };
+        let handles = self.property_target_handles(i);
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            let doc = &mut self.tabs[i].scene.session.document;
+            let size = match doc.get_entity(h) {
+                Some(EntityType::Extended(x)) => match &x.data {
+                    document::entities::ExtendedEntityData::Arch(a) => cv::structure_part_size(a, doc),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((family, mut values)) = size else { continue };
+            match values.iter_mut().find(|v| v.0 == code) {
+                Some(slot) => slot.1 = value,
+                None => continue,
+            }
+            match c3d::set_structure_part_size(doc, h, &family, &values) {
+                Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
+                Err(e) => self.command_line.push_error(&e.to_string()),
+                Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// The Style row of the selected surfaces: each TIN, grid or volume
+    /// surface gets the surface style of that name, or a copy of its own.
+    pub(in crate::app) fn write_surface_style(&mut self, value: String) -> iced::Task<crate::app::Message> {
+        if value == crate::entities::civil::new_surface_style_entry() {
+            return self.copy_surface_styles();
+        }
+        let i = self.active_tab;
+        let handles = self.property_target_handles(i);
+        let choices = crate::entities::civil::surface_style_choices(&self.tabs[i].scene.session.document);
+        let Some(style) = choices.iter().find(|s| s.0 == value).map(|s| s.1) else {
+            return iced::Task::none();
+        };
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            let doc = &mut self.tabs[i].scene.session.document;
+            if c3d::surface_style(doc, h).is_none_or(|s| s == style) {
+                continue;
+            }
+            if let Err(e) = c3d::set_surface_style(doc, h, style) {
+                self.command_line.push_error(&e.to_string());
             }
         }
         self.tabs[i].dirty = true;

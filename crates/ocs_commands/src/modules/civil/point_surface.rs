@@ -49,10 +49,10 @@ fn is_surface(e: &EntityType) -> bool {
 }
 
 /// A TIN surface: its name, drawn triangles and the contours its style shows.
-struct Surface {
-    handle: Handle,
-    name: String,
-    triangles: Vec<[DVec3; 3]>,
+pub struct Surface {
+    pub handle: Handle,
+    pub name: String,
+    pub triangles: Vec<[DVec3; 3]>,
     contours: Vec<Vec<DVec3>>,
 }
 
@@ -86,7 +86,7 @@ fn along(run: &[DVec3], distance: f64) -> Vec<DVec2> {
 }
 
 impl Surface {
-    fn of(e: &EntityType, document: &document::Document) -> Option<Surface> {
+    pub fn of(e: &EntityType, document: &document::Document) -> Option<Surface> {
         let EntityType::Extended(x) = e else { return None };
         let ExtendedEntityData::Arch(a) = &x.data else { return None };
         if a.dxf_name != "AECC_TIN_SURFACE" {
@@ -139,7 +139,7 @@ impl Surface {
     }
 
     /// The surface's elevation at `p`; none outside it.
-    fn elevation(&self, p: DVec2) -> Option<f64> {
+    pub fn elevation(&self, p: DVec2) -> Option<f64> {
         self.triangles.iter().find_map(|[a, b, c]| {
             let (a2, b2, c2) = (a.truncate(), b.truncate(), c.truncate());
             let d = (b2 - a2).perp_dot(c2 - a2);
@@ -175,6 +175,9 @@ enum Step {
 
 pub struct SurfacePointCommand {
     kind: Kind,
+    /// Decimal places of the grid rotation and spacing defaults: the
+    /// drawing's angle precision (measured: 1 and 0 places give `5.0`, `5`).
+    angle_places: usize,
     step: Step,
     surfaces: Vec<Surface>,
     surface: Option<usize>,
@@ -208,6 +211,7 @@ impl SurfacePointCommand {
         let surfaces: Vec<Surface> = document.entities().filter_map(|e| Surface::of(e, document)).collect();
         let mut c = SurfacePointCommand {
             kind,
+            angle_places: document::classes::civil::ambient_precision(document).angle.map_or(4, |p| p as usize),
             step: Step::Surface,
             surface: None,
             surfaces,
@@ -426,12 +430,12 @@ impl CadCommand for SurfacePointCommand {
             Step::SurfacePick => t("Select Surface:"),
             Step::Location => t("Please specify a location for the new point:"),
             Step::Base => t("Specify a grid basepoint:"),
-            Step::Rotation => crate::tf!("Grid rotation <{:.4} (d)>:", self.rotation.to_degrees()).into_owned(),
-            Step::XSpacing => crate::tf!("Grid X spacing <{:.4}>:", self.x_spacing).into_owned(),
-            Step::YSpacing => crate::tf!("Grid Y spacing <{:.4}>:", self.y_spacing).into_owned(),
+            Step::Rotation => crate::tf!("Grid rotation <{} (d)>:", format!("{:.*}", self.angle_places, self.rotation.to_degrees())).into_owned(),
+            Step::XSpacing => crate::tf!("Grid X spacing <{}>:", format!("{:.*}", self.angle_places, self.x_spacing)).into_owned(),
+            Step::YSpacing => crate::tf!("Grid Y spacing <{}>:", format!("{:.*}", self.angle_places, self.y_spacing)).into_owned(),
             Step::UpperRight => t("Specify the upper right location for the grid:"),
             Step::Change => t("Change the size or rotation of the grid/grid squares [Yes/No] <No>:"),
-            Step::Distance => crate::tf!("Distance between points <{:.4}>:", self.distance).into_owned(),
+            Step::Distance => crate::tf!("Distance between points <{}>:", format!("{:.*}", self.angle_places, self.distance)).into_owned(),
             Step::Polyline => t("Select a polyline or contour:"),
             Step::Description => crate::tf!("Enter a point description <{}>:", self.description.as_deref().unwrap_or(".")).into_owned(),
         }

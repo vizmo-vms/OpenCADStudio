@@ -7,14 +7,17 @@ use super::{
     wire::{self, SavedIfcXrefSnapshotV1},
 };
 use crate::io::xref::{self as host, XrefRead};
-use bim_drawing::input::ProjectionProfile;
+use bim_drawing::{
+    compare::{AssociationComparison, ComparisonLineIndex, PointOutcome, PointQuery},
+    input::ProjectionProfile,
+};
 use document::{
     objects::{AssociativeData, ObjectType},
     types::{Transform, Vector3},
     Document, EntityType, Handle,
 };
 use ocs_ifc::{
-    comparison::{capture_view, project_cad_slice},
+    comparison::project_cad_slice,
     CadPlan, PlanModel,
 };
 use std::{
@@ -29,6 +32,7 @@ pub struct PendingReload {
     pub view: View,
     pub bootstrap: bool,
     pub guard: Option<transaction::ReloadGuard>,
+    pub(in super::super) restore_only: bool,
 }
 #[derive(Clone, Debug)]
 pub struct ReloadSummary {
@@ -41,6 +45,7 @@ pub struct ReloadSummary {
 pub struct PendingUpgrade {
     pub new_unresolved_dimensions: usize,
     pub new_unresolved_references: usize,
+    pub partial_projection: bool,
     pub name: String,
     pub block: Handle,
     pub path: String,
@@ -49,7 +54,13 @@ pub struct PendingUpgrade {
 }
 impl PendingUpgrade {
     pub fn accept(&self, doc: &mut Document) -> Result<ReloadSummary, String> {
-        match apply(doc, &self.name, self.block, &self.read, true)? {
+        match apply(
+            doc,
+            &self.name,
+            self.block,
+            &self.read,
+            ApplyMode::ChooseMethod,
+        )? {
             Applied::Committed(s) => Ok(s),
             Applied::Preview(_) => Err("IFC upgrade was not accepted".into()),
         }
@@ -60,6 +71,13 @@ pub enum Applied {
     Preview(PendingUpgrade),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApplyMode {
+    Materialize,
+    Reload,
+    ChooseMethod,
+}
+
 /// Compute an overview result on a disposable clone, without changing the host.
 pub fn review(
     doc: &Document,
@@ -68,7 +86,7 @@ pub fn review(
     read: &XrefRead,
 ) -> Result<PendingUpgrade, String> {
     let mut candidate = doc.clone();
-    let summary = match apply(&mut candidate, name, block, read, true)? {
+    let summary = match apply(&mut candidate, name, block, read, ApplyMode::ChooseMethod)? {
         Applied::Committed(summary) => summary,
         Applied::Preview(_) => return Err("Unexpected IFC review state".into()),
     };
@@ -94,6 +112,9 @@ pub fn review(
     Ok(PendingUpgrade {
         new_unresolved_dimensions: additional_dimensions.len(),
         new_unresolved_references: additional.len(),
+        partial_projection: read.ifc_reload.as_ref().is_some_and(|pending| {
+            pending.packet.view.completion == bim_drawing::output::Completion::Partial
+        }),
         name: name.into(),
         block,
         path,
@@ -152,29 +173,32 @@ pub fn initial(
     path: &Path,
     view: &View,
 ) -> Result<(document::ReadOutcome, PendingReload), String> {
+    initial_with_preview(model, path, view, None)
+}
+
+pub(crate) fn initial_with_preview(
+    model: &PlanModel,
+    path: &Path,
+    view: &View,
+    preview: Option<std::sync::Arc<ocs_ifc::preview::Full>>,
+) -> Result<(document::ReadOutcome, PendingReload), String> {
     let token = view.token.as_deref().ok_or("Missing tracked IFC scope")?;
     let file = path.file_name().unwrap_or_default().to_string_lossy();
-    let slice = project_cad_slice(
+    let slice = ocs_ifc::comparison::project_cad_slice_with_preview(
         model,
         &file,
         view.elevation(model)?,
         view.depth,
         view.profile,
         token,
+        preview,
     )?;
     if slice.cad.entities.is_empty() {
         return Err("No lines at this cut height or within the view depth.".into());
     }
-    let captured = capture_view(&slice).map_err(|e| e.to_string())?;
-    let digest = captured
-        .sources
-        .first()
-        .ok_or("Missing IFC source")?
-        .revision
-        .clone();
-    let mut staged = reconcile::stage_initial(&slice, &digest, token, &BTreeSet::new())?;
+    let mut staged = reconcile::stage_initial(&slice, slice.source_revision(), token, &BTreeSet::new())?;
     record_diagnostics(model, &staged.cad, &mut staged.packet, None);
-    let outcome = source_document(staged.cad, &staged.packet, &model.preparation_warnings)?;
+    let outcome = source_document(view.layers, staged.cad, &staged.packet, &model.preparation_warnings)?;
     Ok((
         outcome,
         PendingReload {
@@ -182,9 +206,52 @@ pub fn initial(
             baseline: None,
             view: view.tracked(view.profile, token)?,
             bootstrap: false,
+            restore_only: false,
             guard: None,
         },
     ))
+}
+
+/// Only rebuild a stripped, previously accepted display block. A loaded
+/// reference, changed IFC, old recipe or incomplete binding takes the normal path.
+pub(in super::super) fn restore_saved(
+    bytes: &[u8],
+    path: &Path,
+    view: &View,
+    doc: &Document,
+    block: Handle,
+    preview: Option<storage::InstalledSnapshot>,
+) -> Option<(document::ReadOutcome, PendingReload)> {
+    if view.profile != ProjectionProfile::Current
+        || view.accepted_generation != Some(4)
+        || doc.entities().any(|e| e.common().owner_handle == block)
+    {
+        return None;
+    }
+    let token = view.token.as_ref()?;
+    let (guard, saved) = transaction::ReloadGuard::capture_with_preview(doc, block, preview).ok()?;
+    let packet = saved?;
+    if &packet.token != token || packet.schema != 4
+        || packet.view.context.view.depth_metres != view.depth
+        || packet.view.sources.first()?.revision != packet.source_digest
+    {
+        return None;
+    }
+    let diagnostics = packet.diagnostics.as_ref()?;
+    let plan = ocs_ifc::comparison::restore_cad_plan(
+        bytes, path.file_name()?.to_str()?, &view.project, &view.storey,
+        view.cut, &packet.view,
+    )?;
+    let plan = reconcile::bind_lines(plan, &packet, &BTreeSet::new()).ok()?;
+    let source = source_document(view.layers, plan, &packet, &diagnostics.messages).ok()?;
+    Some((source, PendingReload {
+        baseline: Some(packet.clone()),
+        packet,
+        view: view.clone(),
+        bootstrap: false,
+        guard: Some(guard),
+        restore_only: true,
+    }))
 }
 
 pub fn prepare(
@@ -194,8 +261,8 @@ pub fn prepare(
     doc: &Document,
     block: Handle,
 ) -> Result<(document::ReadOutcome, PendingReload), String> {
-    let saved = storage::read_snapshot(doc, block)?;
-    let guard = Some(transaction::ReloadGuard::capture(doc, block)?);
+    let (guard, saved) = transaction::ReloadGuard::capture_with_snapshot(doc, block)?;
+    let guard = Some(guard);
     let model = input.model();
     if let Some(token) = &view.token {
         let previous = saved.ok_or("Tracked IFC view has no saved comparison snapshot")?;
@@ -234,7 +301,7 @@ pub fn prepare(
         if let Some(refusal) = next.reuse_refusal {
             warnings.push(format!("IFC line bindings were not reused: {refusal}"));
         }
-        let out = source_document(next.cad, &next.packet, &warnings)?;
+        let out = source_document(view.layers, next.cad, &next.packet, &warnings)?;
         Ok((
             out,
             PendingReload {
@@ -242,6 +309,7 @@ pub fn prepare(
                 baseline: Some(previous),
                 view: target,
                 bootstrap: false,
+                restore_only: false,
                 guard,
             },
         ))
@@ -271,6 +339,7 @@ pub fn prepare(
         );
         let target = view.tracked(ProjectionProfile::Current, &token)?;
         let out = source_document(
+            view.layers,
             upgrade.next.cad,
             &upgrade.next.packet,
             &model.preparation_warnings,
@@ -282,27 +351,50 @@ pub fn prepare(
                 baseline: Some(upgrade.baseline),
                 view: target,
                 bootstrap: true,
+                restore_only: false,
                 guard,
             },
         ))
     }
 }
 
+// The stored comparison recipe still records IFC-TERRAIN for site-only
+// spans. Resolve the visible layer without changing that evidence or its keys.
+fn display_role(
+    layers: ocs_ifc::layers::LayerMode,
+    line: &bim_drawing::compare::ComparisonLine,
+) -> Option<&str> {
+    use bim_drawing::output::ProjectionRole;
+    let style = line.presentation.style.as_deref()?;
+    if layers == ocs_ifc::layers::LayerMode::Standard && style == ocs_ifc::TERRAIN_LAYER {
+        Some(match line.role {
+            ProjectionRole::Cut => ocs_ifc::CUT_LAYER,
+            ProjectionRole::Projected => ocs_ifc::PROJECTION_LAYER,
+        })
+    } else {
+        Some(style)
+    }
+}
+
 fn source_document(
-    cad: CadPlan,
+    layers: ocs_ifc::layers::LayerMode,
+    mut cad: CadPlan,
     packet: &SavedIfcXrefSnapshotV1,
     warnings: &[String],
 ) -> Result<document::ReadOutcome, String> {
-    wire::encode_packet(packet)?;
     let mut doc = Document::new();
     doc.header.insertion_units = 4;
     super::super::register_app(&mut doc, ocs_ifc::source::APPLICATION);
-    for (name, weight) in ocs_ifc::LAYERS {
-        let mut layer = document::tables::Layer::new(name);
-        layer.handle = doc.allocate_handle();
-        layer.line_weight = document::types::LineWeight::from_value(weight);
-        doc.layers.add(layer).map_err(|e| e.to_string())?;
+    if layers == ocs_ifc::layers::LayerMode::Standard {
+        for (entity, line) in cad.entities.iter_mut().zip(&packet.view.lines) {
+            if entity.common().layer == ocs_ifc::TERRAIN_LAYER {
+                entity.common_mut().layer = display_role(layers, line)
+                    .ok_or("Missing IFC comparison style")?.to_owned();
+            }
+        }
     }
+    // Layer zero in a referenced block inherits the host INSERT's layer.
+    layers.apply(&mut doc, &mut cad.entities, "0")?;
     for warning in warnings.iter().chain(&cad.warnings) {
         doc.notifications.notify(
             document::notification::NotificationType::Warning,
@@ -312,7 +404,7 @@ fn source_document(
     for entity in cad.entities {
         doc.add_entity(entity).map_err(|e| e.to_string())?;
     }
-    validate_source(&doc, packet)?;
+    validate_source(&doc, packet, layers)?;
     let stats = document::ReadStats {
         stream_completed: true,
         output_entities: packet.view.lines.len(),
@@ -320,8 +412,8 @@ fn source_document(
     };
     Ok(document::ReadOutcome::new(doc, stats))
 }
-fn validate_source(doc: &Document, p: &SavedIfcXrefSnapshotV1) -> Result<(), String> {
-    wire::encode_packet(p)?;
+fn validate_source(doc: &Document, p: &SavedIfcXrefSnapshotV1, layers: ocs_ifc::layers::LayerMode) -> Result<(), String> {
+    wire::validate(p)?;
     if doc.entities().count() != p.view.lines.len() {
         return Err("Staged IFC source/snapshot count mismatch".into());
     }
@@ -348,7 +440,9 @@ fn validate_source(doc: &Document, p: &SavedIfcXrefSnapshotV1) -> Result<(), Str
         if ends != p.view.lines[i].ends_metres
             || line.start.z != 0.
             || line.end.z != 0.
-            || p.view.lines[i].presentation.style.as_deref() != Some(line.common.layer.as_str())
+            || display_role(layers, &p.view.lines[i])
+                .map(|role| layers.name(&line.common, role, "0")).as_deref()
+                != Some(line.common.layer.as_str())
             || keys.len() != 1
             || u64::from_str_radix(keys[0], 16).ok() != Some(h.value())
         {
@@ -404,6 +498,117 @@ fn local_hint(doc: &Document, chain: &[Handle], hint: Vector3) -> Option<[f64; 2
         .inverse()
         .transform_point3(glam::DVec3::new(hint.x, hint.y, hint.z));
     (p.is_finite() && p.z.abs() <= 0.001).then_some([p.x, p.y])
+}
+
+/// The CAD reference is already separated into its INSERT chain and old
+/// source key. Whole-stroke matches keep their existing native snap field
+/// handling. Resolve only the points that otherwise lose their source line.
+fn remap_retired_anchors(
+    doc: &mut Document,
+    block: Handle,
+    previous: &SavedIfcXrefSnapshotV1,
+    current: &SavedIfcXrefSnapshotV1,
+) {
+    if previous.view.context.generation.semantics.revision != "4"
+        || current.view.context.generation.semantics.revision != "4"
+    {
+        return;
+    }
+    let baseline = reconcile::visibility_bias_baseline(&previous.view, &current.view);
+    let policy = reconcile::policy();
+    let Ok(mut comparison) = AssociationComparison::new(
+        baseline.as_ref().unwrap_or(&previous.view),
+        &current.view,
+        previous.features.as_ref(),
+        current.features.as_ref(),
+        &policy,
+    ) else {
+        return;
+    };
+    let old: HashMap<_, _> = previous
+        .source_handles
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.value(), i))
+        .collect();
+    let current_keys: HashSet<_> = current.source_handles.iter().map(|h| h.value()).collect();
+    let inserts = host::xref_inserts(doc, block);
+    let mut changes = Vec::new();
+    for (handle, object) in &doc.objects {
+        let ObjectType::Associative(object) = object else {
+            continue;
+        };
+        let AssociativeData::DimensionAssociation(association) = &object.data else {
+            continue;
+        };
+        for (slot, references) in association.references.iter().enumerate() {
+            for (index, reference) in references.iter().enumerate() {
+                let [path] = reference.xref_paths.as_slice() else {
+                    continue;
+                };
+                if !reference.xrefs.last().is_some_and(|h| inserts.contains(h)) {
+                    continue;
+                }
+                let Ok(key) = u64::from_str_radix(path.trim(), 16) else {
+                    continue;
+                };
+                if current_keys.contains(&key) {
+                    continue;
+                }
+                let Some(&line) = old.get(&key) else { continue };
+                let Some((snap, point)) =
+                    anchors::point_query(reference, previous.view.lines[line].ends_metres)
+                else {
+                    continue;
+                };
+                let Some(transform) = chain_transform(doc, &reference.xrefs) else {
+                    continue;
+                };
+                let query = PointQuery {
+                    previous_result_id: previous.view.result_id.clone(),
+                    previous_line: ComparisonLineIndex(line),
+                    point_metres: point,
+                    snap,
+                };
+                let Ok(PointOutcome::Resolved {
+                    point_metres,
+                    current_line,
+                    ..
+                }) = comparison.resolve_point(&query)
+                else {
+                    continue;
+                };
+                let mut reference = reference.clone();
+                let Some([x, y]) = anchors::encode_point(
+                    &mut reference,
+                    snap,
+                    current.view.lines[current_line.0].ends_metres,
+                    point_metres,
+                    policy.endpoint_tolerance_metres,
+                ) else {
+                    continue;
+                };
+                let m = &transform.matrix.m;
+                let matrix = glam::DMat4::from_cols_array_2d(&std::array::from_fn(|c| {
+                    std::array::from_fn(|r| m[r][c])
+                }));
+                let hint = matrix.transform_point3(glam::DVec3::new(x * 1000., y * 1000., 0.));
+                if hint.is_finite() {
+                    reference.osnap_point = Vector3::new(hint.x, hint.y, hint.z);
+                    reference.xref_paths[0] =
+                        format!("{:X}", current.source_handles[current_line.0].value());
+                    changes.push((*handle, slot, index, reference));
+                }
+            }
+        }
+    }
+    for (handle, slot, index, reference) in changes {
+        if let Some(ObjectType::Associative(object)) = doc.objects.get_mut(&handle) {
+            if let AssociativeData::DimensionAssociation(association) = &mut object.data {
+                association.references[slot][index] = reference;
+            }
+        }
+    }
 }
 
 // Bootstrap cannot infer historical endpoint order from today's v2 generator.
@@ -503,6 +708,7 @@ fn qualify_bootstrap(
 }
 
 fn retire_keys(
+    layers: ocs_ifc::layers::LayerMode,
     source: &mut Document,
     p: &mut SavedIfcXrefSnapshotV1,
     keys: &BTreeSet<u64>,
@@ -548,7 +754,7 @@ fn retire_keys(
         source.add_entity(entity).map_err(|e| e.to_string())?;
         *handle = fresh;
     }
-    validate_source(source, p)
+    validate_source(source, p, layers)
 }
 
 pub fn apply(
@@ -556,16 +762,29 @@ pub fn apply(
     name: &str,
     block: Handle,
     read: &XrefRead,
-    accept: bool,
+    mode: ApplyMode,
 ) -> Result<Applied, String> {
+    let accept = mode == ApplyMode::ChooseMethod;
     let pending = read
         .ifc_reload
         .as_ref()
         .ok_or("Missing staged IFC reload")?;
-    // Initial staging is also used for an explicit frozen-V1 upgrade. Unlike
-    // a first attach, a reviewed/reloaded target already has accepted state.
-    // Never retire that state or its anchors using topology-partial output.
-    if pending.packet.view.completion != bim_drawing::output::Completion::Complete
+    if pending.restore_only && mode != ApplyMode::Materialize {
+        return Err("Saved IFC restoration cannot replace a live reference".into());
+    }
+    use bim_drawing::output::Completion;
+    // A saved partial view can be rematerialized only if staging proved the
+    // same source and every accepted stroke and source key are identical.
+    let restoring = pending.baseline.as_ref().is_some_and(|previous| {
+        previous.view.completion == Completion::Partial
+            && previous.source_digest == pending.packet.source_digest
+            && previous.source_handles == pending.packet.source_handles
+    });
+    // Opening a drawing may restore its accepted result. An explicit reload
+    // can publish revised, usable linework, even with localized warnings.
+    if mode == ApplyMode::Materialize
+        && pending.packet.view.completion == Completion::Partial
+        && !restoring
         && (pending.guard.is_some()
             || pending.baseline.is_some()
             || storage::read_snapshot(doc, block)?.is_some()
@@ -647,9 +866,9 @@ pub fn apply(
         validate_loaded_copies(doc, block, previous)?;
     }
     let mut source = out.document.clone();
-    validate_source(&source, &packet)?;
+    validate_source(&source, &packet, pending.view.layers)?;
     if pending.baseline.is_none() {
-        retire_keys(&mut source, &mut packet, &historical)?;
+        retire_keys(pending.view.layers, &mut source, &mut packet, &historical)?;
     }
     if pending.bootstrap {
         let mut probe = doc.clone();
@@ -676,10 +895,10 @@ pub fn apply(
                 .filter(|h| historical.contains(&h.value()) && !baseline.source_handles.contains(h))
                 .map(|h| h.value()),
         );
-        retire_keys(&mut source, &mut packet, &rejected)?;
+        retire_keys(pending.view.layers, &mut source, &mut packet, &rejected)?;
     }
     let (candidate, summary) =
-        transaction::stage_reload(doc, block, &guard, &packet, |candidate| {
+        transaction::stage_materialization(doc, block, &guard, &packet, pending.restore_only, |candidate| {
             host::store_references_by_source(candidate, block);
             if pending.bootstrap {
                 qualify_bootstrap(
@@ -690,6 +909,10 @@ pub fn apply(
                         .as_ref()
                         .ok_or("Missing v2 key recovery baseline")?,
                 );
+            } else if mode != ApplyMode::Materialize {
+                if let Some(previous) = &pending.baseline {
+                    remap_retired_anchors(candidate, block, previous, &packet);
+                }
             }
             let kept = host::snapshot_dependent_layers(candidate, name);
             host::unload_reference(candidate, block.value())?;
@@ -808,7 +1031,7 @@ pub fn apply(
     Ok(Applied::Committed(summary))
 }
 
-fn validate_loaded_copies(
+pub(super) fn validate_loaded_copies(
     doc: &Document,
     block: Handle,
     previous: &SavedIfcXrefSnapshotV1,

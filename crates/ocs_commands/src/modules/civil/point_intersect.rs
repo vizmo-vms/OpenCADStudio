@@ -108,6 +108,9 @@ enum Step {
 
 pub struct IntersectionPointCommand {
     kind: Kind,
+    /// Decimal places of the radius and offset defaults: the drawing's
+    /// unitless precision (measured: `<0.00000000>` with 8).
+    unitless: usize,
     /// Which of the two shapes is being asked.
     leg: usize,
     step: Step,
@@ -227,7 +230,7 @@ pub(super) fn bearing_text(azimuth: f64) -> String {
 /// lie on its arc (`curvature` signed, positive to the left); a spiral's
 /// heading changes quadratically, so each step turns by the mean of the
 /// turns at its two ends (extrapolated at the piece's ends).
-fn piece_sweeps(kind: document::classes::civil::AlignmentPiece, curvature: f64, points: &[[f64; 2]]) -> Vec<f64> {
+pub fn piece_sweeps(kind: document::classes::civil::AlignmentPiece, curvature: f64, points: &[[f64; 2]]) -> Vec<f64> {
     use document::classes::civil::AlignmentPiece;
     let m = points.len().saturating_sub(1);
     let chord = |i: usize| glam::DVec2::from(points[i + 1]) - glam::DVec2::from(points[i]);
@@ -295,11 +298,19 @@ pub fn site_line_curve(document: &document::Document, e: &EntityType) -> Option<
         return None;
     }
     let handle = e.common().handle.value();
+    // A siteless feature line's own container lists no members.
+    let own = match e {
+        EntityType::Extended(x) => match &x.data {
+            document::entities::ExtendedEntityData::Arch(a) => a.feature_line_container(),
+            _ => None,
+        },
+        _ => None,
+    };
     document.objects.values().find_map(|o| {
         let document::objects::ObjectType::Arch(a) = o else { return None };
         let members = a.site_members();
-        let index = members.iter().position(|h| *h == handle)?;
-        let topology = a.topology().filter(|t| t.edges.len() == members.len())?;
+        let index = members.iter().position(|h| *h == handle).or_else(|| (members.is_empty() && own == Some(a.handle.value())).then_some(0))?;
+        let topology = a.topology().filter(|t| t.edges.len() == members.len().max(1))?;
         let mut run = topology.edges.get(index)?.clone();
         // A closed edge repeats its first point last.
         let closed = topology.edge_flags.get(index).is_some_and(|f| f & 1 != 0);
@@ -412,6 +423,7 @@ impl IntersectionPointCommand {
     pub fn new(kind: Kind) -> Self {
         let mut c = Self {
             kind,
+            unitless: 3,
             leg: 0,
             step: Step::Start,
             first: None,
@@ -429,6 +441,12 @@ impl IntersectionPointCommand {
         };
         c.begin_leg(0);
         c
+    }
+
+    /// The prompt defaults with the drawing's precision.
+    pub fn with_precisions(mut self, document: &document::Document) -> Self {
+        self.unitless = document::classes::civil::ambient_precision(document).unitless.map_or(3, |p| p as usize);
+        self
     }
 
     fn current(&self) -> Leg {
@@ -543,10 +561,10 @@ impl CadCommand for IntersectionPointCommand {
             Step::Quadrant => t("Specify quadrant (1-4) or [aZimuth/Angle]:"),
             Step::Bearing(_) => t("Specify bearing or [aZimuth/Angle]:"),
             Step::Azimuth => t("Specify azimuth or [Bearing/Angle]:"),
-            Step::Offset => crate::tf!("Specify an offset <{:.3}>:", self.offset).into_owned(),
-            Step::OffsetSecond(_) => crate::tf!("Specify second point <{:.3}>:", self.offset).into_owned(),
+            Step::Offset => crate::tf!("Specify an offset <{}>:", format!("{:.*}", self.unitless, self.offset)).into_owned(),
+            Step::OffsetSecond(_) => crate::tf!("Specify second point <{}>:", format!("{:.*}", self.unitless, self.offset)).into_owned(),
             Step::Centre => t("Please specify a location for the radial point:"),
-            Step::Radius => crate::tf!("Enter radius <{:.3}>:", self.radius).into_owned(),
+            Step::Radius => crate::tf!("Enter radius <{}>:", format!("{:.*}", self.unitless, self.radius)).into_owned(),
             Step::Object if self.current() == Leg::Alignment => t("Select an alignment object:"),
             Step::Object => t("Select an arc, line, polyline, lot line, or feature line:"),
             Step::Perpendicular => t("Please specify a location for the perpendicular point:"),

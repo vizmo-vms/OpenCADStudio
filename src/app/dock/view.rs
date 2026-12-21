@@ -638,6 +638,16 @@ impl OpenCADStudio {
         floating: bool,
         tab: &'a DocumentTab,
     ) -> Element<'a, Message> {
+        crate::ui::panel_focus::panel_scope(id, self.panel_content(id, width, floating, tab))
+    }
+
+    fn panel_content<'a>(
+        &'a self,
+        id: crate::ui::dock::PanelId,
+        width: f32,
+        floating: bool,
+        tab: &'a DocumentTab,
+    ) -> Element<'a, Message> {
         let chrome = crate::ui::dock::Chrome {
             auto_collapse: self.dock_ui.dock.auto_hides(id),
             floating,
@@ -774,16 +784,24 @@ impl OpenCADStudio {
                     .scene
                     .session.active_viewport
                     .filter(|_| tab.scene.session.current_layout != "Model");
+                let document = &tab.scene.session.document;
+                let plot_styles = (!document.header.plotstyle_mode)
+                    .then(|| crate::app::properties::plot_style_entries(document).unwrap_or(&[]));
                 tab.layers.view_panel(
                     self.layer_manager.layer_name_col_w,
                     &self.layer_manager.layer_col_w,
                     width,
                     chrome,
                     active_vp,
+                    plot_styles,
                 )
             }
             crate::ui::dock::PanelId::Laywalk => self.layer_walk_view(tab, width, chrome),
             crate::ui::dock::PanelId::QuickCalc => self.quick_calc_view(tab, width, chrome),
+            crate::ui::dock::PanelId::DesignCenter => match self.dialogs.design_center.as_ref() {
+                Some(state) => crate::ui::window::design_center::view(state, width, chrome),
+                None => iced::widget::Space::new().into(),
+            },
             crate::ui::dock::PanelId::Assistant => self.assistant_view(width, chrome),
             crate::ui::dock::PanelId::CreatePoints => {
                 let groups: Vec<(String, usize)> = crate::app::commands::point_tools::point_groups(&tab.scene.session.document)
@@ -795,6 +813,10 @@ impl OpenCADStudio {
             crate::ui::dock::PanelId::TraverseEditor => crate::ui::traverse_editor::view(&self.palettes.traverse, width, chrome),
             crate::ui::dock::PanelId::ParcelLayoutTools => crate::ui::window::parcel_dialogs::view_layout_panel(&self.palettes.parcel_layout, width, chrome),
             crate::ui::dock::PanelId::ParcelLayoutParameters => crate::ui::window::parcel_dialogs::view_layout_parameters(&self.palettes.parcel_layout, width, chrome),
+            crate::ui::dock::PanelId::GradingTools => self.grading_tools_view(tab, width, chrome),
+            crate::ui::dock::PanelId::GradingVolumeTools => self.grading_volume_view(tab, width, chrome),
+            crate::ui::dock::PanelId::GradingEditor => self.grading_editor_view(tab, width, chrome),
+            crate::ui::dock::PanelId::GradingElevationEditor => self.grading_elevations_view(tab, width, chrome),
             crate::ui::dock::PanelId::CommandHistory => {
                 self.command_line
                     .history_panel(&self.command_line_ui.history_content, width, chrome)
@@ -1024,10 +1046,10 @@ impl OpenCADStudio {
                 Message::Dock(DockMsg::DockTo(id, DockSide::Right)),
             ),
         ];
-        // Where no drag can take it out of the main window (native
-        // Wayland), the menu does.
+        // Where no drag can take it out of the main window (native Wayland
+        // without `xdg-toplevel-drag-v1`), the menu does.
         #[cfg(not(target_arch = "wasm32"))]
-        if !crate::app::tool_windows::can_drag_dock() {
+        if !crate::app::tool_windows::can_drag_dock() && !self.windows.wayland_toplevel_drag {
             items.push(
                 Item::new(
                     t!("Open in its own window"),

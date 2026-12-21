@@ -40,6 +40,22 @@ const CHECK_W: f32 = 10.0;
 const CARET_W: f32 = 9.0;
 /// How many recent entries the Recent Input / Repeat lists show.
 pub const RECENT_LIMIT: usize = 10;
+/// Longest recalled entry the menu shows, in characters. A script or plugin
+/// can dispatch a whole expression, and the menu is as wide as its widest
+/// entry, closed submenus included.
+const RECENT_LABEL_MAX: usize = 40;
+
+/// A recalled command or token as the menu shows it: its first line, cut to
+/// `RECENT_LABEL_MAX` characters with an ellipsis. The action keeps it whole.
+fn recent_label(entry: &str) -> String {
+    let line = entry.lines().next().unwrap_or("").trim_end();
+    let more = line.len() < entry.trim_end().len();
+    let mut out: String = line.chars().take(RECENT_LABEL_MAX).collect();
+    if more || line.chars().count() > RECENT_LABEL_MAX {
+        out.push('…');
+    }
+    out
+}
 
 /// Glyph drawn in a row's icon gutter (commercial solutions show one for object snaps
 /// and the navigation rows).
@@ -204,8 +220,17 @@ pub enum MenuRow {
     },
 }
 
+/// The ribbon icon of the command a menu line starts (`DRAWORDER F` has
+/// DRAWORDER's).
 fn command_icon(command: &str) -> Option<MenuIcon> {
-    crate::modules::registry::command_icon(command).map(MenuIcon::Tool)
+    crate::modules::registry::command_icon(command.split_whitespace().next()?).map(MenuIcon::Tool)
+}
+
+/// A context-menu row's own icon, for a row no ribbon command stands for.
+macro_rules! menu_art {
+    ($file:literal) => {
+        MenuIcon::Tool(include_bytes!(concat!("../../../../../assets/icons/", $file)))
+    };
 }
 
 /// A keyboard-navigable row in display order: either an item or a submenu
@@ -451,8 +476,13 @@ pub enum MenuContext {
         /// Exactly one block reference is selected: its block rows are
         /// offered; `Some(true)` when it is a dynamic block (Reset Block).
         single_block: Option<bool>,
+        /// That block reference is an external reference: its xref rows
+        /// are offered instead of the block ones.
+        single_xref: bool,
         /// Exactly one OLE object carrying an extractable document or table is selected.
         single_ole: bool,
+        /// Exactly one composite surface is selected: its edit row is offered.
+        single_composite: bool,
         selected_constraint: Option<ConstraintId>,
         isolation_active: bool,
         /// Recently run commands, newest first.
@@ -481,7 +511,9 @@ pub fn build_context_menu(ctx: &MenuContext, open_submenu: Option<SubmenuId>) ->
             single_hatch,
             single_mleader,
             single_block,
+            single_xref,
             single_ole,
+            single_composite,
             selected_constraint,
             isolation_active,
             recent_cmds,
@@ -495,7 +527,9 @@ pub fn build_context_menu(ctx: &MenuContext, open_submenu: Option<SubmenuId>) ->
             *single_hatch,
             *single_mleader,
             *single_block,
+            *single_xref,
             *single_ole,
+            *single_composite,
             *selected_constraint,
             *isolation_active,
             recent_cmds,
@@ -626,7 +660,7 @@ fn command_rows(
         rows.push(MenuRow::Submenu {
             id: SubmenuId::SnapOverrides,
             label: t!("Snap Overrides").into_owned(),
-            icon: None,
+            icon: command_icon("OSNAP"),
             items: snap_override_items(),
             open: open_submenu == Some(SubmenuId::SnapOverrides),
         });
@@ -639,11 +673,14 @@ fn command_rows(
 
 /// Recent Input ▸ — always listed (commercial solutions keep the entry even when there
 /// is nothing to recall yet; it is simply disabled then).
-fn recent_input_submenu(items: Vec<MenuItem>, open_submenu: Option<SubmenuId>) -> MenuRow {
+fn recent_input_submenu(mut items: Vec<MenuItem>, open_submenu: Option<SubmenuId>) -> MenuRow {
+    for item in &mut items {
+        item.label = recent_label(&item.label);
+    }
     MenuRow::Submenu {
         id: SubmenuId::RecentInput,
         label: t!("Recent Input").into_owned(),
-        icon: None,
+        icon: Some(menu_art!("recent_input.svg")),
         items,
         open: open_submenu == Some(SubmenuId::RecentInput),
     }
@@ -710,7 +747,9 @@ fn idle_rows(
     single_hatch: bool,
     single_mleader: bool,
     single_block: Option<bool>,
+    single_xref: bool,
     single_ole: bool,
+    single_composite: bool,
     selected_constraint: Option<ConstraintId>,
     isolation_active: bool,
     recent_cmds: &[String],
@@ -730,7 +769,7 @@ fn idle_rows(
     if let Some(last) = recent_cmds.first() {
         rows.push(MenuRow::Item(
             MenuItem::new(
-                t!("Repeat %{last}", last = last.clone()).into_owned(),
+                t!("Repeat %{last}", last = recent_label(last)).into_owned(),
                 MenuAction::Command(last.to_uppercase()),
             )
             .command_icon(last)
@@ -753,7 +792,7 @@ fn idle_rows(
     rows.push(MenuRow::Submenu {
         id: SubmenuId::Clipboard,
         label: t!("Clipboard").into_owned(),
-        icon: None,
+        icon: command_icon("PASTECLIP"),
         items: vec![
             cmd(t!("Cut").into_owned(), "CUTCLIP").enabled(has_selection),
             cmd(t!("Copy").into_owned(), "COPYCLIP").enabled(has_selection),
@@ -814,7 +853,13 @@ fn idle_rows(
                 "AIMLEADEREDITREMOVE",
             )));
         }
-        if let Some(dynamic) = single_block {
+        if single_block.is_some() && single_xref {
+            rows.push(MenuRow::Item(cmd(
+                t!("Edit Xref In-place").into_owned(),
+                "REFEDIT",
+            )));
+            rows.push(MenuRow::Item(cmd(t!("Open Xref").into_owned(), "XOPEN")));
+        } else if let Some(dynamic) = single_block {
             rows.push(MenuRow::Item(cmd(
                 t!("Block Editor").into_owned(),
                 "BEDIT",
@@ -845,6 +890,12 @@ fn idle_rows(
                 "OLETOTABLE",
             )));
         }
+        if single_composite {
+            rows.push(MenuRow::Item(cmd(
+                t!("Edit Composite Surface...").into_owned(),
+                "CREATECOMPOSITESURFACE",
+            )));
+        }
         rows.push(MenuRow::Item(
             MenuItem::new(t!("Erase").into_owned(), MenuAction::DeleteSelected)
                 .command_icon("ERASE"),
@@ -863,15 +914,18 @@ fn idle_rows(
             icon: command_icon("DRAWORDER_FRONT"),
             items: vec![
                 cmd(t!("Bring to Front").into_owned(), "DRAWORDER F"),
-                cmd(t!("Send to Back").into_owned(), "DRAWORDER B"),
+                cmd(t!("Send to Back").into_owned(), "DRAWORDER B")
+                    .icon(menu_art!("modify_draworder_back.svg")),
                 MenuItem::new(
                     t!("Bring Above Object").into_owned(),
                     MenuAction::DrawOrderPickRef(true),
-                ),
+                )
+                .icon(menu_art!("modify_draworder_above.svg")),
                 MenuItem::new(
                     t!("Send Under Object").into_owned(),
                     MenuAction::DrawOrderPickRef(false),
-                ),
+                )
+                .icon(menu_art!("modify_draworder_under.svg")),
             ],
             open: open_submenu == Some(SubmenuId::DrawOrder),
         });
@@ -915,18 +969,18 @@ fn idle_rows(
 
     // ── Selection tools ────────────────────────────────────────────────
     if has_selection {
-        rows.push(MenuRow::Item(MenuItem::new(
-            t!("Select Similar").into_owned(),
-            MenuAction::SelectSimilar,
-        )));
-        rows.push(MenuRow::Item(MenuItem::new(
-            t!("Invert Selection").into_owned(),
-            MenuAction::InvertSelection,
-        )));
-        rows.push(MenuRow::Item(MenuItem::new(
-            t!("Deselect All").into_owned(),
-            MenuAction::DeselectAll,
-        )));
+        rows.push(MenuRow::Item(
+            MenuItem::new(t!("Select Similar").into_owned(), MenuAction::SelectSimilar)
+                .icon(menu_art!("select_similar.svg")),
+        ));
+        rows.push(MenuRow::Item(
+            MenuItem::new(t!("Invert Selection").into_owned(), MenuAction::InvertSelection)
+                .icon(menu_art!("select_invert.svg")),
+        ));
+        rows.push(MenuRow::Item(
+            MenuItem::new(t!("Deselect All").into_owned(), MenuAction::DeselectAll)
+                .icon(menu_art!("select_none.svg")),
+        ));
     }
     if !has_selection {
         rows.push(MenuRow::Item(cmd(
@@ -934,10 +988,10 @@ fn idle_rows(
             "SELECTALL",
         )));
     }
-    rows.push(MenuRow::Item(MenuItem::new(
-        t!("Quick Select...").into_owned(),
-        MenuAction::QuickSelect,
-    )));
+    rows.push(MenuRow::Item(
+        MenuItem::new(t!("Quick Select...").into_owned(), MenuAction::QuickSelect)
+            .command_icon("QSELECT"),
+    ));
     rows.push(MenuRow::Item(cmd(t!("Filter...").into_owned(), "FILTER")));
     // The drawing's saved filters open below the row, in the menu (#2611):
     // one click applies one, no dialog.
@@ -945,7 +999,7 @@ fn idle_rows(
         rows.push(MenuRow::Submenu {
             id: SubmenuId::SavedFilters,
             label: t!("Apply saved filter").into_owned(),
-            icon: None,
+            icon: command_icon("FILTER"),
             items: saved_filters
                 .iter()
                 .map(|name| cmd(name.clone(), &format!("FILTER {name}")))
@@ -1206,7 +1260,9 @@ mod tests {
             single_hatch: false,
             single_mleader: false,
             single_block: None,
+            single_xref: false,
             single_ole: false,
+            single_composite: false,
             selected_constraint: None,
             isolation_active: false,
             recent_cmds: vec!["LINE".into(), "CIRCLE".into()],
@@ -1216,6 +1272,28 @@ mod tests {
             props_open: false,
             saved_filters: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_long_recalled_command_does_not_widen_the_menu() {
+        let short = build_context_menu(&idle_ctx(false), None).width;
+        let long = "(command \"_.-INSERT\" \"BLOCK_A\" ".repeat(20) + "\n(princ)";
+        let mut ctx = idle_ctx(false);
+        if let MenuContext::Idle { recent_cmds: r, .. } = &mut ctx {
+            r.insert(1, long.clone());
+        }
+        let menu = build_context_menu(&ctx, Some(SubmenuId::RecentInput));
+        assert!(menu.width < short * 1.5, "{} vs {short}", menu.width);
+        let entry = menu
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                MenuRow::Submenu { id: SubmenuId::RecentInput, items, .. } => items.get(1).cloned(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(entry.label.chars().count() <= RECENT_LABEL_MAX + 1 && entry.label.ends_with('…'));
+        assert_eq!(entry.action, MenuAction::Command(long.to_uppercase()));
     }
 
     #[test]
@@ -1431,26 +1509,97 @@ fn item_key(item: &MenuItem) -> String {
     row_key(&MenuRow::Item(item.clone())).unwrap_or_default()
 }
 
-/// The idle menu as the user arranged it: hidden rows gone, their own
-/// commands after Recent Input, and Customize at the end.
 /// The command a user's entry carries when it is a separator line.
 pub const MENU_SEPARATOR: &str = "--";
 
+/// The command a user's entry carries when it starts a named group: the
+/// entries after it, up to the next line or group, open from a submenu
+/// with the entry's label (#2619).
+pub const MENU_GROUP: &str = ">";
+
 /// The commands the user added, as rows: shown in the idle menu and alone
-/// by POPMENU.
-pub fn user_rows(custom: &MenuCustomization) -> Vec<MenuRow> {
-    custom
-        .custom
-        .iter()
-        .map(|(label, command)| {
-            if command == MENU_SEPARATOR {
-                return MenuRow::Separator;
+/// by POPMENU. `open` is the submenu open now, for the user's groups.
+pub fn user_rows(custom: &MenuCustomization, open: Option<SubmenuId>) -> Vec<MenuRow> {
+    let mut out: Vec<MenuRow> = Vec::new();
+    // The index in `out` of the group the next commands go into.
+    let mut group: Option<usize> = None;
+    for (index, (label, command)) in custom.custom.iter().enumerate() {
+        if command == MENU_SEPARATOR {
+            group = None;
+            out.push(MenuRow::Separator);
+        } else if command == MENU_GROUP {
+            let id = SubmenuId::UserGroup(index as u16);
+            group = Some(out.len());
+            out.push(MenuRow::Submenu {
+                id,
+                label: label.clone(),
+                icon: None,
+                items: Vec::new(),
+                open: open == Some(id),
+            });
+        } else {
+            let item = MenuItem::new(label.clone(), MenuAction::Command(command.clone()))
+                .command_icon(command);
+            match group.and_then(|at| out.get_mut(at)) {
+                Some(MenuRow::Submenu { items, .. }) => items.push(item),
+                _ => out.push(MenuRow::Item(item)),
             }
-            MenuRow::Item(
-                MenuItem::new(label.clone(), MenuAction::Command(command.clone()))
-                    .command_icon(command.split_whitespace().next().unwrap_or("")),
-            )
-        })
+        }
+    }
+    out
+}
+
+/// The ribbon icon of a user's entry, none for a line or a group.
+pub fn user_entry_icon(command: &str) -> Option<MenuIcon> {
+    if command == MENU_SEPARATOR || command == MENU_GROUP {
+        return None;
+    }
+    command_icon(command)
+}
+
+/// Up to `limit` ribbon commands matching what is typed in the editor's add
+/// field, as (command, label), best first: by the command name exactly, by
+/// the label exactly, by the start of either, by the start of a word of the
+/// label, then anywhere in either; at each step a match on the command name
+/// before one on the label only, then the shorter command. One row per label,
+/// so `LINE` shows and its alias `L` does not.
+pub fn command_suggestions(query: &str, limit: usize) -> Vec<(String, String)> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() || query == MENU_SEPARATOR || query.starts_with(MENU_GROUP) {
+        return Vec::new();
+    }
+    let rank = |command: &str, label: &str| -> Option<(u8, bool)> {
+        let command = command.to_lowercase();
+        let label = label.to_lowercase();
+        let by_label = !command.contains(&query);
+        if command == query {
+            Some((0, false))
+        } else if label == query {
+            Some((1, by_label))
+        } else if command.starts_with(&query) || label.starts_with(&query) {
+            Some((2, !command.starts_with(&query)))
+        } else if label.split_whitespace().any(|word| word.starts_with(&query)) {
+            Some((3, by_label))
+        } else if command.contains(&query) || label.contains(&query) {
+            Some((4, by_label))
+        } else {
+            None
+        }
+    };
+    let mut hits: Vec<((u8, bool), usize, String, String)> =
+        crate::modules::registry::ribbon_commands()
+            .iter()
+            .filter_map(|(command, (label, _))| {
+                let label = t!(*label).into_owned();
+                rank(command, &label).map(|r| (r, command.len(), command.clone(), label))
+            })
+            .collect();
+    hits.sort();
+    let mut seen = std::collections::HashSet::new();
+    hits.into_iter()
+        .filter(|(_, _, _, label)| seen.insert(label.clone()))
+        .take(limit)
+        .map(|(_, _, command, label)| (command, label))
         .collect()
 }
 
@@ -1480,11 +1629,17 @@ pub fn drop_rows() -> Vec<MenuRow> {
     rows
 }
 
-pub fn customize_rows(rows: Vec<MenuRow>, custom: &MenuCustomization) -> Vec<MenuRow> {
+/// The idle menu as the user arranged it: hidden rows gone, then their own
+/// commands, then Customize at the end (#2619). `open` is the submenu open
+/// now, for the user's groups.
+pub fn customize_rows(
+    rows: Vec<MenuRow>,
+    custom: &MenuCustomization,
+    open: Option<SubmenuId>,
+) -> Vec<MenuRow> {
     // The default row (Repeat) always stays.
     let hidden = |key: &str| custom.hidden.iter().any(|h| h == key);
     let mut out: Vec<MenuRow> = Vec::new();
-    let mut inserted = custom.custom.is_empty();
     for row in rows {
         let row = match row {
             MenuRow::Item(item) if !item.default && hidden(&item_key(&item)) => continue,
@@ -1516,14 +1671,10 @@ pub fn customize_rows(rows: Vec<MenuRow>, custom: &MenuCustomization) -> Vec<Men
             }
             row => row,
         };
-        let separator = matches!(row, MenuRow::Separator);
         out.push(row);
-        if separator && !inserted {
-            inserted = true;
-            out.extend(user_rows(custom));
-            out.push(MenuRow::Separator);
-        }
     }
+    out.push(MenuRow::Separator);
+    out.extend(user_rows(custom, open));
     out.push(MenuRow::Separator);
     out.push(MenuRow::Item(
         MenuItem::new(
@@ -1616,7 +1767,9 @@ mod customization_tests {
             single_hatch: false,
             single_mleader: false,
             single_block: None,
+            single_xref: false,
             single_ole: false,
+            single_composite: false,
             selected_constraint: None,
             isolation_active: false,
             recent_cmds: vec!["LINE".into()],
@@ -1639,28 +1792,94 @@ mod customization_tests {
         out
     }
 
+    /// #2619: hidden rows go; the user's own commands come last, just
+    /// above Customize.
     #[test]
-    fn hidden_rows_go_and_own_commands_come_after_recent_input() {
+    fn hidden_rows_go_and_own_commands_come_last() {
         let rows = build_context_menu(&idle(), None).rows;
         assert!(keys(&rows).contains(&"COPYCLIP".to_string()));
         let custom = MenuCustomization {
             hidden: vec!["Undo".into(), "COPYCLIP".into()],
             custom: vec![("Offset".into(), "OFFSET".into())],
         };
-        let rows = customize_rows(rows, &custom);
+        let rows = customize_rows(rows, &custom, None);
         let shown = keys(&rows);
         assert!(!shown.contains(&"Undo".to_string()) && !shown.contains(&"COPYCLIP".to_string()));
         assert!(shown.contains(&"Redo".to_string()));
-        // Repeat, Recent Input, separator, then the user's command.
+        let n = rows.len();
         assert!(
-            matches!(&rows[3], MenuRow::Item(item) if item.action == MenuAction::Command("OFFSET".into()))
+            matches!(&rows[n - 3], MenuRow::Item(item) if item.action == MenuAction::Command("OFFSET".into()))
         );
+        assert!(matches!(rows[n - 2], MenuRow::Separator));
         assert!(
             matches!(rows.last(), Some(MenuRow::Item(item)) if item.action == MenuAction::Customize)
         );
         assert!(!rows
             .windows(2)
             .any(|pair| matches!(pair, [MenuRow::Separator, MenuRow::Separator])));
+    }
+
+    /// #2619: a ">" entry starts a named group: the commands after it, up
+    /// to the next line, open from a submenu with its name; it opens when
+    /// it is the submenu open now.
+    #[test]
+    fn a_group_entry_gathers_the_commands_after_it() {
+        let custom = MenuCustomization {
+            hidden: Vec::new(),
+            custom: vec![
+                ("Edit".into(), MENU_GROUP.into()),
+                ("Offset".into(), "OFFSET".into()),
+                ("Trim".into(), "TRIM".into()),
+                ("──────".into(), MENU_SEPARATOR.into()),
+                ("Line".into(), "LINE".into()),
+            ],
+        };
+        let rows = user_rows(&custom, None);
+        assert_eq!(rows.len(), 3);
+        match &rows[0] {
+            MenuRow::Submenu {
+                id,
+                label,
+                items,
+                open,
+                ..
+            } => {
+                assert_eq!(*id, SubmenuId::UserGroup(0));
+                assert_eq!(label, "Edit");
+                assert!(!open);
+                let commands: Vec<_> = items.iter().map(|item| item.action.clone()).collect();
+                assert_eq!(
+                    commands,
+                    vec![
+                        MenuAction::Command("OFFSET".into()),
+                        MenuAction::Command("TRIM".into())
+                    ]
+                );
+            }
+            row => panic!("expected the group, got {row:?}"),
+        }
+        assert!(matches!(rows[1], MenuRow::Separator));
+        assert!(
+            matches!(&rows[2], MenuRow::Item(item) if item.action == MenuAction::Command("LINE".into()))
+        );
+        let rows = user_rows(&custom, Some(SubmenuId::UserGroup(0)));
+        assert!(matches!(&rows[0], MenuRow::Submenu { open: true, .. }));
+    }
+
+    /// #2619: the add field suggests ribbon commands as it is typed, the
+    /// command typed in full first.
+    #[test]
+    fn the_add_field_suggests_commands() {
+        let first = |query: &str| command_suggestions(query, 8).first().map(|(c, _)| c.clone());
+        assert_eq!(first("line").as_deref(), Some("LINE"));
+        // The full name, not the alias that shares its label.
+        assert_eq!(first("lin").as_deref(), Some("LINE"));
+        assert_eq!(first("cir").as_deref(), Some("CIRCLE"));
+        let hits = command_suggestions("line", 8);
+        assert!(hits.len() <= 8);
+        assert!(command_suggestions("", 8).is_empty());
+        assert!(command_suggestions("--", 8).is_empty());
+        assert!(command_suggestions(">Edit", 8).is_empty());
     }
 
     /// #2619: the editor is as wide as its widest row, each listed row (a
@@ -1719,7 +1938,7 @@ mod customization_tests {
                 ("Trim".into(), "TRIM".into()),
             ],
         };
-        let rows = customize_rows(rows, &custom);
+        let rows = customize_rows(rows, &custom, None);
         let at = rows
             .iter()
             .position(|row| matches!(row, MenuRow::Item(item) if item.action == MenuAction::Command("OFFSET".into())))

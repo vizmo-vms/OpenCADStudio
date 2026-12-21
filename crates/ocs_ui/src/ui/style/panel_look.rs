@@ -308,10 +308,12 @@ pub fn list_well<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M
     )
 }
 
-/// [`list_well`] whose scrolling can be driven from outside.
+/// [`list_well`] whose scrolling can be driven from outside; it tells
+/// `on_scroll` where it is scrolled.
 pub fn list_well_id<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     id: &'static str,
+    on_scroll: impl Fn(iced::widget::scrollable::Viewport) -> M + 'a,
 ) -> Element<'a, M> {
     well(
         iced::widget::scrollable(container(content).padding(iced::Padding {
@@ -319,6 +321,7 @@ pub fn list_well_id<'a, M: 'a>(
             ..Default::default()
         }))
         .id(iced::widget::Id::new(id))
+        .on_scroll(on_scroll)
         .direction(iced::widget::scrollable::Direction::Vertical(thin_bar()))
         .style(scroll_style)
         .height(Length::Fill),
@@ -473,7 +476,13 @@ pub fn number_checked<'a, M: Clone + 'a>(
     kind: crate::entities::entry::EntryKind,
     style: fn(&Theme, text_input::Status) -> text_input::Style,
 ) -> Element<'a, M> {
-    match number_error(value, kind) {
+    // A sign or decimal point alone is a normal start to a number.
+    // Commit still runs the full reader, including for incomplete text.
+    let error = match value.trim() {
+        "+" | "-" | "." | "+." | "-." => None,
+        _ => number_error(value, kind),
+    };
+    match error {
         Some(reason) => {
             let red = move |theme: &Theme, status: text_input::Status| {
                 let look = style(theme, status);
@@ -488,7 +497,12 @@ pub fn number_checked<'a, M: Clone + 'a>(
             };
             tooltip(input.style(red), tip_box(reason), tooltip::Position::Bottom).into()
         }
-        None => input.style(style).into(),
+        // Keep the input at the same place in iced's widget tree. Adding
+        // or removing the tooltip around a focused input resets its state
+        // and sends the rest of the keystrokes to the command line.
+        None => tooltip(input.style(style), Space::new(), tooltip::Position::Bottom)
+            .padding(0)
+            .into(),
     }
 }
 
@@ -580,6 +594,7 @@ pub fn button_style(
         border: border(edge, 6.0),
         shadow: Shadow::default(),
         snap: true,
+        focus_ring: None,
     }
 }
 
@@ -646,6 +661,7 @@ pub fn icon_button<'a, M: Clone + 'a>(
         },
         shadow: Shadow::default(),
         snap: true,
+        focus_ring: None,
     });
     tooltip(b, tip_box(tip), tooltip::Position::Top)
         .gap(4)
@@ -669,6 +685,7 @@ pub fn row_style(selected: bool, st: button::Status) -> button::Style {
         },
         shadow: Shadow::default(),
         snap: true,
+        focus_ring: None,
     }
 }
 
@@ -948,6 +965,7 @@ fn preview_arrow<'a, M: Clone + 'a>(icon: &'static [u8], m: Option<M>) -> Elemen
         border: border(BORDER(), 5.0),
         shadow: Shadow::default(),
         snap: true,
+        focus_ring: None,
     })
     .into()
 }
@@ -995,6 +1013,7 @@ pub fn tool_button<'a, M: Clone + 'a>(
             border: border(if hot && danger { DANGER() } else { BORDER() }, 6.0),
             shadow: Shadow::default(),
             snap: true,
+            focus_ring: None,
         }
     })
     .into()
@@ -1026,6 +1045,7 @@ pub fn toggle_style(_: &Theme, st: toggler::Status) -> toggler::Style {
         text_color: None,
         border_radius: None,
         padding_ratio: 0.18,
+        focus_ring: None,
     }
 }
 
@@ -1405,6 +1425,7 @@ pub fn checkbox_style(_: &Theme, st: iced::widget::checkbox::Status) -> iced::wi
         icon_color: ON_ACCENT(),
         border: Border { color: edge, width: 1.0, radius: 4.0.into() },
         text_color: Some(if disabled { DISABLED() } else { TEXT() }),
+        focus_ring: None,
     }
 }
 
@@ -1421,6 +1442,7 @@ pub fn radio_style(_: &Theme, st: iced::widget::radio::Status) -> iced::widget::
         border_width: 1.0,
         border_color: if selected { ACCENT() } else if hovered { MUTED() } else { BORDER() },
         text_color: Some(TEXT()),
+        focus_ring: None,
     }
 }
 

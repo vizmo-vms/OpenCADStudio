@@ -21,6 +21,11 @@ use document::{
 mod dwg_read_limits;
 mod dxf_reference_integrity;
 mod ifccad;
+mod save_warning_groups;
+#[cfg(test)]
+mod save_warning_tests;
+
+pub use save_warning_groups::grouped_save_warnings;
 
 pub use dwg_read_limits::{
     dwg_decompressed_budget, dwg_decompression_budget_message, dwg_read_error_message,
@@ -74,7 +79,8 @@ pub fn serialize_document(doc: &Document, ext: &str) -> Result<Vec<u8>, String> 
 /// Converters for formats other than DWG/DXF, which keep their own richer read
 /// and write paths. A converter crate implementing [`Format`] is listed here to
 /// become available to open, save and the file dialogs.
-const EXTERNAL_FORMATS: &[&(dyn Format + Sync)] = &[&ifccad::IfccadFormat];
+const EXTERNAL_FORMATS: &[&(dyn Format + Sync)] =
+    &[&ifccad::IfccadFormat, &ifccad::IfccadCborFormat];
 
 pub fn external_formats() -> &'static [&'static (dyn Format + Sync)] {
     EXTERNAL_FORMATS
@@ -110,9 +116,9 @@ pub fn external_format(ext: &str) -> Option<&'static (dyn Format + Sync)> {
 }
 
 pub fn is_ifccad_extension(ext: &str) -> bool {
-    ifccad::IfccadFormat
-        .extensions()
-        .iter()
+    [&ifccad::IfccadFormat as &dyn Format, &ifccad::IfccadCborFormat]
+        .into_iter()
+        .flat_map(|format| format.extensions())
         .any(|candidate| candidate.eq_ignore_ascii_case(ext))
 }
 
@@ -149,9 +155,16 @@ pub fn write_external_for_edit(
     let (bytes, losses) = if let Some(session) = session.filter(|_| is_ifccad_extension(extension))
     {
         let result = session.export(doc, false)?;
-        let bytes = document::ifccad::encode_ifccad_document(&result.drawing)
-            .map_err(|error| error.to_string())?;
-        (bytes.bytes().to_vec(), result.losses)
+        let bytes = if extension.eq_ignore_ascii_case("cbor") {
+            document::ifccad::encode_ifccad_cbor_document(&result.drawing)
+                .map_err(|error| error.to_string())?
+                .into_bytes()
+        } else {
+            document::ifccad::encode_ifccad_document(&result.drawing)
+                .map_err(|error| error.to_string())?
+                .into_bytes()
+        };
+        (bytes, result.losses)
     } else {
         format
             .write(doc)
@@ -183,19 +196,31 @@ pub fn external_losses_for_edit(
     session: Option<&IfccadSession>,
 ) -> Result<Vec<String>, String> {
     let Some(session) = session else {
-        return external_losses(doc, format);
+        return external_save_warnings(doc, format);
     };
     let extension = format.extensions().first().copied().unwrap_or_default();
     session.check_destination(doc, extension)?;
     if !is_ifccad_extension(extension) {
-        return external_losses(doc, format);
+        return external_save_warnings(doc, format);
     }
     let outcome = session.export(doc, true)?;
-    Ok(outcome
-        .losses
-        .into_iter()
-        .map(|loss| loss.message)
-        .collect())
+    Ok(save_warning_messages(&outcome.losses))
+}
+
+fn save_warning_messages(losses: &[document::Loss]) -> Vec<String> {
+    grouped_save_warnings(losses.iter().map(|loss| {
+        (
+            loss.handle.map(|handle| handle.value()),
+            loss.message.as_str(),
+        )
+    }))
+}
+
+fn external_save_warnings(doc: &Document, format: &dyn Format) -> Result<Vec<String>, String> {
+    let (_, losses) = format
+        .write(doc)
+        .map_err(|error| format!("{}: {error}", format.name()))?;
+    Ok(save_warning_messages(&losses))
 }
 
 /// Diagnostic code for something a converter could not carry over on read.
@@ -239,7 +264,7 @@ fn external_read_outcome(document: Document, losses: Vec<document::Loss>) -> Rea
     ReadOutcome::new(document, stats)
 }
 
-pub use ifccad::{read_ifccad_for_edit, read_ifccad_source, IfccadSession};
+pub use ifccad::{read_ifccad_for_edit, read_ifccad_source, ExternalSourceBytes, IfccadSession};
 
 // ── Runtime-field sidecar ──────────────────────────────────────────────────
 

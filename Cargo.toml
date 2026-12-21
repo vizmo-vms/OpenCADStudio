@@ -1,6 +1,6 @@
 [package]
 name = "OpenCADStudio"
-version = "2026.51.0"
+version = "2026.52.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 build = "build.rs"
@@ -51,6 +51,7 @@ members = [
     "crates/ocs_constraints",
     "crates/ocs_expr",
     "crates/ocs_survey",
+    "crates/ocs_tin",
 ]
 
 # Clippy warns at an `unsafe` block that has no `// SAFETY:` comment, the
@@ -89,20 +90,20 @@ clap = { version = "4", features = ["derive", "string"] }
 env_logger = "0.11"
 log = "0.4"
 svgtypes = "0.16"
-document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "def3ebf3ee8da55578233f18ef2c4e818d7124f6", features = ["serde", "mline-pilot"] }
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "d3f38625c2c33f0af751a4c9bf0a58aee2540676", features = ["serde", "mline-pilot"] }
 # 2D curve algebra, the B-rep model and the constraint solver (from
 # opencadkernel); the operations on solids are Solidcore's.
 ocs_geom = { path = "crates/ocs_geom" }
 ocs_constraints = { path = "crates/ocs_constraints" }
-solidcore = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
-solidcore-ops = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
-solidcore-convert = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
-solidcore-tess = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
-solidcore-step = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
+solidcore = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-ops = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-convert = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-tess = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
+solidcore-step = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
 ocs_solid = { path = "crates/ocs_solid" }
 # Solidcore's record model (B-rep, STEP exchange structure); the STEP writer
 # is vendored with OCS changes (Apache-2.0; see crates/step-export/VENDORED.md).
-solidcore-record = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
+solidcore-record = { git = "https://github.com/tangency-labs/solidcore.git", rev = "8d13606427d8f54d4acb41d01ad6aee88579283a" }
 step-export = { path = "crates/step-export" }
 graph = { package = "opencadgraph", git = "https://github.com/HakanSeven12/opencadgraph.git", rev = "5e4dc20c50d1280bed312598fb757ecf71513b54" }
 dwg-thumbnailer = { path = "crates/dwg-thumbnailer" }
@@ -190,6 +191,7 @@ tempfile = "3.27"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 libloading = "0.9"
+smol = "2.0.2"
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Printing", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Globalization", "Win32_Security_Authentication_Identity", "Win32_UI_Controls_Dialogs"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -217,8 +219,8 @@ block2 = "0.5"
 objc2-foundation = { version = "0.2", features = ["NSArray", "NSURL", "NSString", "NSObject", "NSNotification", "NSThread", "NSEnumerator"] }
 
 [patch.crates-io]
-iced_core = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
+iced_core = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
 
 # The pinned iced revision plus upstream 478c363df: a mesh clipped out of its
 # layer did not advance the index offset, so every later mesh in that layer
@@ -236,31 +238,43 @@ iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b15
 # dialog window's canvas no longer shows in the main window on OpenGL.
 # Fork-only (#4586): a tooltip that snapping into the window would push
 # over its own button opens on the other side, or below, instead.
+# Fork-only (#4843): a text input that cannot be edited (no `on_input`) is no
+# stop for a focus step, so Tab in a dialog passes over it.
+# Fork-only (#4843): buttons, check boxes, radio buttons and togglers take
+# the keyboard focus, work with Space (a button with Enter too) and draw a
+# ring while they have it. `Button::focusable(false)` takes a list row out.
+# Fork-only: on D3D12 the device asks for up to 65,536 non-sampler bindings
+# (was 2048), the size of its one shader-visible descriptor heap, so a sheet
+# with many image viewports no longer runs out and panics.
+# Fork-only: Wayland drag and drop (file drops, `window::start_drag`,
+# xdg-toplevel-drag-v1) and `window::set_parent`.
 # Drop the upstream picks when iced is bumped past them.
 [patch."https://github.com/iced-rs/iced.git"]
-iced = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_core = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_debug = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_futures = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_graphics = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_program = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_renderer = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_runtime = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_selector = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_test = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_tiny_skia = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_wgpu = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
-iced_winit = { git = "https://github.com/HakanSeven12/iced.git", rev = "0f01b1598037c2b92c48d7f2da952728222640ce" }
+iced = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_core = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_debug = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_futures = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_graphics = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_program = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_renderer = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_runtime = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_selector = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_test = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_tiny_skia = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_wgpu = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
+iced_winit = { git = "https://github.com/HakanSeven12/iced.git", rev = "752dd451f7e8ebbc87049ae2d926bff9728f9f5a" }
 
-# iced's winit plus a fork-only Android change (#4331): a mouse reports as a
-# mouse (hover, every button, the wheel) instead of as a finger.
+# iced's winit plus two fork-only changes: on Android a mouse reports as a
+# mouse (hover, every button, the wheel) instead of as a finger (#4331); on
+# Wayland drag and drop and xdg-toplevel-drag-v1. The iced fork names the
+# same revision, so both resolve to one winit.
 [patch."https://github.com/iced-rs/winit.git"]
-winit = { git = "https://github.com/HakanSeven12/winit.git", rev = "de4ce85bb064fe7aa471134a60d9375b6fd39b0c" }
+winit = { git = "https://github.com/HakanSeven12/winit.git", rev = "e33d7a0c17b4be3eda5bb4a2b8232054bbc75ce8" }
 
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
 getrandom = "0.4"
 ocs_mcp = { path = "crates/ocs_mcp" }
 ocs_plugin_api = { path = "crates/ocs_plugin_api", features = ["host"] }

@@ -35,6 +35,19 @@ impl OpenCADStudio {
                 Task::none()
             }
 
+            // With the list of matches open at the cursor, a click in the
+            // drawing closes the list and picks nothing. Its release finds no
+            // press to end.
+            Message::Viewport(ViewportMsg::LeftPressAt(_))
+            | Message::Viewport(ViewportMsg::LeftPress)
+            | Message::Pane(PaneMsg::Press(_))
+            | Message::Pane(PaneMsg::PressAt(..))
+                if !self.nav_input.nav_replay && self.cursor_list_open() =>
+            {
+                self.command_line.close_cursor_list();
+                Task::none()
+            }
+
             // The navigation style may take a left or right press (and its
             // release) for a view drag; otherwise it runs its normal path.
             message @ (Message::Viewport(ViewportMsg::LeftPressAt(_))
@@ -496,6 +509,10 @@ impl OpenCADStudio {
             ViewCubeMsg::CursorMoved(p, viewport) => self.on_cursor_moved(p, viewport),
             ViewCubeMsg::Snap(region) => self.on_view_cube_snap(region),
             ViewCubeMsg::SnapWorld(region) => self.on_view_cube_snap_world(region),
+            ViewCubeMsg::PlanLock(on) => {
+                self.set_plan_lock(on);
+                Task::none()
+            }
             ViewCubeMsg::Home => {
                 let i = self.active_tab;
                 self.clear_navigation_hover(i);
@@ -631,7 +648,7 @@ impl OpenCADStudio {
 // How the application handles `SpaceMsg`, the messages of `crate::ui::messages`.
 
 impl OpenCADStudio {
-    pub(super) fn update_space(&mut self, msg: SpaceMsg) -> Task<Message> {
+    pub(in crate::app) fn update_space(&mut self, msg: SpaceMsg) -> Task<Message> {
         match msg {
             SpaceMsg::SplitModelViewport(horizontal) => {
                 let i = self.active_tab;
@@ -1026,7 +1043,7 @@ impl OpenCADStudio {
                 Task::none()
             }
             SelectionMsg::HaloWidthChanged(width) => {
-                self.theme.model_space.selection_halo_width = width.clamp(1, 14);
+                self.theme.model_space.selection_halo_width = width.min(14);
                 self.sync_model_space_theme(false);
                 self.persist_settings_if_changed();
                 Task::none()
@@ -1187,8 +1204,75 @@ impl OpenCADStudio {
 // How the application handles `SelectionCycleMsg`, the messages of `crate::ui::popup::cycle_popup`.
 
 impl OpenCADStudio {
+    /// A selection click's list box picks live: the selection from before it
+    /// opened comes back and `handle` is picked on top, as the click would
+    /// have picked it. Other list boxes (a command's object pick, a table
+    /// cell) wait for a row to be chosen.
+    pub(in crate::app) fn preview_cycle_pick(&mut self, handle: document::Handle) {
+        let i = self.active_tab;
+        let Some(cycle) = self.selection_ui.cycle_candidates.as_mut() else {
+            return;
+        };
+        let (Some((shift, remove)), Some((set, order))) = (cycle.modifiers, cycle.before.as_ref()) else {
+            return;
+        };
+        if cycle.live == Some(handle) || cycle.tab_id != self.tabs[i].id || !cycle.handles.contains(&handle) {
+            return;
+        }
+        cycle.live = Some(handle);
+        let (set, order) = (set.clone(), order.clone());
+        let session = &mut self.tabs[i].scene.session;
+        session.selection_set.selected = set.into_iter().collect();
+        session.selection_set.selected_order = order;
+        session.bump_selection_set();
+        self.commit_point_selection(i, handle, shift, remove);
+    }
+
+    /// Closes a live list box keeping its pick; a command gathering a
+    /// selection takes it.
+    fn finish_live_cycle(&mut self, cycle: crate::app::SelectionCycle) -> Task<Message> {
+        let i = self.active_tab;
+        self.tabs[i].scene.set_hover_highlight(None);
+        if cycle.live.is_none() || cycle.tab_id != self.tabs[i].id {
+            return Task::none();
+        }
+        self.quick_properties_anchor = cycle.point;
+        if self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .is_some_and(|cmd| cmd.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()))
+        {
+            let handles = self.tabs[i].scene.selected_entities().into_iter().map(|(handle, _)| handle).collect();
+            return self.feed_command(crate::command::StepInput::SelectionComplete(handles));
+        }
+        Task::none()
+    }
+
     pub(super) fn update_selection_cycle(&mut self, msg: SelectionCycleMsg) -> Task<Message> {
+        let live = self.selection_ui.cycle_candidates.as_ref().is_some_and(|cycle| cycle.before.is_some());
         match msg {
+            SelectionCycleMsg::Select(handle) if live => {
+                self.preview_cycle_pick(handle);
+                match self.selection_ui.cycle_candidates.take() {
+                    Some(cycle) => self.finish_live_cycle(cycle),
+                    None => Task::none(),
+                }
+            }
+            SelectionCycleMsg::Cancel | SelectionCycleMsg::Accept if live => match self.selection_ui.cycle_candidates.take() {
+                Some(cycle) => self.finish_live_cycle(cycle),
+                None => Task::none(),
+            },
+            // Enter takes the row under the cursor, else the first one.
+            SelectionCycleMsg::Accept => {
+                let Some(cycle) = self.selection_ui.cycle_candidates.as_ref() else {
+                    return Task::none();
+                };
+                let lit = self.tabs[self.active_tab].scene.highlights.hover_highlight.filter(|h| cycle.handles.contains(h));
+                match lit.or_else(|| cycle.handles.first().copied()) {
+                    Some(handle) => self.update_selection_cycle(SelectionCycleMsg::Select(handle)),
+                    None => self.update_selection_cycle(SelectionCycleMsg::Cancel),
+                }
+            }
             SelectionCycleMsg::Select(handle) => {
                 let Some(cycle) = self.selection_ui.cycle_candidates.take() else {
                     return Task::none();
@@ -1198,6 +1282,9 @@ impl OpenCADStudio {
                     return Task::none();
                 }
                 self.tabs[i].scene.set_hover_highlight(None);
+                if let Some(point) = cycle.entity_pick {
+                    return self.feed_command(crate::command::StepInput::EntityPick(handle, point));
+                }
                 if let Some((shift, remove)) = cycle.modifiers {
                     if !self.commit_point_selection(i, handle, shift, remove) {
                         return Task::none();
@@ -1228,6 +1315,9 @@ impl OpenCADStudio {
             SelectionCycleMsg::Hover(handle) => {
                 let i = self.active_tab;
                 self.tabs[i].scene.set_hover_highlight(handle);
+                if let Some(handle) = handle {
+                    self.preview_cycle_pick(handle);
+                }
                 Task::none()
             }
             SelectionCycleMsg::HoverExit(handle) => {

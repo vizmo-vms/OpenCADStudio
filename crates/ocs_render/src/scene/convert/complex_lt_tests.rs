@@ -64,7 +64,7 @@ fn wires_at(document: &Document, handle: Handle, anno: f32, paper_space: bool) -
         None,
         None,
         paper_space.then_some(1.0),
-        &HashSet::default(),
+        &HashSet::default(), Default::default(),
     )
 }
 
@@ -452,9 +452,9 @@ fn plotting_model_space_applies_the_annotation_scale_to_plain_dashes() {
         assert!(viewports.is_empty());
         let wire = wires
             .into_iter()
-            .find(|wire| wire.pattern_length > 0.0)
+            .find(|wire| wire.pattern_length() > 0.0)
             .expect("a dashed wire");
-        (wire.pattern_length, wire.pattern[0])
+        (wire.pattern_length(), wire.pattern()[0])
     };
 
     scene.set_annotation_scale_named("1:10").expect("1:10");
@@ -507,15 +507,15 @@ fn dashed_line_end_dashes_keep_every_whole_period() {
     let handle = document.add_entity(EntityType::Line(line)).unwrap();
     let wire = wires(&document, handle)
         .into_iter()
-        .find(|w| w.pattern_length > 0.0)
+        .find(|w| w.pattern_length() > 0.0)
         .expect("a dashed wire");
     let dashes = crate::scene::pipeline::wire_gpu::wire_distances(&wire);
     let align_total = dashes.run_totals[0];
     assert!((align_total - 2.3).abs() < 1e-4, "{align_total}");
     let end_dash = crate::scene::pipeline::wire_gpu::aligned_end_dash(
         align_total,
-        wire.pattern_length,
-        wire.pattern[0],
+        wire.pattern_length(),
+        wire.pattern()[0],
     );
     assert!((end_dash - 0.275).abs() < 1e-4, "{end_dash}");
 }
@@ -576,7 +576,7 @@ fn insert_wires(document: &Document, insert: Insert, anno: f32) -> Vec<WireModel
         None,
         None,
         None,
-        &HashSet::default(),
+        &HashSet::default(), Default::default(),
     )
 }
 
@@ -793,7 +793,7 @@ fn a_walked_block_child_keeps_its_snaps_on_hidden_geometry() {
     assert!(!hidden[0].display_visible && !hidden[0].plot_visible);
     assert!(!hidden[0].snap_pts.is_empty() || !hidden[0].key_vertices.is_empty());
     // The walk draws its dashes as strokes: nothing is left for the shader.
-    assert!(wires.iter().all(|wire| wire.pattern_length == 0.0));
+    assert!(wires.iter().all(|wire| wire.pattern_length() == 0.0));
 }
 
 /// Every INSERT drawn through one cache, as a drawing draws them.
@@ -823,7 +823,7 @@ fn cached_stations(document: &Document, inserts: &[Insert], start: [f64; 2]) -> 
                 None,
                 None,
                 None,
-                &HashSet::default(),
+                &HashSet::default(), Default::default(),
             );
             let origin = [
                 insert.insert_point.x + start[0],
@@ -894,7 +894,7 @@ fn copies_inheriting_different_complex_linetypes_keep_them_apart() {
             None,
             None,
             None,
-            &HashSet::default(),
+            &HashSet::default(), Default::default(),
         )
         .iter()
         .map(|wire| wire.text_verts.len())
@@ -1290,6 +1290,53 @@ fn a_drawing_without_complex_linetypes_keeps_one_viewport_set_across_zooms() {
     }
     let _ = scene.model_wires_for_viewport_arc(viewport, 0.0);
     assert_eq!(scene.tessellation.last_model_wire_gen.get(), generation);
+}
+
+/// Looks at the sheet's `[x0, y0]`-`[x1, y1]` in a 1000-pixel square view.
+fn look_at_sheet(scene: &mut crate::scene::Scene, x0: f32, y0: f32, x1: f32, y1: f32) {
+    scene.zoom_to_window(glam::Vec3::new(x0, y0, 0.0), glam::Vec3::new(x1, y1, 0.0));
+    scene.set_render_pixel_scale(1000.0, 1000.0);
+}
+
+/// Whether a stroke of `wires` runs along y = 0 across `x0`..`x1`.
+fn a_stroke_spans(wires: &[WireModel], x0: f64, x1: f64) -> bool {
+    strokes(wires).iter().any(|stroke| {
+        stroke.windows(2).any(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            a[1].abs() < 1e-6
+                && b[1].abs() < 1e-6
+                && a[0].min(b[0]) <= x0
+                && a[0].max(b[0]) >= x1
+        })
+    })
+}
+
+#[test]
+fn a_pattern_under_a_pixel_of_the_sheet_is_drawn_plain_until_the_sheet_is_zoomed_in() {
+    let (mut scene, viewport) = scene_with_viewport(fence_line_document(), 15.0);
+    // Four sheet units a pixel: the 1.52 period is under one.
+    look_at_sheet(&mut scene, -2000.0, -2000.0, 2000.0, 2000.0);
+    settle_view(&scene);
+    let wires = scene.model_wires_for_viewport_arc(viewport, 0.0);
+    assert!(glyph_centres(&wires).is_empty(), "no glyph under a pixel");
+    assert!(a_stroke_spans(&wires, 1.0, 99.0), "the line is drawn plain");
+
+    look_at_sheet(&mut scene, -60.0, -60.0, 60.0, 60.0);
+    settle_view(&scene);
+    assert_fence_at_15(&viewport_stations(&scene, viewport, 8.0));
+}
+
+#[test]
+fn a_plot_walks_a_pattern_the_screen_leaves_under_a_pixel() {
+    let (mut scene, viewport) = scene_with_viewport(fence_line_document(), 15.0);
+    look_at_sheet(&mut scene, -2000.0, -2000.0, 2000.0, 2000.0);
+    settle_view(&scene);
+    let shown = scene.model_wires_for_viewport_arc(viewport, 0.0);
+    assert!(glyph_centres(&shown).is_empty(), "under a pixel on the screen");
+
+    let paper = scene.current_layout_block_handle();
+    let plotted = scene.viewport_content_wires(paper, Some(viewport), None, true, None);
+    assert_eq!(glyph_centres(&plotted).len(), FENCE_AT_15.len());
 }
 
 /// A multileader showing block `name` at the origin, with no leaders or text.

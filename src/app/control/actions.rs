@@ -776,6 +776,9 @@ impl OpenCADStudio {
         if let Some(layer_attrs) = req["layer_attributes"].as_bool() {
             request.layer_attributes = layer_attrs;
         }
+        if let Some(pdf_layers) = req["pdf_layers"].as_bool() {
+            request.pdf_layers = pdf_layers;
+        }
         if req.get("upside_down").is_some() {
             request.upside_down = req["upside_down"].as_bool().unwrap_or(false);
         }
@@ -944,6 +947,9 @@ impl OpenCADStudio {
                     }
                     if req["layer_attributes"].is_boolean() {
                         page_dialog.layer_attributes = request.layer_attributes;
+                    }
+                    if req["pdf_layers"].is_boolean() {
+                        page_dialog.pdf_layers = request.pdf_layers;
                     }
                     if req["scale_lineweights"].is_boolean() {
                         page_dialog.scale_lw = request.scale_lw;
@@ -1426,7 +1432,10 @@ impl OpenCADStudio {
     ) -> Option<&'a ocs_plugin_api::dialog::DialogControl> {
         for control in controls {
             match control {
-                ocs_plugin_api::dialog::DialogControl::Tabs { id, .. } if id == control_id => {
+                ocs_plugin_api::dialog::DialogControl::Tabs { id, .. }
+                | ocs_plugin_api::dialog::DialogControl::Popup { id, .. }
+                    if id == control_id =>
+                {
                     return Some(control);
                 }
                 ocs_plugin_api::dialog::DialogControl::Row { controls, .. }
@@ -1434,7 +1443,8 @@ impl OpenCADStudio {
                 | ocs_plugin_api::dialog::DialogControl::Fields { controls, .. }
                 | ocs_plugin_api::dialog::DialogControl::Tabs {
                     pages: controls, ..
-                } => {
+                }
+                | ocs_plugin_api::dialog::DialogControl::Popup { controls, .. } => {
                     if let Some(found) = Self::panel_control(controls, control_id) {
                         return Some(found);
                     }
@@ -1535,7 +1545,7 @@ impl OpenCADStudio {
             ) => {
                 Err(bad_kind("click"))
             }
-            (DialogControl::Checkbox { .. }, "change") => {
+            (DialogControl::Checkbox { .. } | DialogControl::Popup { .. }, "change") => {
                 // The schema contract is the RAW shape (a plain boolean);
                 // the tagged `{"Bool": …}` DialogValue JSON is tolerated.
                 let pick = req["value"].get("Bool").unwrap_or(&req["value"]);
@@ -3262,6 +3272,7 @@ impl OpenCADStudio {
                         | C::Row { controls, .. }
                         | C::Column { controls, .. }
                         | C::Tabs { pages: controls, .. }
+                        | C::Popup { controls, .. }
                             if control.id() != Some(id) =>
                         {
                             find(controls, id)
@@ -3309,7 +3320,7 @@ impl OpenCADStudio {
                                 D::ButtonClick(id, action.clone())
                             }
                             _ if button => return Err(invalid()),
-                            C::Checkbox { .. } => D::BoolToggle(
+                            C::Checkbox { .. } | C::Popup { .. } => D::BoolToggle(
                                 id,
                                 match value {
                                     "1" | "true" => true,
@@ -3896,6 +3907,21 @@ impl OpenCADStudio {
                 if let Some(path) = string(req, "value")?.strip_prefix("dem=") {
                     return Ok(self.on_surface_dialog(D::DemFile(path.into())));
                 }
+                // The Grading menu's windows: Create Grading Group ("name=",
+                // "name_open", "number_style=", "start=", "increment=",
+                // "description=", "auto_surface=on|off", "use_group_name=",
+                // "style=", "spacing=", "angle=", "base_surface=on|off",
+                // "base=<surface>"), Select Grading Group ("site=",
+                // "group=", "create_group"), Select Surface ("surface="),
+                // Grading layer ("layer=", "layer_open"), Select a Criteria
+                // Set ("set="), Grading Criteria ("name=", "description="),
+                // Auto-Balance Volumes ("required="); "ok", "cancel".
+                if self.active_modal == Some(K::Grading) || self.focus_dialog(K::Grading) {
+                    let spec = string(req, "value")?;
+                    let (key, value) = spec.split_once('=').unwrap_or((spec, ""));
+                    let message = self.grading_automation(key, value).ok_or_else(|| failure("invalid_value", spec))?;
+                    return Ok(self.update(message));
+                }
                 let kind = [K::CreateSurface, K::GradingGroupSelect, K::CorridorSurfaces, K::CropSurface]
                     .into_iter()
                     .find(|k| self.active_modal == Some(*k) || self.focus_dialog(*k))
@@ -4045,6 +4071,17 @@ impl OpenCADStudio {
             // "site_elevation=", "site_tessellation=", "site_line_layer=",
             // "site_arc_layer=", "site_spiral_layer=", "site_next_auto=",
             // "site_next_manual=", "site_ok", "site_cancel"). "cancel" closes the window.
+            // With a Feature Line menu window open: "site=", "new_site",
+            // "name=on|off", "style=", "style_on=on|off", "layer=",
+            // "layer_choice=named|current|entity", "erase=", "assign=",
+            // "weed=", "profile=", "profile_list", "mid_ordinate=", "spiral=", "dynamic=",
+            // "template", "template_name=", "template_ok", "assign_mode=0|2",
+            // "assign_elevation=", "assign_surface=", "assign_ok",
+            // "weed_angle=", "weed_grade=", "weed_length=", "weed_distance=",
+            // "weed_ok", "list_pick=<row>", "list_ok", "row=<k>:on|off",
+            // "row_site=<k>:<site>", "row_style=<k>:<style>", "all=on|off",
+            // "join=", "settings", "settings_ok", "extract", "ok", "cancel";
+            // Site Properties over it takes the "site_*" keys.
             "parcel_dialog" => {
                 use crate::ui::window::parcel_dialogs::{LayoutMenu, ParcelDialogMsg as D};
                 let spec = string(req, "value")?;
@@ -4068,10 +4105,79 @@ impl OpenCADStudio {
                     "union" => Some(LayoutMenu::Union),
                     _ => None,
                 };
+                // The Feature Line menu's windows take the same action.
+                let feature_line = [crate::app::ModalKind::FeatureLineCreate, crate::app::ModalKind::FeatureLineList, crate::app::ModalKind::FeatureLineCorridor]
+                    .into_iter()
+                    .any(|k| self.focus_dialog(k));
+                if feature_line && !(key.starts_with("site_") && key != "site") {
+                    use crate::ui::window::feature_line_dialogs::{FeatureLineDialogMsg as F, LayerChoice};
+                    let on = value != "off";
+                    let at = |v: &str| v.parse::<usize>().map_err(|_| failure("invalid_value", spec));
+                    let row = |v: &str| {
+                        let (k, rest) = v.split_once(':').unwrap_or((v, ""));
+                        at(k).map(|k| (k, rest.to_string()))
+                    };
+                    let m = match key {
+                        "cancel" => return Ok(self.update(Message::CloseModal)),
+                        "site" => F::Site(value.into()),
+                        "new_site" => F::NewSite,
+                        "name" => F::NameOn(on),
+                        "style" => F::Style(value.into()),
+                        "style_on" => F::StyleOn(on),
+                        "layer" => F::LayerName(value.into()),
+                        "layer_choice" => F::Layer(match value {
+                            "current" => LayerChoice::Current,
+                            "entity" => LayerChoice::Entity,
+                            _ => LayerChoice::Named,
+                        }),
+                        "erase" => F::Erase(on),
+                        "assign" => F::Assign(on),
+                        "weed" => F::Weed(on),
+                        "profile" => F::Profile(value.into()),
+                        "profile_list" => F::ProfileListOpen,
+                        "mid_ordinate" => F::MidOrdinate(value.into()),
+                        "spiral" => F::Spiral(value.into()),
+                        "dynamic" => F::Dynamic(on),
+                        "template" => F::TemplateOpen,
+                        "template_name" => F::TemplateName(value.into()),
+                        "template_ok" => F::TemplateOk,
+                        "assign_mode" => F::AssignMode(at(value)?),
+                        "assign_elevation" => F::AssignElevation(value.into()),
+                        "assign_surface" => F::AssignSurface(value.into()),
+                        "assign_ok" => F::AssignOk,
+                        "weed_angle" => F::WeedAngleValue(value.into()),
+                        "weed_grade" => F::WeedGradeValue(value.into()),
+                        "weed_length" => F::WeedLengthValue(value.into()),
+                        "weed_distance" => F::WeedDistanceValue(value.into()),
+                        "weed_ok" => F::WeedOk,
+                        "list_pick" => F::ListPick(at(value)?),
+                        "list_ok" => F::ListOk,
+                        "row" => {
+                            let (k, v) = row(value)?;
+                            F::RowOn(k, v != "off")
+                        }
+                        "row_site" => {
+                            let (k, v) = row(value)?;
+                            F::RowSite(k, v)
+                        }
+                        "row_style" => {
+                            let (k, v) = row(value)?;
+                            F::RowStyle(k, v)
+                        }
+                        "all" => F::AllOn(on),
+                        "join" => F::Join(on),
+                        "settings" => F::SettingsOpen,
+                        "settings_ok" => F::SettingsOk,
+                        "extract" => F::Extract,
+                        "ok" => F::Ok,
+                        _ => return Err(failure("invalid_value", spec)),
+                    };
+                    return Ok(self.update(Message::FeatureLineDialog(m)));
+                }
                 let palette = matches!(key, "tool" | "menu" | "pick" | "expand" | "param" | "undo" | "redo");
                 let row = !palette && !self.focus_dialog(crate::app::ModalKind::ParcelCreate) && self.focus_dialog(crate::app::ModalKind::ParcelRow);
                 let misc = !palette && !row && self.active_modal != Some(crate::app::ModalKind::ParcelCreate) && self.focus_dialog(crate::app::ModalKind::ParcelMisc);
-                if !palette && !row && !misc && self.active_modal != Some(crate::app::ModalKind::ParcelCreate) {
+                if !palette && !row && !misc && !feature_line && self.active_modal != Some(crate::app::ModalKind::ParcelCreate) {
                     return Err(failure("no_dialog", "No Parcel menu window is open"));
                 }
                 if key == "cancel" {
@@ -4210,6 +4316,16 @@ impl OpenCADStudio {
                         "rename_field" => D::RenameField(value.parse().map_err(|_| bad())?),
                         "renumber_increment" => D::RenumberIncrement(value.into()),
                         "ok" if misc && self.dialogs.parcel_dialogs.renumber.is_some() => D::RenumberOk,
+                        "ok" if misc && self.dialogs.parcel_dialogs.table.is_some() => D::TableOk,
+                        "table_layer" => D::TableLayer(value.into()),
+                        "table_apply" => D::TableApply(value.parse().map_err(|_| bad())?, true),
+                        "table_unapply" => D::TableApply(value.parse().map_err(|_| bad())?, false),
+                        "table_pick" => D::TablePick,
+                        "table_split" => D::TableSplit(on),
+                        "table_rows" => D::TableRows(value.into()),
+                        "table_stack" => D::TableStack(value.into()),
+                        "table_offset" => D::TableOffset(value.into()),
+                        "table_tile" => D::TableAcross(value != "down"),
                         "parcel_layer" => D::ParcelLayer(value.into()),
                         "segment_layer" => D::SegmentLayer(value.into()),
                         "area_label" => D::AreaLabel(value.into()),
@@ -6322,14 +6438,79 @@ impl OpenCADStudio {
                     };
                     state.selected = Some(choice);
                 }
-                for (key, field) in [("height", &mut state.height), ("depth", &mut state.depth)] {
+                use crate::ifc_plan::layers::LayerMode;
+                use crate::ui::window::ifc_plan::{Location, Output, Setting};
+                if let Some(v) = req.get("output").and_then(Value::as_str) {
+                    state.change(Setting::Output(match v {
+                        "lines" => Output::Lines,
+                        "block" => Output::Block,
+                        "xref" => Output::Xref,
+                        _ => return Err(failure("bad_argument", "Unknown IFC output")),
+                    }));
+                }
+                if let Some(v) = req.get("layers").and_then(Value::as_str) {
+                    state.change(Setting::Layers(match v {
+                        "standard" => LayerMode::Standard,
+                        "object" => LayerMode::Object,
+                        "current" => LayerMode::Current,
+                        _ => return Err(failure("bad_argument", "Unknown IFC layer mode")),
+                    }));
+                }
+                if let Some(v) = req.get("placement").and_then(Value::as_str) {
+                    state.change(Setting::Location(match v {
+                        "origin" => Location::Origin,
+                        "pick" => Location::Pick,
+                        "xy" => Location::Coordinates,
+                        _ => return Err(failure("bad_argument", "Unknown IFC placement")),
+                    }));
+                }
+                for (key, field) in [
+                    ("height", &mut state.height),
+                    ("depth", &mut state.depth),
+                    ("x", &mut state.options.x),
+                    ("y", &mut state.options.y),
+                    ("rotation", &mut state.options.rotation),
+                ] {
                     match req.get(key) {
                         Some(Value::String(s)) => *field = s.clone(),
                         Some(Value::Number(n)) => *field = n.to_string(),
                         _ => {}
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    use crate::ui::window::ifc_plan::preview::{Change, Event};
+                    let change = if req.get("dragging").and_then(Value::as_bool) == Some(true) {
+                        Change::Drag
+                    } else {
+                        Change::Release
+                    };
+                    return Ok(self.refresh_ifc_preview(Event::Refresh(change)));
+                }
+                #[cfg(target_arch = "wasm32")]
                 return Ok(Task::none());
+            }
+            // Read what an open native dialog shows (#4839): `dialog` names it
+            // as `state` lists it (`modal`, `tool_windows`), else the
+            // front-most one. The answer comes once the window was walked.
+            "dialog_inspect" => {
+                let open: Vec<crate::app::ModalKind> = self
+                    .active_modal
+                    .into_iter()
+                    .chain(self.tool_ui.tool_windows.iter().rev().map(|t| t.kind))
+                    .collect();
+                let kind = match req["dialog"].as_str() {
+                    Some(name) => open.into_iter().find(|k| format!("{k:?}").eq_ignore_ascii_case(name)),
+                    None => open.into_iter().next(),
+                };
+                let Some(kind) = kind else {
+                    return Err(failure("no_dialog", "No dialog of that name is open"));
+                };
+                return Ok(crate::ui::modal::dialog_inspect(kind).map(move |items| {
+                    Message::Control(ControlMsg::DialogInspected(
+                        json!({"dialog":format!("{kind:?}"),"items":items}),
+                    ))
+                }));
             }
             "close_document" => Message::Tab(TabMsg::Close(self.tabs[self.active_tab].id)),
             "toggle_properties" => Message::Panels(PanelsMsg::ToggleProperties),

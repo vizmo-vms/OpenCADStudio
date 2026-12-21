@@ -28,6 +28,9 @@ pub(super) struct BlockEditHistory {
     pub id: u64,
     checkpoint: BlockEditCheckpoint,
     return_isolation: crate::scene::ObjectIsolationState,
+    /// The parent block's session history while a nested block is edited,
+    /// put back when the nested editor closes.
+    outer: Option<Box<BlockEditHistory>>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,11 +138,13 @@ impl OpenCADStudio {
         let checkpoint = self.block_edit_checkpoint(i);
         let main = std::mem::take(&mut self.tabs[i].history);
         let return_isolation = self.tabs[i].scene.session.visibility.object_isolation.clone();
+        let outer = self.tabs[i].block_edit_history.take().map(Box::new);
         self.tabs[i].block_edit_history = Some(BlockEditHistory {
             main,
             id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             checkpoint,
             return_isolation,
+            outer,
         });
     }
 
@@ -438,6 +443,7 @@ impl OpenCADStudio {
             preview,
             description,
             error,
+            list_keys: Default::default(),
         });
         self.active_modal = Some(ModalKind::BlockEditPicker);
         self.reset_modal_geometry();
@@ -889,13 +895,16 @@ impl OpenCADStudio {
             }
             self.tabs[i].history = history.main;
             self.tabs[i].scene.session.visibility.object_isolation = history.return_isolation;
+            self.tabs[i].block_edit_history = history.outer.map(|outer| *outer);
         }
         self.tabs[i].active_block_edit = None;
         // An open Parameters Manager cell belongs to the session that ended.
         self.tabs[i].parameters_panel = Default::default();
+        // A nested block returns to its parent's editor, the outermost one
+        // to the space it was opened from.
         self.restore_after_block_edit_close(
             i,
-            None,
+            session.return_block.as_deref(),
             &session.return_layout,
             &session.return_camera,
             !discard,
@@ -989,6 +998,15 @@ impl OpenCADStudio {
         }
     }
 
+    /// The next drawing a quit asks about: an edited tab that is not a block
+    /// test (a test closes without asking). The prompt, its Save and its
+    /// Don't save all go by this, so they agree on which tabs are left.
+    pub(in crate::app) fn next_unsaved_at_quit(&self) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.dirty && tab.block_test.is_none())
+    }
+
     pub(super) fn request_quit_with_block_edits(&mut self) -> Task<Message> {
         if let Some(i) = self
             .tabs
@@ -997,11 +1015,7 @@ impl OpenCADStudio {
         {
             return self.request_block_edit_close(i, BlockEditContinuation::Quit);
         }
-        if self
-            .tabs
-            .iter()
-            .any(|tab| tab.dirty && tab.block_test.is_none())
-        {
+        if self.next_unsaved_at_quit().is_some() {
             self.pending.pending_close = Some(super::PendingClose::Quit);
             self.open_unsaved_dialog_window()
         } else {

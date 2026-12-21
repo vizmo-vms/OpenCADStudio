@@ -28,6 +28,9 @@ impl GeometryReplay {
     }
 }
 
+/// How long the geometry rests before views ask for levels of detail.
+pub(crate) const GEOMETRY_QUIET_MS: u128 = 300;
+
 impl Scene {
     /// Push one delta onto the journal, evicting the oldest past the cap and
     /// raising the floor so a consumer that fell behind falls back to a full
@@ -106,17 +109,6 @@ impl Scene {
             && self.tessellation.geometry_deltas.borrow().iter()
                 .filter(|delta| delta.epoch > last_epoch)
                 .all(|delta| !delta.full && delta.visibility_only && delta.changes.is_empty())
-    }
-
-    pub(super) fn direct_visibility_hides_only_since(&self, last_epoch: u64) -> bool {
-        last_epoch >= self.tessellation.geometry_journal_floor.get()
-            && self.tessellation.geometry_deltas
-                .borrow()
-                .iter()
-                .filter(|delta| delta.epoch > last_epoch)
-                .all(|delta| {
-                    delta.hide_pick_replacements.as_ref().is_some_and(Vec::is_empty)
-                })
     }
 
     fn replay_changes_since(
@@ -1363,6 +1355,18 @@ impl Scene {
             let refreshed = self.refresh_associative_surfaces(&changes);
             Self::absorb_refreshed(&mut changes, &mut refreshed_handles, refreshed);
             bump_mark("surfaces");
+            let refreshed = self.refresh_composite_surfaces(&changes);
+            Self::absorb_refreshed(&mut changes, &mut refreshed_handles, refreshed);
+            bump_mark("composite-surfaces");
+            let refreshed = self.refresh_surface_intersections(&changes);
+            Self::absorb_refreshed(&mut changes, &mut refreshed_handles, refreshed);
+            bump_mark("surface-intersections");
+            let refreshed = self.refresh_surface_ties(&changes);
+            Self::absorb_refreshed(&mut changes, &mut refreshed_handles, refreshed);
+            bump_mark("surface-ties");
+            let refreshed = self.refresh_gradings(&changes);
+            Self::absorb_refreshed(&mut changes, &mut refreshed_handles, refreshed);
+            bump_mark("gradings");
             let refreshed = self.refresh_associative_path_arrays(&changes);
             Self::absorb_refreshed(&mut changes, &mut refreshed_handles, refreshed);
             bump_mark("path-arrays");
@@ -1408,6 +1412,14 @@ impl Scene {
                     let followed = self.refresh_associative_sweeps(&solved);
                     Self::absorb_refreshed(&mut solved, &mut members, followed);
                     let followed = self.refresh_associative_surfaces(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    let followed = self.refresh_composite_surfaces(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    let followed = self.refresh_surface_intersections(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    let followed = self.refresh_surface_ties(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    let followed = self.refresh_gradings(&solved);
                     Self::absorb_refreshed(&mut solved, &mut members, followed);
                     let followed = self.refresh_associative_path_arrays(&solved);
                     Self::absorb_refreshed(&mut solved, &mut members, followed);
@@ -1874,6 +1886,7 @@ impl Scene {
     /// only the geometry epoch and the journal: the caller has already
     /// rebuilt whatever derived caches it owns.
     pub fn bump_history_epoch(&mut self) {
+        self.composite_rebuilds.forget_told();
         let epoch = GEOMETRY_EPOCH.fetch_add(1, Ordering::Relaxed);
         self.epochs.geometry_epoch = epoch;
         self.push_geometry_delta(epoch, Vec::new(), true);
@@ -2089,6 +2102,40 @@ impl Scene {
         use std::sync::OnceLock;
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("OCS_HATCH_LOD").is_some())
+    }
+
+    /// True for a moment after the drawing's geometry changed, with levels of
+    /// detail on: a view at rest asks for the levels its patched arena lacks
+    /// in the frames that follow, which the subscription asks for until they
+    /// land. Read when the subscription is worked out, after each message.
+    pub fn geometry_settling(&self) -> bool {
+        if !crate::scene::pipeline::wire_lod::enabled() {
+            return false;
+        }
+        self.geometry_changed_ago()
+            .is_some_and(|ago| ago < GEOMETRY_QUIET_MS + 300)
+    }
+
+    /// Whether the drawing's geometry has not changed for
+    /// [`GEOMETRY_QUIET_MS`]: a view asks for levels of detail only then, so
+    /// that a burst of edits does not gather the drawing again after each
+    /// one ([`Self::geometry_settling`] keeps frames coming until then).
+    pub fn geometry_quiet(&self) -> bool {
+        self.geometry_changed_ago()
+            .is_none_or(|ago| ago >= GEOMETRY_QUIET_MS)
+    }
+
+    /// Milliseconds since the geometry last changed, as first seen by either
+    /// question above; `None` before any change (an opened drawing).
+    fn geometry_changed_ago(&self) -> Option<u128> {
+        let epoch = self.epochs.geometry_epoch;
+        let (seen, at) = self.view_state.geometry_seen.get();
+        if seen != epoch {
+            let at = (seen != 0).then(iced::time::Instant::now);
+            self.view_state.geometry_seen.set((epoch, at));
+            return at.map(|_| 0);
+        }
+        at.map(|at| at.elapsed().as_millis())
     }
 
     /// True for a short window around navigation — used by the subscription to

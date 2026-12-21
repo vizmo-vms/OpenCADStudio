@@ -46,22 +46,22 @@ impl OpenCADStudio {
         self.tabs[i].scene.remember_current_view();
         let now = Instant::now();
         let is_double = {
-            let sel = self.tabs[i].scene.selection.borrow();
-            sel.input
-                .middle_last_press_time
-                .map(|t| now.duration_since(t).as_millis() < 300)
-                .unwrap_or(false)
-        };
-        {
             let mut sel = self.tabs[i].scene.selection.borrow_mut();
             let Some(p) = sel.input.last_move_pos else {
                 return Task::none();
             };
+            // Two presses in quick succession at one spot (#4877): a press
+            // just after a pan stroke ended elsewhere is the next pan, and the
+            // press after a double click starts afresh.
+            let is_double = sel.input.middle_last_press_time.is_some_and(|t| now.duration_since(t).as_millis() < 300)
+                && sel.input.middle_last_press_pos.is_some_and(|q| (q.x - p.x).hypot(q.y - p.y) <= 4.0);
             sel.input.middle_down = true;
             sel.input.middle_last_pos = Some(p);
-            sel.input.middle_last_press_time = Some(now);
+            sel.input.middle_last_press_time = (!is_double).then_some(now);
+            sel.input.middle_last_press_pos = Some(p);
             sel.input.middle_pan_from = None;
-        }
+            is_double
+        };
         if is_double {
             self.tabs[i].scene.fit_all();
             self.tabs[i]
@@ -332,7 +332,7 @@ impl OpenCADStudio {
     /// the guide and value boxes stay on the geometry instead of waiting for
     /// the next cursor move.
     pub(in crate::app) fn reproject_dyn_guide(&mut self, i: usize) {
-        if self.tabs[i].active_cmd.is_none() {
+        if self.tabs[i].active_cmd.is_none() && self.tabs[i].active_grip.is_none() {
             return;
         }
         let vp_size = self.tabs[i].scene.selection.borrow().view.vp_size;
@@ -722,26 +722,41 @@ impl OpenCADStudio {
             && (is_gathering || (self.tabs[i].active_cmd.is_none() && self.prefs.pick_first))
         {
             let scene = &self.tabs[i].scene;
-            let mut hits = scene::pick::hit_test::click_hits_all(
+            let mut seen = std::collections::HashSet::new();
+            let hits: Vec<_> = scene::pick::hit_test::click_hits_all(
                 p,
                 &hover_candidates,
                 view_rot,
                 eye,
                 bounds,
-                scene.session.document.header.lineweight_display,
+                scene.lineweights_shown(),
                 crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
             )
             .into_iter()
             .filter_map(Scene::handle_from_wire_name)
             .filter(|&handle| {
                 scene.passes_selection_filter(handle) && !scene.session.is_reference_only(handle)
-            });
-            hits.next()
-                .filter(|first| hits.any(|other| other != *first))
-                .and(cursor.map(|point| (self.tabs[i].id, point)))
+            })
+            .filter(|handle| seen.insert(*handle))
+            .collect();
+            let badge = (hits.len() >= 2)
+                .then(|| cursor.map(|point| (self.tabs[i].id, point)))
+                .flatten();
+            self.status_ui.cycle_hits = if badge.is_some() { hits } else { Vec::new() };
+            badge
         } else {
             None
         };
+        if self.status_ui.cycle_badge.is_none() {
+            self.status_ui.cycle_hits.clear();
+        }
+        if self
+            .selection_ui
+            .space_cycle
+            .is_some_and(|(tab, point, _)| Some((tab, point)) != self.status_ui.cycle_badge)
+        {
+            self.selection_ui.space_cycle = None;
+        }
         let mut hovered = if over_candidate_cap {
             None
         } else {
@@ -751,7 +766,7 @@ impl OpenCADStudio {
                 view_rot,
                 eye,
                 bounds,
-                self.tabs[i].scene.session.document.header.lineweight_display,
+                self.tabs[i].scene.lineweights_shown(),
                 crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                 &self.tabs[i].scene.draw_depth_map(),
             )
@@ -967,6 +982,9 @@ impl OpenCADStudio {
     /// pointer position runs the full snap pipeline. Preview work is limited
     /// to one rebuild per frame while the pointer is still moving.
     pub(in crate::app) fn on_snap_dwell_tick(&mut self) -> Task<Message> {
+        if self.pointer_pulses.move_owed.is_some() && self.coalesced_point_preview_allowed() {
+            return self.on_move_coalesce_tick();
+        }
         let Some(dwell) = self.snap_ui.snap_dwell.clone() else {
             return Task::none();
         };

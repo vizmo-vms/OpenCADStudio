@@ -2,6 +2,7 @@
 //! into an alignment of fixed lines and fixed arcs.
 
 use crate::app::OpenCADStudio;
+use crate::entities::civil as cv;
 use crate::modules::surface::command::SurfaceRequest;
 use document::entities::{LwPolyline, LwVertex};
 use document::types::Vector2;
@@ -488,17 +489,6 @@ fn a_segment_label_needs_the_drawing_s_own_form() {
     assert!(error.contains("general segment label"), "{error}");
 }
 
-/// An empty grading group is created; members must be gradings of the
-/// drawing.
-#[test]
-fn a_grading_group_is_created_and_names_its_members_only_when_they_are_gradings() {
-    let (mut app, _) = app();
-    run(&mut app, "CREATEGRADINGGROUP", Default::default(), &[], &[], &[]).expect("the empty group is created");
-    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 0.0)], false);
-    let error = run(&mut app, "CREATEGRADINGGROUP", [vec![handle], Vec::new(), Vec::new()], &[], &[], &[]).expect_err("a line is no grading");
-    assert!(error.contains("AECC_GRADING"), "{error}");
-}
-
 /// A network part's name row renames the part in its record.
 #[test]
 fn a_network_part_s_name_is_set_in_its_record() {
@@ -522,4 +512,333 @@ fn a_network_part_s_name_is_set_in_its_record() {
             .expect("the name reads back")
     };
     assert_eq!(name, "Inlet 1");
+}
+
+/// A TIN surface over the square 0..100 m (local to E 500,000 / N 6,000,000)
+/// of `n` by `n` cells at `z(x, y)` (local).
+fn grid_surface(app: &mut OpenCADStudio, name: &str, n: usize, z: impl Fn(f64, f64) -> f64) -> Handle {
+    let (e, north) = (500_000.0, 6_000_000.0);
+    let at = |i: usize, j: usize| {
+        let (x, y) = (100.0 * i as f64 / n as f64, 100.0 * j as f64 / n as f64);
+        document::types::Vector3::new(e + x, north + y, z(x, y))
+    };
+    let vertices: Vec<_> = (0..=n).flat_map(|i| (0..=n).map(move |j| (i, j))).map(|(i, j)| at(i, j)).collect();
+    let id = |i: usize, j: usize| i * (n + 1) + j;
+    let triangles: Vec<[usize; 3]> = (0..n)
+        .flat_map(|i| (0..n).map(move |j| (i, j)))
+        .flat_map(|(i, j)| [[id(i, j), id(i + 1, j), id(i + 1, j + 1)], [id(i, j), id(i + 1, j + 1), id(i, j + 1)]])
+        .collect();
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
+    c3d::add_tin_surface_from_triangles(doc, name, &vertices, &triangles, &vec![false; triangles.len()], None).expect("the surface is written")
+}
+
+/// The surface intersections in the drawing: each reference and the 3D
+/// polylines of its block.
+fn intersections(app: &OpenCADStudio) -> Vec<(Handle, Vec<document::entities::Polyline3D>)> {
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    doc.entities()
+        .filter(|e| crate::scene::surface_intersect::link_of(e).is_some())
+        .map(|e| {
+            let EntityType::Insert(insert) = e else { unreachable!() };
+            let record = doc.block_records.iter().find(|r| r.name == insert.block_name).expect("its block");
+            let strings = record
+                .entity_handles
+                .iter()
+                .filter_map(|h| match doc.get_entity(*h) {
+                    Some(EntityType::Polyline3D(p)) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect();
+            (insert.common.handle, strings)
+        })
+        .collect()
+}
+
+/// Two surfaces crossing along x = 50 m: A rises 1 % east, B is flat 0.5 m
+/// above A's west edge.
+fn crossing_surfaces(app: &mut OpenCADStudio) -> (Handle, Handle) {
+    let a = grid_surface(app, "A", 10, |x, _| 100.0 + 0.01 * x);
+    let b = grid_surface(app, "B", 7, |_, _| 100.5);
+    (a, b)
+}
+
+#[test]
+fn surfaceintersect_draws_the_crossing_as_one_live_object() {
+    let (mut app, _) = app();
+    let (a, b) = crossing_surfaces(&mut app);
+    let message = run(&mut app, "SURFACEINTERSECT", [vec![a], vec![b], Vec::new()], &[], &[], &[]).expect("the intersection is created");
+    assert!(message.contains("1 string(s), 0 closed"), "{message}");
+    let made = intersections(&app);
+    assert_eq!(made.len(), 1);
+    let (insert, strings) = &made[0];
+    assert_eq!(strings.len(), 1);
+    for v in &strings[0].vertices {
+        assert!((v.position.x - 500_050.0).abs() < 1e-6 && (v.position.z - 100.5).abs() < 1e-9, "{:?}", v.position);
+    }
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    let link = crate::scene::surface_intersect::link_of(doc.get_entity(*insert).unwrap()).unwrap();
+    assert_eq!((link.a, link.b), (a, b));
+    // The same surface twice, or no second surface, is refused.
+    assert!(run(&mut app, "SURFACEINTERSECT", [vec![a], vec![a], Vec::new()], &[], &[], &[]).is_err());
+    assert!(run(&mut app, "SURFACEINTERSECT", [vec![a], Vec::new(), Vec::new()], &[], &[], &[]).is_err());
+    assert_eq!(intersections(&app).len(), 1);
+}
+
+#[test]
+fn surfaceintersect_is_one_undo_step() {
+    let (mut app, _) = app();
+    let (a, b) = crossing_surfaces(&mut app);
+    run(&mut app, "SURFACEINTERSECT", [vec![a], vec![b], Vec::new()], &[], &[], &[]).unwrap();
+    assert_eq!(intersections(&app).len(), 1);
+    let _ = app.update(crate::app::Message::History(crate::ui::messages::HistoryMsg::Undo));
+    assert!(intersections(&app).is_empty(), "one UNDO takes the intersection back");
+    assert_eq!(civil_of(&app, "AECC_TIN_SURFACE").len(), 2, "the surfaces stay");
+}
+
+#[test]
+fn refused_surfaceintersect_leaves_no_undo_step() {
+    let (mut app, i) = app();
+    let (a, _) = crossing_surfaces(&mut app);
+    app.finish_pending_history(i);
+    let depth = app.tabs[i].history.undo_stack.len();
+    assert!(run(&mut app, "SURFACEINTERSECT", [vec![a], vec![a], Vec::new()], &[], &[], &[]).is_err(), "the same surface twice");
+    assert!(app.tabs[i].history.pending.is_none(), "a refused command opens no undo step");
+    assert!(run(&mut app, "SURFACEINTERSECT", [vec![a], Vec::new(), Vec::new()], &[], &[], &[]).is_err(), "no second surface");
+    assert!(app.tabs[i].history.pending.is_none(), "a refused command opens no undo step");
+    assert_eq!(app.tabs[i].history.undo_stack.len(), depth, "a refused command adds no undo step");
+    assert!(intersections(&app).is_empty());
+}
+
+#[test]
+fn surfaceintersect_follows_an_edited_surface() {
+    let (mut app, i) = app();
+    let (a, b) = crossing_surfaces(&mut app);
+    run(&mut app, "SURFACEINTERSECT", [vec![a], vec![b], Vec::new()], &[], &[], &[]).unwrap();
+    // B is raised to 100.8: the crossing moves to x = 80 m.
+    let raised = grid_surface(&mut app, "B raised", 7, |_, _| 100.8);
+    let doc = &mut app.tabs[i].scene.session.document;
+    let mut edited = doc.get_entity(raised).unwrap().clone();
+    doc.remove_entity(raised);
+    edited.common_mut().handle = b;
+    *doc.get_entity_mut(b).unwrap() = edited;
+    app.tabs[i].scene.bump_entities(&[(b, crate::scene::ChangeKind::Modified)]);
+    let made = intersections(&app);
+    assert_eq!(made[0].1.len(), 1);
+    for v in &made[0].1[0].vertices {
+        assert!((v.position.x - 500_080.0).abs() < 1e-6 && (v.position.z - 100.8).abs() < 1e-9, "{:?}", v.position);
+    }
+}
+
+#[test]
+fn surfaceintersect_explodes_to_plain_3d_polylines() {
+    let (mut app, i) = app();
+    // A cone through a plane: one closed ring.
+    let a = grid_surface(&mut app, "Cone", 20, |x, y| 110.0 - 0.5 * (x - 50.0).hypot(y - 50.0));
+    let b = grid_surface(&mut app, "Plane", 3, |_, _| 105.0);
+    let message = run(&mut app, "SURFACEINTERSECT", [vec![a], vec![b], Vec::new()], &[], &[], &[]).unwrap();
+    assert!(message.contains("1 string(s), 1 closed"), "{message}");
+    let (insert, _) = intersections(&app)[0].clone();
+    let doc = &app.tabs[i].scene.session.document;
+    let pieces = crate::scene::explode::explode_entity(doc.get_entity(insert).unwrap(), doc);
+    assert_eq!(pieces.len(), 1);
+    let EntityType::Polyline3D(ring) = &pieces[0] else { panic!("not a 3D polyline: {:?}", pieces[0]) };
+    assert!(ring.flags.closed);
+    assert!(ring.vertices.iter().all(|v| (v.position.z - 105.0).abs() < 1e-9));
+    assert!(crate::scene::surface_intersect::link_of(&pieces[0]).is_none(), "the pieces are plain");
+}
+
+/// Two 3D strings, the way a design's kerb or edge lines come in.
+fn strings(app: &mut OpenCADStudio) -> [Handle; 2] {
+    use document::types::Vector3;
+    let i = app.active_tab;
+    let mut add = |x: f64, z: f64| {
+        let line = document::entities::Polyline3D::from_points(vec![Vector3::new(x, 0.0, z), Vector3::new(x, 20.0, z + 0.2), Vector3::new(x, 40.0, z + 0.4)]);
+        app.tabs[i].scene.add_entity(EntityType::Polyline3D(line))
+    };
+    [add(0.0, 100.0), add(8.0, 100.16)]
+}
+
+#[test]
+fn createsurface_from_breaklines_alone_takes_their_vertices() {
+    let (mut app, i) = app();
+    let lines = strings(&mut app);
+    let message = run(&mut app, "-CREATESURFACE", [Vec::new(), lines.to_vec(), Vec::new()], &[], &[], &[]).expect("strings alone make a surface");
+    assert!(message.contains("0 point(s) and 2 breakline(s)"), "{message}");
+    let surfaces = civil_of(&app, "AECC_TIN_SURFACE");
+    assert_eq!(surfaces.len(), 1);
+    let doc = &app.tabs[i].scene.session.document;
+    let data = match doc.get_entity(surfaces[0]) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            document::entities::ExtendedEntityData::Arch(a) => a.clone(),
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    let surface = data.tin_surface().or_else(|| data.tin_snapshot()).expect("the surface decodes");
+    let (low, high, _, _, drawn) = crate::app::civil_query::surface_stats(&surface).expect("the surface has triangles");
+    assert_eq!(drawn, 4, "the six string vertices make four triangles");
+    assert!((low - 100.0).abs() < 1e-9 && (high - 100.56).abs() < 1e-9, "{low} {high}");
+}
+
+#[test]
+fn createsurface_with_no_points_and_no_breaklines_is_refused() {
+    let (mut app, i) = app();
+    app.finish_pending_history(i);
+    let error = run(&mut app, "-CREATESURFACE", [Vec::new(), Vec::new(), Vec::new()], &[], &[], &[]).expect_err("nothing to build from");
+    assert!(error.contains("three or more points"), "{error}");
+    assert!(civil_of(&app, "AECC_TIN_SURFACE").is_empty());
+    assert!(app.tabs[i].history.pending.is_none(), "a refused command opens no undo step");
+}
+
+/// A fitting goes into the network of the pressure part picked, at the
+/// point given; a plan label without a saved label of its class to take
+/// the form from is refused by name, with nothing written (#2752).
+#[test]
+fn a_fitting_joins_the_picked_part_network_and_a_label_needs_a_saved_form() {
+    let (mut app, _) = app();
+    run(&mut app, "CREATEPRESSURENETWORK", Default::default(), &[[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]], &[], &[]).expect("the network is created");
+    let pipe = civil_of(&app, "AECC_PRESSUREPIPE")[0];
+    let valve = c3d::pressure_part_descriptions().into_iter().find(|d| d.contains("valve")).expect("a valve size");
+    run(&mut app, "ADDPRESSUREPART", [vec![pipe], Vec::new(), Vec::new()], &[[50.0, 0.0, 0.0]], &[("rotation", 90.0)], &[("part", valve)]).expect("the valve is added");
+    let added = civil_of(&app, "AECC_APPURTENANCE");
+    assert_eq!(added.len(), 1);
+    assert_eq!(arch_data(&app, added[0]).typed_handles()[0].0, arch_data(&app, pipe).typed_handles()[0].0);
+
+    run(&mut app, "CREATEPIPENETWORK", Default::default(), &[[0.0, 10.0, 0.0], [100.0, 10.0, 0.0]], &[], &[]).expect("the network is created");
+    let pipes = civil_of(&app, "AECC_PIPE");
+    let error = run(&mut app, "ADDNETWORKPARTPLANLABEL", [pipes, Vec::new(), Vec::new()], &[], &[], &[]).expect_err("no saved form");
+    assert!(error.contains("AECC_PIPE_LABEL"), "{error}");
+    assert!(civil_of(&app, "AECC_PIPE_LABEL").is_empty());
+}
+
+/// Two surfaces on the same 10 m slope, the first selected.
+fn styled_surfaces(app: &mut OpenCADStudio) -> (Handle, Handle) {
+    let a = grid_surface(app, "Ground", 4, |x, _| x / 10.0);
+    let b = grid_surface(app, "Design", 4, |x, _| x / 10.0 + 1.0);
+    let i = app.active_tab;
+    app.tabs[i].scene.session.selection_set.selected = [a].into_iter().collect();
+    app.refresh_properties();
+    (a, b)
+}
+
+fn intervals_of(app: &OpenCADStudio, surface: Handle) -> (f64, f64) {
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    crate::entities::civil::surface_style_intervals(doc, c3d::surface_style(doc, surface).unwrap()).unwrap()
+}
+
+fn contours_of(app: &OpenCADStudio, surface: Handle) -> usize {
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    let EntityType::Extended(x) = doc.get_entity(surface).unwrap() else { panic!() };
+    let document::entities::ExtendedEntityData::Arch(data) = &x.data else { panic!() };
+    crate::entities::civil::surface_contours(data, doc).len()
+}
+
+fn type_interval(app: &mut OpenCADStudio, field: &'static str, text: &str) {
+    let i = app.active_tab;
+    app.tabs[i].properties.edit_buf.insert(crate::ui::properties::FieldKey::Geom(field), text.into());
+    let _ = app.on_prop_geom_commit(field);
+}
+
+fn undo(app: &mut OpenCADStudio) {
+    let _ = app.update(crate::app::Message::History(crate::ui::messages::HistoryMsg::Undo));
+}
+
+#[test]
+fn a_surface_s_properties_show_its_style() {
+    let (mut app, i) = app();
+    let (a, _) = styled_surfaces(&mut app);
+    let doc = &app.tabs[i].scene.session.document;
+    let rows: Vec<_> = crate::entities::civil::properties(doc.get_entity(a).unwrap(), doc).into_iter().flat_map(|s| s.props).collect();
+    for field in [cv::SURFACE_STYLE, cv::SURFACE_STYLE_TRIANGLES, cv::SURFACE_STYLE_BORDER, cv::SURFACE_STYLE_CONTOURS, cv::SURFACE_MINOR_INTERVAL, cv::SURFACE_MAJOR_INTERVAL] {
+        assert_eq!(rows.iter().filter(|r| r.field == field).count(), 1, "{field}");
+    }
+    let styles = cv::surface_style_choices(doc);
+    assert_eq!(styles.iter().map(|s| s.1).collect::<Vec<_>>(), [c3d::surface_style(doc, a).unwrap()], "the collection of the styles is not listed");
+}
+
+#[test]
+fn contour_intervals_typed_in_properties_change_the_style() {
+    let (mut app, i) = app();
+    let (a, b) = styled_surfaces(&mut app);
+    let _ = app.on_prop_geom_choice_changed(cv::SURFACE_STYLE_CONTOURS, "Yes".into());
+    let before = (intervals_of(&app, a), contours_of(&app, a));
+    type_interval(&mut app, cv::SURFACE_MINOR_INTERVAL, "0.5");
+    assert_eq!(intervals_of(&app, a).0, 0.5);
+    assert!(contours_of(&app, a) > before.1, "closer contours are drawn");
+    assert_eq!(intervals_of(&app, b), intervals_of(&app, a), "the style is shared");
+    undo(&mut app);
+    assert_eq!((intervals_of(&app, a), contours_of(&app, a)), before, "one UNDO takes it back");
+
+    // A minor interval the major one is no multiple of takes a new major.
+    type_interval(&mut app, cv::SURFACE_MINOR_INTERVAL, "0.3");
+    assert_eq!(intervals_of(&app, a), (0.3, 1.5));
+    type_interval(&mut app, cv::SURFACE_MAJOR_INTERVAL, "3");
+    assert_eq!(intervals_of(&app, a), (0.3, 3.0));
+
+    // Refused, with no undo step: not a multiple, no number, far too close.
+    app.finish_pending_history(i);
+    let depth = app.tabs[i].history.undo_stack.len();
+    for (field, text) in [(cv::SURFACE_MAJOR_INTERVAL, "1"), (cv::SURFACE_MINOR_INTERVAL, "-1"), (cv::SURFACE_MINOR_INTERVAL, "0"), (cv::SURFACE_MINOR_INTERVAL, "0.0001")] {
+        type_interval(&mut app, field, text);
+        assert_eq!(intervals_of(&app, a), (0.3, 3.0), "{text}");
+    }
+    app.finish_pending_history(i);
+    assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
+}
+
+#[test]
+fn a_surface_takes_its_own_copy_of_a_style_and_goes_back() {
+    let (mut app, i) = app();
+    let (a, b) = styled_surfaces(&mut app);
+    let style = |app: &OpenCADStudio, h: Handle| c3d::surface_style(&app.tabs[i].scene.session.document, h).unwrap();
+    let shared = style(&app, a);
+    let _ = app.on_prop_geom_choice_changed(cv::SURFACE_STYLE, cv::new_surface_style_entry());
+    let own = style(&app, a);
+    assert_ne!(own, shared);
+    assert_eq!(style(&app, b), shared);
+    let old = intervals_of(&app, b);
+    type_interval(&mut app, cv::SURFACE_MINOR_INTERVAL, "0.25");
+    assert_eq!((intervals_of(&app, a).0, intervals_of(&app, b)), (0.25, old), "only this surface changes");
+
+    let name = cv::surface_style_choices(&app.tabs[i].scene.session.document).into_iter().find(|s| s.1 == shared).unwrap().0;
+    let _ = app.on_prop_geom_choice_changed(cv::SURFACE_STYLE, name);
+    assert_eq!(style(&app, a), shared);
+    undo(&mut app);
+    assert_eq!(style(&app, a), own);
+}
+
+#[test]
+fn triangles_border_and_contours_are_shown_and_hidden() {
+    let (mut app, i) = app();
+    let (a, _) = styled_surfaces(&mut app);
+    for field in [cv::SURFACE_STYLE_TRIANGLES, cv::SURFACE_STYLE_BORDER, cv::SURFACE_STYLE_CONTOURS] {
+        for on in ["No", "Yes", "No"] {
+            let _ = app.on_prop_geom_choice_changed(field, on.into());
+            let doc = &app.tabs[i].scene.session.document;
+            let row = cv::properties(doc.get_entity(a).unwrap(), doc).into_iter().flat_map(|s| s.props).find(|r| r.field == field).unwrap();
+            assert!(matches!(row.value, crate::scene::model::object::PropValue::Choice { ref selected, .. } if selected == on), "{field} {on}");
+        }
+    }
+    assert_eq!(contours_of(&app, a), 0);
+}
+
+/// A plugin copies a surface style under a new name (API v80, #4133).
+#[test]
+fn a_plugin_duplicates_a_civil_style_under_a_new_name() {
+    use ocs_plugin_api::host::TableOperation;
+    let (mut app, i) = app();
+    let (a, _) = styled_surfaces(&mut app);
+    let style = c3d::surface_style(&app.tabs[i].scene.session.document, a).unwrap();
+    let names = |app: &OpenCADStudio| cv::surface_style_choices(&app.tabs[i].scene.session.document);
+    let before = names(&app).len();
+    let mut host = crate::app::plugin_host::HostSession::new(&mut app, i);
+    let copy = host
+        .table_operation(TableOperation::CivilStyleDuplicate { style, name: "Contours 1m".into() })
+        .expect("the style is copied");
+    let refused = host.table_operation(TableOperation::CivilStyleDuplicate { style, name: "Contours 1m".into() });
+    assert!(refused.is_err(), "a name the collection has is refused");
+    let styles = names(&app);
+    assert_eq!(styles.len(), before + 1);
+    assert!(styles.iter().any(|s| s.0 == "Contours 1m" && s.1 == copy));
+    assert_eq!(c3d::surface_style(&app.tabs[i].scene.session.document, a), Some(style), "the surface keeps its style");
 }

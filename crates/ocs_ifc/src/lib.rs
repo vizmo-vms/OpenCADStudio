@@ -1,16 +1,23 @@
 pub mod comparison;
+pub mod preview;
+pub mod semantics;
 #[cfg(test)]
 mod comparison_tests;
 mod prepared_loader;
+#[cfg(windows)]
+pub mod worker;
 mod shared_projection;
 pub mod source;
 
+pub mod layers;
+pub use bim_drawing_ifc::IfcLoadCancellation;
 use std::collections::BTreeMap;
 
 pub const CUT_LAYER: &str = "IFC-CUT";
 pub const PROJECTION_LAYER: &str = "IFC-PROJECTION";
 pub const TERRAIN_LAYER: &str = "IFC-TERRAIN";
-pub const LAYERS: [(&str, i16); 3] = [(CUT_LAYER, 35), (PROJECTION_LAYER, 13), (TERRAIN_LAYER, 13)];
+pub const LAYERS: [(&str, i16); 2] = [(CUT_LAYER, 35), (PROJECTION_LAYER, 13)];
+pub const LEGACY_LAYERS: [(&str, i16); 3] = [LAYERS[0], LAYERS[1], (TERRAIN_LAYER, 13)];
 
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub const TWO_WALLS_FIXTURE: &[u8] = include_bytes!(concat!(
@@ -36,9 +43,19 @@ pub struct PlanModel {
     pub project_global_id: Option<String>,
     pub revision: String,
     sources: BTreeMap<u32, IfcElement>,
+    object_layers: Vec<String>,
 }
 
 impl PlanModel {
+    /// Distinct CAD layers for all prepared objects, before storey and visibility filtering.
+    pub fn object_layers(&self) -> &[String] {
+        &self.object_layers
+    }
+
+    pub fn source_revision(&self) -> &str {
+        self.prepared.source_revision()
+    }
+
     pub fn geometry_quality(&self) -> &bim_drawing_ifc::IfcGeometryQuality {
         self.prepared.geometry_quality()
     }
@@ -64,7 +81,21 @@ pub fn load_model(bytes: &[u8]) -> Result<PlanModel, String> {
 }
 
 pub fn load_model_for_source(bytes: &[u8], source: &str) -> Result<PlanModel, String> {
-    prepared_loader::load(bytes, source)
+    prepared_loader::load(bytes, source, prepared_loader::Mode::Basic)
+}
+
+/// Prepare an IFC XREF with scoped diagnostics and optional source feature evidence.
+pub fn load_model_for_xref(bytes: &[u8], source: &str) -> Result<PlanModel, String> {
+    prepared_loader::load(bytes, source, prepared_loader::Mode::Continuity(None))
+}
+
+/// Prepare the same model for either import route, scoped to a live dialog.
+pub fn load_model_for_dialog(
+    bytes: &[u8],
+    source: &str,
+    cancel: &IfcLoadCancellation,
+) -> Result<PlanModel, String> {
+    prepared_loader::load(bytes, source, prepared_loader::Mode::Continuity(Some(cancel)))
 }
 
 pub fn source_basename(path: &str) -> &str {
@@ -137,44 +168,85 @@ fn materialize_plan(
     profile: bim_drawing::input::ProjectionProfile,
     retain_comparison: bool,
 ) -> Result<(CadPlan, Option<shared_projection::MaterializationEvidence>), String> {
-    use document::entities::Line;
-    use document::types::Vector3;
-    use document::xdata::{ExtendedDataRecord, XDataValue};
+    materialize_with_preview(model, file, cut_elevation, depth, profile, retain_comparison, None)
+}
 
+pub(crate) fn materialize_with_preview(
+    model: &PlanModel,
+    file: &str,
+    cut_elevation: f64,
+    depth: f64,
+    profile: bim_drawing::input::ProjectionProfile,
+    retain_comparison: bool,
+    preview: Option<std::sync::Arc<preview::Full>>,
+) -> Result<(CadPlan, Option<shared_projection::MaterializationEvidence>), String> {
     let high = (cut_elevation - model.anchor[2]) as f32;
     let low = (cut_elevation - model.anchor[2] - depth) as f32;
     if !high.is_finite() || !low.is_finite() || low >= high {
         return Err("The cut height and viewing depth fall outside the supported range.".into());
     }
-    let geometry = if retain_comparison {
+    let geometry = if let Some(full) = preview {
+        if profile != bim_drawing::input::ProjectionProfile::Current {
+            return Err("A preview cannot replace a historical projection.".into());
+        }
+        full.into_geometry(model, cut_elevation, depth)?
+    } else if retain_comparison {
         shared_projection::drawing_lines_for_comparison(model, cut_elevation, depth, profile)?
     } else {
         shared_projection::drawing_lines_with_profile(model, cut_elevation, depth, profile)?
     };
+    // Frozen keys and comparison snapshots retain their original presentation.
+    // New editable plans use the actual cut/projection role for every class.
+    let keep_site_layer =
+        retain_comparison || profile != bim_drawing::input::ProjectionProfile::Current;
+    let entities = materialize_lines(
+        geometry.lines, file, &model.revision, model.project_global_id.as_deref(),
+        &model.sources, keep_site_layer,
+    )?;
+    Ok((
+        CadPlan {
+            entities,
+            warnings: geometry.warnings,
+        },
+        geometry.evidence,
+    ))
+}
+
+// Keep restored and newly projected LINE metadata on exactly the same path.
+fn materialize_lines(
+    lines: Vec<PlanLine>,
+    file: &str,
+    revision: &str,
+    project: Option<&str>,
+    sources: &BTreeMap<u32, IfcElement>,
+    keep_site_layer: bool,
+) -> Result<Vec<document::EntityType>, String> {
+    use document::entities::Line;
+    use document::types::Vector3;
+    use document::xdata::{ExtendedDataRecord, XDataValue};
+
     let point = |p: [f64; 3]| Vector3::new(p[0], p[1], p[2]);
     let file = &file[..file.floor_char_boundary(250)];
-    let entities = geometry
-        .lines
+    let entities = lines
         .into_iter()
         .map(|segment| {
             let mut line = Line::from_points(point(segment.start), point(segment.end));
-            let mut terrain_only = true;
+            let mut terrain_only = keep_site_layer;
             let mut data = ExtendedDataRecord::new(source::APPLICATION);
             for value in [
                 "v1".to_owned(),
                 format!("file={file}"),
-                format!("sha256={}", model.revision),
+                format!("sha256={}", revision),
                 format!(
                     "project={}",
-                    model.project_global_id.as_deref().unwrap_or("")
+                    project.unwrap_or("")
                 ),
             ] {
                 data.add_value(XDataValue::String(value));
             }
             let mut bytes = file.len() + 256;
             for id in segment.sources {
-                let source = model
-                    .sources
+                let source = sources
                     .get(&id)
                     .ok_or("Unknown IFC source element.")?;
                 terrain_only &= source.ifc_type == "IFCSITE";
@@ -202,13 +274,7 @@ fn materialize_plan(
             Ok(document::EntityType::Line(line))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok((
-        CadPlan {
-            entities,
-            warnings: geometry.warnings,
-        },
-        geometry.evidence,
-    ))
+    Ok(entities)
 }
 
 #[cfg(test)]

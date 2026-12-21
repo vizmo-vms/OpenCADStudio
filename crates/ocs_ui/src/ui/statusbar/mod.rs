@@ -62,6 +62,9 @@ pub struct StatusMenuData<'a> {
     pub selection_types: Arc<Vec<String>>,
     pub selection_filter: &'a rustc_hash::FxHashSet<String>,
     pub tooltip_hidden: bool,
+    /// The workspace menu: the current workspace, every one offered, and
+    /// whether the button names the current one (#4930).
+    pub workspace: crate::ui::popup::workspace_popup::WorkspaceMenu,
 }
 
 /// Drawing/layout inputs used to build the status bar's layout and scale controls.
@@ -167,10 +170,15 @@ pub struct StatusBarModes {
     pub quick_properties: bool,
     pub selection_filter_active: bool,
     pub selection_cycling: bool,
+    /// Press and drag selects with a lasso (PICKAUTO bit 4).
+    pub lasso: bool,
     /// The visual style of the view the viewport controls bar would show,
     /// and the named style it is drawn as, if any (Realistic, ...).
     pub render_mode: document::entities::ViewportRenderMode,
     pub render_style_name: Option<String>,
+    /// The standard view the current view looks from ("Top", "Custom", …);
+    /// `None` on a layout with no viewport entered.
+    pub view_direction: Option<&'static str>,
 }
 
 /// Cursor coordinate readout inputs.
@@ -280,8 +288,10 @@ impl StatusBar {
             quick_properties,
             selection_filter_active,
             selection_cycling,
+            lasso,
             render_mode,
             render_style_name,
+            view_direction,
         } = modes;
         let StatusBarReadout {
             cursor_world,
@@ -300,6 +310,7 @@ impl StatusBar {
             selection_types,
             selection_filter,
             tooltip_hidden,
+            workspace,
         } = menu_data;
 
         // Leftmost hamburger: opens a dropdown listing Model + every layout, so
@@ -445,7 +456,11 @@ impl StatusBar {
         // Work running off the UI thread: sits next to the plugin pill, has
         // no Cancel of its own.
         if let Some(jobs) = jobs_busy {
-            pills.push(tip(busy_pill(jobs.pill_text()), jobs.tip_text().into()));
+            let pill = match jobs.percent {
+                Some(percent) => busy_progress_pill(jobs.pill_text(), percent),
+                None => busy_pill(jobs.pill_text()),
+            };
+            pills.push(tip(pill, jobs.tip_text().into()));
         }
         for line in plugin_status {
             pills.push(status_pill(crate::ui::text_util::elide(line, BUSY_LINE_CHARS)));
@@ -757,10 +772,31 @@ impl StatusBar {
                 DraftingSettingsTab::SelectionCycling,
             ));
         }
+        if vis(StatusPill::Lasso) {
+            pills.push(tip(
+                toggle_pill(
+                    crate::ui::icons::ST_LASSO,
+                    lasso,
+                    Message::StatusBar(StatusBarMsg::ToggleLasso),
+                ),
+                format!("{}\nPICKAUTO", t!("Allow Press and Drag for Lasso")).into(),
+            ));
+        }
         if vis(StatusPill::Vp) && !vp_label.is_empty() {
             pills.push(tip(
                 status_pill(vp_label),
                 t!("Viewport count in active layout"),
+            ));
+        }
+        if let (true, Some(current)) = (vis(StatusPill::ViewDirection), view_direction) {
+            pills.push(status_menu::menu_bar(
+                menu_tip(
+                    popup_pill(t!(current).into_owned()),
+                    format!("{}\n{} -VIEW", t!("View Direction"), t!("Command:")).into(),
+                    tooltip_hidden,
+                ),
+                crate::ui::popup::view_direction_popup::menu_entries(current),
+                160.0,
             ));
         }
         if vis(StatusPill::VisualStyle) {
@@ -777,6 +813,18 @@ impl StatusBar {
                 180.0,
             ));
         }
+        if vis(StatusPill::Workspace) {
+            let label = format!("{}\n{}", t!("Workspace Switching"), t!(workspace.current.as_str()));
+            pills.push(status_menu::menu_bar(
+                menu_tip(
+                    crate::ui::popup::workspace_popup::pill(&workspace),
+                    label.into(),
+                    tooltip_hidden,
+                ),
+                crate::ui::popup::workspace_popup::menu_entries(&workspace),
+                220.0,
+            ));
+        }
         if vis(StatusPill::CleanScreen) {
             pills.push(tip(
                 toggle_pill(
@@ -787,8 +835,11 @@ impl StatusBar {
                 t!("Clean Screen\nHide ribbon and panels"),
             ));
         }
-        // Customization handle: opens the pill show/hide menu.
-        pills.push(status_menu::menu_bar(
+        // Customization handle: opens the pill show/hide menu. It sits
+        // beside the pills, not among them: a pill shown or hidden from this
+        // menu shifted its place in the list, which handed the open menu's
+        // state to another widget and closed it after every click (#5089).
+        let customize = status_menu::menu_bar(
             menu_tip(
                 customize_btn(),
                 t!("Customization\nShow or hide status-bar items"),
@@ -796,13 +847,16 @@ impl StatusBar {
             ),
             statusbar_menu::customization_entries(config),
             200.0,
-        ));
-        let right_status = iced::widget::Row::with_children(pills)
+        );
+        let pills = iced::widget::Row::with_children(pills)
             .spacing(2.0)
             .align_y(iced::Center)
             .wrap()
             .vertical_spacing(0.0)
             .align_x(iced::alignment::Horizontal::Right);
+        let right_status = iced::widget::row![pills, customize]
+            .spacing(2.0)
+            .align_y(iced::Center);
 
         // Left area: hamburger menu + Model/layout tabs in a flex-wrap flow, so
         // they spill onto lower rows when narrow (no scroll arrows). The pills
@@ -1435,6 +1489,63 @@ fn busy_pill(label: impl Into<String>) -> Element<'static, Message> {
             }
         })
         .padding([4, 8])
+        .into()
+}
+
+/// Width of the bar under a busy pill's label.
+const BUSY_BAR_WIDTH: f32 = 120.0;
+/// Thickness of that bar.
+const BUSY_BAR_HEIGHT: f32 = 3.0;
+
+/// [`busy_pill`] with a bar under its label: how far the lone running job has
+/// got, readable at a glance without the figure.
+fn busy_progress_pill(label: impl Into<String>, percent: u8) -> Element<'static, Message> {
+    use iced::widget::{column, stack, Space};
+    let fill = BUSY_BAR_WIDTH * f32::from(percent.min(100)) / 100.0;
+    let track = container(
+        Space::new()
+            .width(Length::Fixed(BUSY_BAR_WIDTH))
+            .height(Length::Fixed(BUSY_BAR_HEIGHT)),
+    )
+    .style(|theme: &Theme| container::Style {
+        background: Some(Background::Color(theme.palette().background.strong.color)),
+        border: Border {
+            radius: 1.5.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let done = container(
+        Space::new()
+            .width(Length::Fixed(fill))
+            .height(Length::Fixed(BUSY_BAR_HEIGHT)),
+    )
+    .style(|theme: &Theme| container::Style {
+        background: Some(Background::Color(theme.palette().primary.base.color)),
+        border: Border {
+            radius: 1.5.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let bar = stack![track, done]
+        .width(Length::Fixed(BUSY_BAR_WIDTH))
+        .height(Length::Fixed(BUSY_BAR_HEIGHT));
+    container(column![text(label.into()).size(12), bar].spacing(2))
+        .style(|theme: &Theme| {
+            let palette = theme.palette();
+            container::Style {
+                background: Some(Background::Color(palette.primary.weak.color)),
+                text_color: Some(palette.primary.weak.text),
+                border: Border {
+                    color: palette.primary.base.color,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .padding([2, 8])
         .into()
 }
 

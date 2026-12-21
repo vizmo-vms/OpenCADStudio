@@ -39,7 +39,7 @@ impl OpenCADStudio {
             view_rot,
             eye,
             bounds,
-            self.tabs[i].scene.session.document.header.lineweight_display,
+            self.tabs[i].scene.lineweights_shown(),
             crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
             &self.tabs[i].scene.draw_depth_map(),
         )
@@ -161,6 +161,19 @@ impl OpenCADStudio {
             self.refresh_properties();
             return Some(self.dispatch_command(command));
         }
+        // A review note opens its own dialog, whatever the attribute
+        // double-click option says: its attributes are its conversation.
+        if self.tabs[i].active_block_edit.is_none() && self.review_note_insert(i, handle).is_some()
+        {
+            self.tabs[i].scene.session.deselect_all();
+            self.tabs[i].scene.select_entity(handle, true);
+            self.tabs[i].selected_handle = Some(handle);
+            self.refresh_properties();
+            self.open_review_note(crate::ui::window::review_note::ReviewNoteTarget::Existing(
+                handle,
+            ));
+            return Some(Task::none());
+        }
         // Double-clicking a block with attributes opens the
         // attribute editor (edit its values). For blocks without
         // attributes, Options > Drawing chooses BEDIT (default)
@@ -253,6 +266,7 @@ impl OpenCADStudio {
             self.snap_ui.snap_dwell = Some(crate::app::SnapDwell {
                 last_move_at: Instant::now(),
                 last_preview_snap_at: Instant::now(),
+                preview_snap_interval: crate::app::SnapDwell::sample_interval(std::time::Duration::ZERO),
                 point,
                 tab: i,
                 preview_dirty: false,

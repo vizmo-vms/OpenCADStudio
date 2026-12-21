@@ -287,6 +287,347 @@ impl OpenCADStudio {
         error
     }
 
+    /// The IFC elements each IFC reference draws (#4839): per element its
+    /// GlobalId, IFC type, the number of plan lines it gives and their box
+    /// in drawing coordinates, for every placement of the reference.
+    /// `reference` (a block name) and `types` (IFC type names) narrow it.
+    pub(crate) fn control_ifc_elements(&mut self, req: &Value) -> Value {
+        let document = &self.tabs[self.active_tab].scene.session.document;
+        let wanted = req["reference"].as_str();
+        let types: Option<Vec<String>> = req["types"]
+            .as_array()
+            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_ascii_uppercase).collect());
+        let views = crate::io::xref::ifc_slice::views(document);
+        let mut references = Vec::new();
+        for block in document.block_records.iter() {
+            if !(block.flags.is_xref || block.flags.is_xref_overlay)
+                || !crate::io::xref::ifc_slice::is_ifc(Path::new(&block.xref_path))
+                || wanted.is_some_and(|name| !name.eq_ignore_ascii_case(&block.name))
+            {
+                continue;
+            }
+            // GlobalId → (type, step id, line count, box in block coordinates).
+            let mut elements: std::collections::BTreeMap<String, (String, u32, usize, [f64; 6])> =
+                Default::default();
+            for entity in document.entities() {
+                let common = entity.common();
+                if common.owner_handle != block.handle {
+                    continue;
+                }
+                let Some(source) = crate::ifc_plan::source::read(common) else {
+                    continue;
+                };
+                let points: Vec<[f64; 3]> = match entity {
+                    document::EntityType::Line(line) => vec![
+                        [line.start.x, line.start.y, line.start.z],
+                        [line.end.x, line.end.y, line.end.z],
+                    ],
+                    _ => Vec::new(),
+                };
+                for element in source.elements {
+                    if types.as_ref().is_some_and(|types| {
+                        !types.iter().any(|t| t.eq_ignore_ascii_case(element.ifc_type))
+                    }) {
+                        continue;
+                    }
+                    let entry = elements.entry(element.global_id.to_string()).or_insert((
+                        element.ifc_type.to_string(),
+                        element.step_id,
+                        0,
+                        [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN],
+                    ));
+                    entry.2 += 1;
+                    for p in &points {
+                        for axis in 0..3 {
+                            entry.3[axis] = entry.3[axis].min(p[axis]);
+                            entry.3[axis + 3] = entry.3[axis + 3].max(p[axis]);
+                        }
+                    }
+                }
+            }
+            let placements: Vec<&document::entities::Insert> = document
+                .entities()
+                .filter_map(|entity| match entity {
+                    document::EntityType::Insert(insert)
+                        if insert.block_name.eq_ignore_ascii_case(&block.name) =>
+                    {
+                        Some(insert)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let elements: Vec<Value> = elements
+                .into_iter()
+                .map(|(global_id, (ifc_type, step_id, lines, b))| {
+                    let boxes: Vec<Value> = placements
+                        .iter()
+                        .filter(|_| b[0] <= b[3])
+                        .map(|insert| {
+                            let transform = crate::entities::block_ref::insert_transform(document, insert);
+                            let mut lo = [f64::MAX; 3];
+                            let mut hi = [f64::MIN; 3];
+                            for corner in 0..8 {
+                                let p = transform.apply(document::types::Vector3::new(
+                                    b[if corner & 1 == 0 { 0 } else { 3 }],
+                                    b[if corner & 2 == 0 { 1 } else { 4 }],
+                                    b[if corner & 4 == 0 { 2 } else { 5 }],
+                                ));
+                                for (axis, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+                                    lo[axis] = lo[axis].min(v);
+                                    hi[axis] = hi[axis].max(v);
+                                }
+                            }
+                            json!({"insert": format!("{:X}", insert.common.handle.value()), "min": lo, "max": hi})
+                        })
+                        .collect();
+                    json!({"global_id": global_id, "type": ifc_type, "step_id": step_id, "lines": lines, "bounds": boxes})
+                })
+                .collect();
+            let view = views.get(&block.handle);
+            references.push(json!({
+                "reference": block.name,
+                "path": block.xref_path,
+                "storey": view.map(|v| v.storey()),
+                "cut_height": view.map(|v| v.cut()),
+                "projection_depth": view.map(|v| v.depth()),
+                "count": elements.len(),
+                "elements": elements,
+            }));
+        }
+        json!({"ok": true, "references": references})
+    }
+
+    /// The IFC facts behind each IFC reference (#4839): its storeys, the
+    /// spaces with their numbers and floor areas, and the elements with the
+    /// property set values asked for, their openings with the doors and
+    /// windows that fill them, and the authored space boundaries. The index
+    /// is read once per source file and kept across storey and view changes;
+    /// `source_revision` names the file contents it was read from.
+    ///
+    /// `reference` (a block name), `storey` (a name or GlobalId; default
+    /// every storey), `types` (IFC type names) and `include` (any of
+    /// `spaces`, `elements`, `boundaries`, `openings`; default all) narrow
+    /// it. `properties` is a list of `{"set","name"}`; `room_number` is one
+    /// such pair read as the spaces' number (the space Name otherwise).
+    pub(crate) fn control_ifc_semantics(&mut self, req: &Value) -> Value {
+        use crate::ifc_plan::semantics::{self as ifc, StoreyScope};
+        use std::collections::{BTreeSet, HashMap};
+
+        fn pair(value: &Value) -> Option<(String, String)> {
+            Some((value["set"].as_str()?.to_owned(), value["name"].as_str()?.to_owned()))
+        }
+        let i = self.active_tab;
+        let document = &self.tabs[i].scene.session.document;
+        let base_dir = self.tabs[i]
+            .current_path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        let wanted = req["reference"].as_str();
+        let storey = req["storey"].as_str();
+        let types: Option<Vec<&str>> = req["types"].as_array().map(|list| list.iter().filter_map(Value::as_str).collect());
+        let include = |part: &str| {
+            req["include"]
+                .as_array()
+                .is_none_or(|list| list.iter().any(|v| v.as_str() == Some(part)))
+        };
+        let room_number = req.get("room_number").and_then(pair);
+        let mut properties: BTreeSet<(String, String)> = req["properties"]
+            .as_array()
+            .map(|list| list.iter().filter_map(pair).collect())
+            .unwrap_or_default();
+        properties.extend(room_number.clone());
+
+        let mut references = Vec::new();
+        for block in document.block_records.iter() {
+            if !(block.flags.is_xref || block.flags.is_xref_overlay)
+                || !crate::io::xref::ifc_slice::is_ifc(Path::new(&block.xref_path))
+                || wanted.is_some_and(|name| !name.eq_ignore_ascii_case(&block.name))
+            {
+                continue;
+            }
+            let index = crate::io::xref::resolve_path(&block.xref_path, base_dir)
+                .ok_or_else(|| format!("{}: file not found", block.xref_path))
+                .and_then(|path| ifc::index(&path, &properties));
+            let index = match index {
+                Ok(index) => index,
+                Err(error) => {
+                    references.push(json!({"reference": block.name, "path": block.xref_path, "error": error}));
+                    continue;
+                }
+            };
+            // Step id → (GlobalId, IFC type) for the records links point at.
+            let mut names: HashMap<u32, (Option<&str>, &str)> = HashMap::new();
+            for space in index.spaces(StoreyScope::All).unwrap_or_default() {
+                names.insert(space.identity.key.step_id(), (space.identity.unique_global_id(), "IFCSPACE"));
+            }
+            let elements = index.elements(StoreyScope::All).unwrap_or_default();
+            for element in &elements {
+                names.insert(
+                    element.identity.key.step_id(),
+                    (element.identity.unique_global_id(), element.ifc_type.as_str()),
+                );
+            }
+            let link = |key: &ifc::RecordKey| {
+                let (global_id, ifc_type) = names.get(&key.step_id()).copied().unwrap_or((None, ""));
+                json!({"step_id": key.step_id(), "global_id": global_id, "type": (!ifc_type.is_empty()).then_some(ifc_type)})
+            };
+            let storey_of = |membership: &ifc::Membership| match membership {
+                ifc::Membership::Storey(key) => index
+                    .storeys()
+                    .iter()
+                    .find(|s| &s.identity.key == key)
+                    .map(|s| json!(s.name.as_deref().or(s.identity.unique_global_id()))),
+                _ => None,
+            };
+            let scope = match storey {
+                None => StoreyScope::All,
+                Some(wanted) => match index.storeys().iter().find(|s| {
+                    s.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+                        || s.identity.raw_global_id.as_deref() == Some(wanted)
+                }) {
+                    Some(found) => StoreyScope::One(found.identity.key.clone()),
+                    None => {
+                        references.push(json!({"reference": block.name, "path": block.xref_path, "error": format!("No storey named '{wanted}'")}));
+                        continue;
+                    }
+                },
+            };
+            let boundary_json = |b: &ifc::BoundaryRecord| {
+                json!({
+                    "space": link(&b.space),
+                    "external_space": b.external_space,
+                    "element": b.element.as_ref().map(link),
+                    "physical": format!("{:?}", b.physical).to_lowercase(),
+                    "side": format!("{:?}", b.side).to_lowercase(),
+                    "level": format!("{:?}", b.level).to_lowercase(),
+                    "connection_geometry_step_id": b.connection_geometry.as_ref().map(ifc::RecordKey::step_id),
+                })
+            };
+            let area = |value: &ifc::Resolution<ifc::AreaValue>| {
+                value.value().map(|a| json!({"m2": a.square_metres, "raw": a.raw, "unit": a.unit.as_ref().map(|u| &u.symbol)}))
+            };
+            let property_json = |key: &ifc::RecordKey| {
+                let mut sets = serde_json::Map::new();
+                for (set, name) in &properties {
+                    let Ok(found) = index.property(key, set, name) else {
+                        continue;
+                    };
+                    let Some(value) = found.value() else {
+                        continue;
+                    };
+                    let raw = match &value.raw {
+                        ifc::Scalar::Text(s) => json!(s),
+                        ifc::Scalar::Integer(n) => json!(n),
+                        ifc::Scalar::Real(x) => json!(x),
+                        ifc::Scalar::Boolean(b) => json!(b),
+                        _ => Value::Null,
+                    };
+                    let entry = sets.entry(set.clone()).or_insert_with(|| json!({}));
+                    entry[name.as_str()] = match &value.unit {
+                        Some(unit) => json!({"value": raw, "unit": unit.symbol}),
+                        None => raw,
+                    };
+                }
+                Value::Object(sets)
+            };
+
+            let mut out = json!({
+                "reference": block.name,
+                "path": block.xref_path,
+                "source_revision": index.source_revision(),
+                "storeys": index.storeys().iter().map(|s| json!({
+                    "name": s.name,
+                    "global_id": s.identity.unique_global_id(),
+                    "step_id": s.identity.key.step_id(),
+                })).collect::<Vec<_>>(),
+                "diagnostics": index.diagnostics().len(),
+            });
+            if include("spaces") {
+                let mapping = ifc::RoomMapping {
+                    number: match &room_number {
+                        Some((set, name)) => ifc::NumberMapping::Property { set: set.clone(), name: name.clone() },
+                        None => ifc::NumberMapping::Name,
+                    },
+                    ..Default::default()
+                };
+                let spaces: Vec<Value> = index
+                    .spaces(scope.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|space| {
+                        let key = &space.identity.key;
+                        let values = index.room_values(key, &mapping).ok();
+                        let mut row = json!({
+                            "global_id": space.identity.unique_global_id(),
+                            "step_id": key.step_id(),
+                            "name": space.name,
+                            "long_name": space.long_name,
+                            "number": values.as_ref().and_then(|v| v.number.clone()),
+                            "net_area": values.as_ref().and_then(|v| area(&v.net)),
+                            "gross_area": values.as_ref().and_then(|v| area(&v.gross)),
+                            "storey": storey_of(&space.membership),
+                            "properties": property_json(key),
+                        });
+                        if include("boundaries") {
+                            row["boundaries"] = match index.boundaries(key) {
+                                Ok(rows) => rows.iter().map(boundary_json).collect(),
+                                Err(error) => json!(format!("{error:?}").to_lowercase()),
+                            };
+                        }
+                        row
+                    })
+                    .collect();
+                out["spaces"] = json!(spaces);
+            }
+            if include("elements") || include("openings") {
+                let rows: Vec<Value> = index
+                    .elements(scope.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| types.as_ref().is_none_or(|t| t.iter().any(|t| t.eq_ignore_ascii_case(&e.ifc_type))))
+                    .map(|element| {
+                        let key = &element.identity.key;
+                        let mut row = json!({
+                            "global_id": element.identity.unique_global_id(),
+                            "step_id": key.step_id(),
+                            "type": element.ifc_type,
+                            "name": element.name,
+                            "storey": storey_of(&element.membership),
+                            "properties": property_json(key),
+                        });
+                        if include("openings") {
+                            row["openings"] = match index.openings(key) {
+                                Ok(rows) => rows
+                                    .iter()
+                                    .map(|o| json!({
+                                        "opening": link(&o.opening),
+                                        "ambiguous_host": o.ambiguous_host,
+                                        "fillings": o.fillings.iter().map(|f| {
+                                            let mut filling = link(&f.element);
+                                            filling["type"] = json!(f.ifc_type);
+                                            filling
+                                        }).collect::<Vec<_>>(),
+                                    }))
+                                    .collect(),
+                                Err(error) => json!(format!("{error:?}").to_lowercase()),
+                            };
+                        }
+                        if include("boundaries") {
+                            if let Ok(rows) = index.boundaries_for_element(key) {
+                                row["boundaries"] = rows.iter().map(boundary_json).collect();
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                out["elements"] = json!(rows);
+            }
+            references.push(out);
+        }
+        json!({"ok": true, "references": references})
+    }
+
     /// Fresh unified reference read. The scan refreshes the legacy state report
     /// but never opens document history or marks the drawing dirty.
     pub(crate) fn control_xrefs(&mut self, req: &Value) -> Value {
@@ -303,7 +644,7 @@ impl OpenCADStudio {
         json!({"ok":true, "count":xrefs.len(), "xrefs":xrefs})
     }
 
-    /// Bind explicitly selected DWG bytes to one source in the active native tab.
+    /// Bind explicitly selected source bytes to one source in the active native tab.
     pub(super) fn control_xref_source_register(
         &mut self,
         req: &Value,

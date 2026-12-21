@@ -1376,6 +1376,9 @@ impl crate::command::PointStepDetails for StretchCommand {
     fn wants_raw_point(&self) -> bool {
         matches!(&self.step, Step::Mode(mode) if mode.is_path())
     }
+    fn picks_base_point(&self) -> bool {
+        matches!(self.step, Step::Base)
+    }
 }
 
 impl crate::command::ModifierKeys for StretchCommand {
@@ -2009,7 +2012,7 @@ mod shift_stretch_tests {
                 [0.0, 0.0, 0.0],
             ]
         );
-        assert_eq!(wires[0].pattern_length, 0.0, "WP preview is solid");
+        assert_eq!(wires[0].pattern_length(), 0.0, "WP preview is solid");
 
         let mut fence = StretchCommand::new(vec![], vec![]);
         assert!(matches!(
@@ -2030,7 +2033,7 @@ mod shift_stretch_tests {
             wires[0].points,
             vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 5.0, 0.0]]
         );
-        assert!(wires[0].pattern_length > 0.0, "Fence preview is dashed");
+        assert!(wires[0].pattern_length() > 0.0, "Fence preview is dashed");
 
         // Polygon point count is bounded to MAX_STRETCH_POLYGON_POINTS: an
         // over-long path is rejected rather than silently truncated.

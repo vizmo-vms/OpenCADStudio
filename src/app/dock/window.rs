@@ -34,6 +34,17 @@ use iced::{Point, Size, Task, Vector};
 /// moves the window, so a click (or the first of a double-click) never does.
 const WINDOW_DRAG_THRESHOLD: f32 = 5.0;
 
+/// MIME type used for Wayland drag-and-drop of detached dock pallets.
+pub(crate) const PANEL_DRAG_MIME: &str = "application/x-opencadstudio-panel";
+
+pub(crate) fn encode_panel_drag(panel: PanelId) -> Vec<u8> {
+    serde_json::to_vec(&panel).unwrap_or_default()
+}
+
+fn decode_panel_drag(data: &[u8]) -> Option<PanelId> {
+    serde_json::from_slice(data).ok()
+}
+
 /// Whether a pallet window's drag hands the move to the system once it
 /// starts: Windows, whose move loop snaps windows to the screen's edges and
 /// shows Snap Layouts, and reports every move (and the release) to the app,
@@ -214,7 +225,7 @@ impl OpenCADStudio {
         let os = self.windows.os_windows.iter().find(|w| w.id == window).copied()?;
         match os.content {
             Detached::Panel(panel) => Some((panel, os)),
-            Detached::Tool(_) => None,
+            Detached::Tool(_) | Detached::Document(_) => None,
         }
     }
 
@@ -239,8 +250,13 @@ impl OpenCADStudio {
         self.dock_ui.dock_drag_last = None;
         self.dock_ui.dock_edge_menu = None;
         self.dock_ui.dock_float_menu = None;
+        self.dock_ui.wayland_drag_origin = None;
         if system {
-            return Task::none();
+            return if self.windows.wayland_toplevel_drag {
+                workspace_origin().map(|at| Message::Dock(DockMsg::WorkspaceOrigin(at)))
+            } else {
+                Task::none()
+            };
         }
         let mut asks = vec![
             iced::window::position(window)
@@ -281,10 +297,55 @@ impl OpenCADStudio {
             return Task::none();
         };
         // The window manager moves it: hand the press over on its first
-        // motion, so a double-click without moving still reads as one.
+        // motion, so a double-click without moving still reads as one. On
+        // Wayland with `xdg-toplevel-drag-v1`, wait for the drag threshold
+        // and start a platform drag session so the pallet can dock back.
         if system {
-            self.dock_ui.dock_drag = None;
-            return iced::window::drag(window);
+            if !self.windows.wayland_toplevel_drag {
+                self.dock_ui.dock_drag = None;
+                return iced::window::drag(window);
+            }
+            let origin = match self.dock_ui.wayland_drag_origin {
+                Some((w, pt)) if w == window => pt,
+                _ => {
+                    self.dock_ui.wayland_drag_origin = Some((window, local));
+                    return Task::none();
+                }
+            };
+            if (local.x - origin.x).hypot(local.y - origin.y) < WINDOW_DRAG_THRESHOLD {
+                return Task::none();
+            }
+            self.dock_ui.wayland_drag_origin = None;
+            let Some((panel, _)) = self.pallet_window(window) else {
+                self.dock_ui.dock_drag = None;
+                return Task::none();
+            };
+            let grab = Vector::new(origin.x.max(0.0), origin.y.max(0.0));
+            if let Some(DockDrag::Move {
+                grab: drag_grab,
+                source:
+                    DragSource::OwnWindow {
+                        grab: own_grab,
+                        os_moved,
+                        ..
+                    },
+                ..
+            }) = self.dock_ui.dock_drag.as_mut()
+            {
+                *drag_grab = grab;
+                *own_grab = Some(grab);
+                *os_moved = true;
+            }
+            return iced::window::start_drag(
+                window,
+                iced::window::Drag {
+                    mime: PANEL_DRAG_MIME.to_string(),
+                    data: encode_panel_drag(panel),
+                    icon: None,
+                    toplevel: Some((window, grab)),
+                },
+            )
+            .map(|outcome| Message::Window(crate::ui::messages::WindowMsg::DragFinished(outcome)));
         }
         let u = unit(os.scale, SCREEN_IN_POINTS);
         let at = placement_on_screen(
@@ -434,6 +495,18 @@ impl OpenCADStudio {
             crate::ui::icons::scale_factor(),
             SCREEN_IN_POINTS,
         );
+        self.dock_main_local_target(panel, main, grab, bar)
+    }
+
+    /// Where pallet `panel`, held at `grab` in its window, lands with the
+    /// pointer at `main` (logical coordinates in the main window).
+    pub(crate) fn dock_main_local_target(
+        &mut self,
+        panel: PanelId,
+        main: Point,
+        grab: Vector,
+        bar: crate::app::config::DockSide,
+    ) -> Option<DropTarget> {
         let (ww, wh) = self.win_size;
         if !(main.x >= 0.0 && main.y >= 0.0 && main.x < ww && main.y < wh) {
             self.dock_ui.dock_drag_last = None;
@@ -442,6 +515,18 @@ impl OpenCADStudio {
         let origin = self.dock_ui.dock_workspace_origin?;
         let p = Point::new(main.x - origin.x, main.y - origin.y);
         let (sw, sh) = self.dock_workspace_size();
+        let vp_h = self.tabs[self.main_window_tab_index()]
+            .scene
+            .selection
+            .borrow()
+            .view
+            .vp_size
+            .1;
+        let sh = if vp_h > 1.0 {
+            sh
+        } else {
+            (wh - origin.y).max(sh)
+        };
         if !(p.x >= 0.0 && p.y >= 0.0 && p.x < sw && p.y < sh) {
             self.dock_ui.dock_drag_last = None;
             return None;
@@ -482,6 +567,7 @@ impl OpenCADStudio {
         }
         self.dock_ui.dock_drag = None;
         self.dock_ui.dock_drag_last = None;
+        self.dock_ui.wayland_drag_origin = None;
         let undo = self.dock_ui.dock_tear_undo.take();
         let Some((_, os)) = self.pallet_window(window) else {
             return Task::none();
@@ -799,8 +885,8 @@ impl OpenCADStudio {
                 source: DragSource::Workspace,
                 ..
             })
-        ) && self.windows.main_window_at.is_some()
-            && crate::app::tool_windows::can_drag_dock()
+        ) && ((self.windows.main_window_at.is_some() && crate::app::tool_windows::can_drag_dock())
+            || self.windows.wayland_toplevel_drag)
     }
 
     /// The main window's raw pointer at `p` (its logical space) while a
@@ -810,6 +896,9 @@ impl OpenCADStudio {
     /// as that window's (the main window keeps feeding the pointer). After a
     /// tear-out, it moves that window.
     fn dock_main_pointer(&mut self, p: Point) -> Task<Message> {
+        if self.windows.wayland_toplevel_drag && !crate::app::tool_windows::can_drag_dock() {
+            return self.dock_main_pointer_wayland(p);
+        }
         let Some(main_at) = self.windows.main_window_at else {
             return Task::none();
         };
@@ -900,6 +989,259 @@ impl OpenCADStudio {
             opened,
             workspace_origin().map(|at| Message::Dock(DockMsg::WorkspaceOrigin(at))),
         ])
+    }
+
+    /// Wayland (`xdg-toplevel-drag-v1`): tear a single dragged pallet out of
+    /// the main window once the pointer leaves by `TEAR_OUT_MARGIN`, open its
+    /// own window, and attach its toplevel to a platform drag session.
+    fn dock_main_pointer_wayland(&mut self, p: Point) -> Task<Message> {
+        if !self.dock_drag_out_possible() {
+            return Task::none();
+        }
+        let Some(main_window) = self.windows.main_window else {
+            return Task::none();
+        };
+        let (ww, wh) = self.win_size;
+        let m = TEAR_OUT_MARGIN;
+        if !(p.x < -m || p.y < -m || p.x > ww + m || p.y > wh + m) {
+            return Task::none();
+        }
+        let Some(DockDrag::Move {
+            panel,
+            target: Some(_),
+            grab,
+            bar,
+            ..
+        }) = self.dock_ui.dock_drag
+        else {
+            return Task::none();
+        };
+        let undo = Box::new(self.dock_ui.dock.clone());
+        let _ = self.detach_panel(panel);
+        if let Some(placement) = self.dock_ui.dock.detached.get_mut(&panel) {
+            placement.x = f32::NAN;
+            placement.y = f32::NAN;
+        }
+        let opened = self.reconcile_os_windows();
+        let Some(window) = self
+            .windows
+            .os_windows
+            .iter()
+            .find(|w| w.content == Detached::Panel(panel))
+            .map(|w| w.id)
+        else {
+            self.dock_ui.dock = *undo;
+            return opened;
+        };
+        let grab_offset = Vector::new(
+            grab.x.clamp(0.0, crate::ui::dock::DOCK_FLOAT_BAR_W),
+            grab.y.max(0.0),
+        );
+        self.dock_ui.dock_tear_undo = Some(undo);
+        self.dock_ui.dock_drag = Some(DockDrag::Move {
+            panel,
+            group: None,
+            origin: None,
+            target: None,
+            grab: grab_offset,
+            bar,
+            source: DragSource::OwnWindow {
+                window,
+                start: Point::new(f32::NAN, f32::NAN),
+                start_scale: crate::ui::icons::scale_factor(),
+                grab: Some(grab_offset),
+                system: true,
+                torn_out: true,
+                os_moved: true,
+            },
+        });
+        self.dock_ui.dock_drag_last = None;
+        self.dock_ui.dock_drag_window = None;
+        self.dock_ui.dock_fold_on_release = None;
+        self.dock_ui.dock_title_hover = None;
+        self.dock_ui.dock_icon_hover = None;
+        self.dock_ui.dock_grip_hover = None;
+        self.dock_ui.dock_grip_lit = None;
+        let drag_task = opened.chain(
+            iced::window::start_drag(
+                main_window,
+                iced::window::Drag {
+                    mime: PANEL_DRAG_MIME.to_string(),
+                    data: encode_panel_drag(panel),
+                    icon: None,
+                    toplevel: Some((window, grab_offset)),
+                },
+            )
+            .map(|outcome| Message::Window(crate::ui::messages::WindowMsg::DragFinished(outcome))),
+        );
+        Task::batch([
+            drag_task,
+            workspace_origin().map(|at| Message::Dock(DockMsg::WorkspaceOrigin(at))),
+        ])
+    }
+
+    /// Wayland DnD entered `window`: update the tab-bar or dock preview if
+    /// this is a detached drawing tab or pallet drag over the main window.
+    pub(crate) fn on_window_drag_entered(
+        &mut self,
+        window: iced::window::Id,
+        mime_types: &[String],
+        position: Point,
+    ) -> Task<Message> {
+        if Some(window) != self.windows.main_window {
+            return Task::none();
+        }
+        if mime_types
+            .iter()
+            .any(|m| m == crate::app::tool_windows::TAB_DRAG_MIME)
+        {
+            self.windows.tab_bar_drop_hover = self.tab_bar_drop_slot_at(position);
+            return Task::none();
+        }
+        if !mime_types.iter().any(|m| m == PANEL_DRAG_MIME) {
+            return Task::none();
+        }
+        self.update_wayland_pallet_preview(position);
+        if self.dock_ui.dock_workspace_origin.is_none() {
+            workspace_origin().map(|at| Message::Dock(DockMsg::WorkspaceOrigin(at)))
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Wayland DnD moved inside `window`: update the tab-bar or dock preview.
+    pub(crate) fn on_window_drag_moved(&mut self, window: iced::window::Id, position: Point) {
+        if Some(window) != self.windows.main_window {
+            return;
+        }
+        if self.windows.wayland_active_drag_tab.is_some() {
+            self.windows.tab_bar_drop_hover = self.tab_bar_drop_slot_at(position);
+            return;
+        }
+        self.update_wayland_pallet_preview(position);
+    }
+
+    /// Wayland DnD left `window`: hide any active tab-bar or dock preview.
+    pub(crate) fn on_window_drag_left(&mut self, window: iced::window::Id) {
+        if Some(window) != self.windows.main_window {
+            return;
+        }
+        self.windows.tab_bar_drop_hover = None;
+        self.dock_ui.dock_drag_last = None;
+        if let Some(DockDrag::Move { target, .. }) = self.dock_ui.dock_drag.as_mut() {
+            *target = None;
+        }
+    }
+
+    /// Wayland DnD payload dropped onto `window`: re-attach a detached drawing
+    /// tab onto the tab bar, or dock/float a detached pallet into the workspace.
+    pub(crate) fn on_window_drag_dropped(
+        &mut self,
+        window: iced::window::Id,
+        mime: &str,
+        data: &[u8],
+        position: Point,
+    ) -> Task<Message> {
+        if Some(window) != self.windows.main_window {
+            return Task::none();
+        }
+        if mime == crate::app::tool_windows::TAB_DRAG_MIME {
+            self.windows.tab_bar_drop_hover = None;
+            let tab_id = crate::app::tool_windows::decode_tab_drag(data)
+                .or(self.windows.wayland_active_drag_tab.take());
+            self.windows.wayland_active_drag_tab = None;
+            if let (Some(tab_id), Some(slot)) = (tab_id, self.tab_bar_drop_slot_at(position)) {
+                return self.reattach_tab(tab_id, slot);
+            }
+            return Task::none();
+        }
+        if mime != PANEL_DRAG_MIME {
+            return Task::none();
+        }
+        let drag_info = match self.dock_ui.dock_drag {
+            Some(DockDrag::Move {
+                panel, grab, bar, ..
+            }) => Some((panel, grab, bar)),
+            _ => None,
+        };
+        let Some(panel) = decode_panel_drag(data).or_else(|| drag_info.map(|(p, _, _)| p)) else {
+            return Task::none();
+        };
+        let grab = drag_info.map_or(Vector::ZERO, |(_, g, _)| g);
+        let bar = drag_info.map_or(crate::app::config::DockSide::Left, |(_, _, b)| b);
+        let target = self.dock_main_local_target(panel, position, grab, bar);
+        let placement = self
+            .windows
+            .os_windows
+            .iter()
+            .find(|w| w.content == Detached::Panel(panel))
+            .map(|w| w.placement);
+        self.dock_ui.dock_drag = None;
+        self.dock_ui.dock_drag_last = None;
+        self.dock_ui.dock_tear_undo = None;
+        self.dock_ui.wayland_drag_origin = None;
+        let Some(target) = target else {
+            return Task::none();
+        };
+        self.dock_ui.dock.detached.remove(&panel);
+        match target {
+            DropTarget::Edge { side, index } => {
+                self.dock_ui.dock.dock(panel, side, index);
+            }
+            DropTarget::Join { side, group, index } => {
+                self.dock_ui.dock.join_group(panel, side, group, index);
+            }
+            DropTarget::Float { x, y, bar } => {
+                let (w, h) = placement
+                    .map(crate::app::tool_windows::pallet_size_in_main)
+                    .unwrap_or_else(|| self.dock_float_size(panel));
+                self.dock_ui.dock.float(crate::ui::dock::FloatPanel {
+                    bar,
+                    ..crate::ui::dock::FloatPanel::new(panel, x, y, w, h)
+                });
+                self.dock_ui.dock.raise_float(panel);
+            }
+        }
+        self.dock_ui.dock_icon_hover = None;
+        self.dock_ui.dock_grip_hover = None;
+        self.dock_ui.dock_grip_lit = None;
+        self.dock_reveal(panel);
+        self.save_config();
+        self.focus_main_window()
+    }
+
+    /// Wayland `start_drag` completed: clear any remaining drag preview state.
+    pub(crate) fn on_window_drag_finished(&mut self, _outcome: iced::window::DragOutcome) {
+        self.dock_ui.dock_drag = None;
+        self.dock_ui.dock_drag_last = None;
+        self.dock_ui.dock_tear_undo = None;
+        self.dock_ui.wayland_drag_origin = None;
+        self.windows.tab_bar_drop_hover = None;
+        self.windows.wayland_active_drag_tab = None;
+    }
+
+    fn update_wayland_pallet_preview(&mut self, main_pos: Point) {
+        let Some(DockDrag::Move {
+            panel, grab, bar, ..
+        }) = self.dock_ui.dock_drag
+        else {
+            return;
+        };
+        let target = self.dock_main_local_target(panel, main_pos, grab, bar);
+        if let Some(DockDrag::Move {
+            target: t, bar: b, ..
+        }) = self.dock_ui.dock_drag.as_mut()
+        {
+            *t = target;
+            if let Some(
+                DropTarget::Edge { side, .. }
+                | DropTarget::Join { side, .. }
+                | DropTarget::Float { bar: side, .. },
+            ) = target
+            {
+                *b = side;
+            }
+        }
     }
 
     /// The button came up in the main window (maybe outside it) while a

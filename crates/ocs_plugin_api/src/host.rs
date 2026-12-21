@@ -456,6 +456,125 @@ pub enum TableOperation {
         reals: Vec<(i16, f64)>,
         ints: Vec<(i16, i16)>,
     },
+    /// Give the civil profile view `view` the profile view style `style` (an
+    /// `AECC_PROFILE_VIEW_STYLE` object), as the style picker does: the
+    /// view's automatic range re-pads to the new style's grid and its title
+    /// and vertical scale follow the style. Refused for a view or style the
+    /// writer cannot rewrite exactly (a hand-set range, a style whose title
+    /// or axis titles differ). One undo step; returns `view` (API v68).
+    CivilProfileViewStyleSet { view: Handle, style: Handle },
+    /// Create a TIN surface from triangles the plugin already has, as
+    /// LANDXMLIMPORT creates one: the triangles are kept as given. Each
+    /// triangle is three indices into `vertices`, counter-clockwise in plan.
+    /// `hidden` is empty (every triangle shows) or one flag per triangle. A
+    /// name a surface already has is refused, as is a layer that does not
+    /// exist and anything the drawing's codec refuses, with its message. One
+    /// undo step; returns the surface's handle (API v72).
+    CivilTinSurfaceCreate {
+        name: String,
+        layer: String,
+        vertices: Vec<[f64; 3]>,
+        triangles: Vec<[u32; 3]>,
+        hidden: Vec<bool>,
+    },
+    /// Create a civil alignment through `vertices` (easting, northing), as
+    /// LANDXMLIMPORT creates one. `curves` says what happens at each inner
+    /// vertex, so it has two entries fewer than `vertices`. An alignment
+    /// that starts on an arc gives the middle of the arc from the first
+    /// vertex to the second as `first_arc`. `start_station` is the station
+    /// of the first vertex. A name an alignment already has is numbered, as
+    /// on import. Refused for a layer that does not exist and for anything
+    /// the drawing's codec refuses, with its message. One undo step; returns
+    /// the alignment's handle (API v73).
+    CivilAlignmentCreate {
+        name: String,
+        layer: String,
+        start_station: f64,
+        vertices: Vec<[f64; 2]>,
+        first_arc: Option<[f64; 2]>,
+        curves: Vec<CivilAlignmentCurve>,
+    },
+    /// Create a layout profile on the civil alignment `alignment`, as
+    /// LANDXMLIMPORT creates one. `pvis` are (station, elevation), the
+    /// stations counted as the alignment counts them from its start station.
+    /// `curves` says what happens at each inner PVI, so it has two entries
+    /// fewer than `pvis`. Refused for a handle that is not an alignment, a
+    /// layer that does not exist and anything the drawing's codec refuses,
+    /// with its message. One undo step; returns the profile's handle
+    /// (API v74).
+    CivilProfileCreate {
+        alignment: Handle,
+        name: String,
+        layer: String,
+        pvis: Vec<[f64; 2]>,
+        curves: Vec<CivilProfileCurve>,
+    },
+    /// Give the group called `name` the name `new_name`; an unnamed group
+    /// (`*A1`) given a name becomes a named one. Refused for an unknown
+    /// group, a name AutoCAD would not accept or one another group has.
+    /// Returns the group's handle (API v76).
+    GroupRename { name: String, new_name: String },
+    /// Give the civil surface `surface` (TIN, grid or volume) the surface
+    /// style `style` (an `AECC_SURFACE_STYLE` of the drawing). Its geometry,
+    /// definitions, analysis, name and layer stay. One undo step; returns
+    /// `surface` (API v77).
+    CivilSurfaceStyleSet { surface: Handle, style: Handle },
+    /// Set the minor and major contour intervals of the surface style
+    /// `style`; every surface with the style follows. The major interval is
+    /// a whole number of minor ones. One undo step; returns `style` (API v77).
+    CivilSurfaceContourIntervalsSet {
+        style: Handle,
+        minor: f64,
+        major: f64,
+    },
+    /// Show or hide components of the surface style `style` in plan, each
+    /// by its index in the plan list (0 points, 1 triangles, 2 border,
+    /// 3 major contours, 4 minor contours, 5 user contours, 6 gridded,
+    /// 7 directions, 8 elevations, 9 slopes, 10 slope arrows,
+    /// 11 watersheds). Their colours, layers and linetypes stay. One undo
+    /// step; returns `style` (API v77).
+    CivilSurfaceStyleComponentsSet {
+        style: Handle,
+        shown: Vec<(u16, bool)>,
+    },
+    /// Add a copy of the civil style `style` named `name` to its collection,
+    /// as Civil 3D's Copy does: alignment, profile, profile view, section
+    /// view, band set, code set, surface, corridor and assembly styles.
+    /// Refused for another kind, an empty name or one the collection has.
+    /// One undo step; returns the copy's handle (API v80).
+    CivilStyleDuplicate { style: Handle, name: String },
+}
+
+/// The vertical curve at an inner PVI, in
+/// [`TableOperation::CivilProfileCreate`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CivilProfileCurve {
+    /// The grades meet at the PVI.
+    None,
+    /// A symmetric parabola of this length.
+    Parabola { length: f64 },
+    /// A parabola of these lengths before and after the PVI.
+    Asymmetric { before: f64, after: f64 },
+    /// A circular curve of this radius.
+    Circular { radius: f64 },
+}
+
+/// What an alignment does at an inner vertex, in
+/// [`TableOperation::CivilAlignmentCreate`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CivilAlignmentCurve {
+    /// The straights meet at the vertex.
+    None,
+    /// An arc of this radius, tangent to the straights either side.
+    Arc { radius: f64 },
+    /// Clothoids of these lengths either side of an arc of this radius.
+    SpiralCurveSpiral {
+        spiral_in: f64,
+        radius: f64,
+        spiral_out: f64,
+    },
+    /// The segment from this vertex to the next is an arc through `mid`.
+    FixedArc { mid: [f64; 2] },
 }
 
 /// Write a layout's PLOTSETTINGS groups, as `TableOperation::LayoutSetPlotSettings`
@@ -1542,6 +1661,14 @@ pub trait BuiltinPlugin: Send + Sync {
     /// - `region_decoders` (API v66): a list of `{ "name", "extensions" }`
     ///   entries. Images of files with one of the extensions are drawn
     ///   through [`Self::region_info`] and [`Self::decode_region`].
+    /// - `xdata_properties` (API v69): a list of `{ "app", "title",
+    ///   "separator", "rows": [{ "key", "label" }] }` entries, `app` one of the
+    ///   manifest's `xdata_apps`. While the plugin is loaded, the Properties
+    ///   window shows an entity's record under `app` as a read-only section
+    ///   `title` (default: the app), with one row per declared key the
+    ///   record holds as a `key<separator>value` string (separator default
+    ///   `=`), in declared order, named by its `label` (default: the key).
+    ///   Undeclared strings stay out, as does the record's raw row.
     fn declarations(&self) -> Option<&'static str> {
         None
     }
@@ -1806,6 +1933,17 @@ pub trait InteractiveCommand: Send {
     fn on_object_pick_ref(&mut self, _pick: ObjectPickRef) -> CommandStep {
         CommandStep::Cancel
     }
+    /// The point ortho, polar tracking and the Shift axis lock measure the
+    /// next point from (API v71, additive), in world coordinates. A command
+    /// that continues a run another command began (one segment written per
+    /// click, then [`HostApi::start_interactive`] again) names the end of
+    /// that run here, since the host keeps no last point across the restart.
+    /// The host reads it when the command starts and after each step; `None`
+    /// (the default) keeps the host's own last point. Only plugins whose
+    /// manifest declares v71 or newer are asked.
+    fn drafting_base(&self) -> Option<[f64; 3]> {
+        None
+    }
 }
 
 /// A preview wire rendered in real-time during interactive commands.
@@ -1989,6 +2127,41 @@ pub struct PluginGripDecl {
     /// instead of an absolute point.
     #[serde(default)]
     pub reference: Option<PluginGripRef>,
+}
+
+/// One grip declaration of the v70 batch (API v70, additive; the payload of
+/// [`HostApi::set_plugin_grips_based`]): today's [`PluginGrip`] untouched,
+/// beside the point the drag's drafting aids measure from.
+///
+/// Ortho, polar tracking and the Shift axis lock measure a grip drag from
+/// the grip's own point. A grip that moves one end of a straight element
+/// names the element's other end here, so ortho keeps the element straight
+/// and polar tracking turns it to the tracked angle, whatever the grip's
+/// starting point. `None` keeps today's behaviour. The axis constraint, the
+/// snaps and every event rule are unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginGripBased {
+    /// The grip as it declares today.
+    pub grip: PluginGrip,
+    /// The absolute world point ortho, polar tracking and the axis lock
+    /// measure the drag from.
+    #[serde(default)]
+    pub drafting_base: Option<[f64; 3]>,
+}
+
+/// Where [`HostApi::set_draw_order`] puts entities in their space's draw
+/// order (API v81, additive).
+///
+/// `Front` and `Back` move them past every other entity of the space;
+/// `Above` and `Under` place them just above the topmost, or just under the
+/// lowest, of the named reference entities. The moved entities keep their
+/// order among themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawOrderPlacement {
+    Front,
+    Back,
+    Above(Vec<Handle>),
+    Under(Vec<Handle>),
 }
 
 /// A plugin-declared custom grip point (API v11).
@@ -2454,6 +2627,11 @@ pub trait HostApi {
 
     /// Set a named host setting without re-entering command dispatch.
     /// Returns the effective value after validation and normalization.
+    ///
+    /// The desktop host sets `CLAYER`, `SNAPANG` (degrees) and what the next
+    /// `HATCH` starts with: `HPNAME` (a pattern name, refused when the pattern
+    /// file lacks it), `HPSCALE` (positive) and `HPANG` (degrees). All three
+    /// are read back by `system_variable` too.
     fn set_system_variable(
         &mut self,
         _name: &str,
@@ -2997,8 +3175,11 @@ pub trait HostApi {
     /// it submits nothing, writes neither UI nor document state, and records no undo
     /// step. The returned [`crate::dialog::PanelSnapshot`] is UI input, not document
     /// authority or a document revision. An asynchronous
-    /// [`HostNotification::PanelAction`] is not a write window and carries no write
-    /// authority; it may only ask the plugin to enter ordinary command dispatch.
+    /// [`HostNotification::PanelAction`] carries no document write authority: a
+    /// handler may update the plugin's own panels through the host it gets in
+    /// [`BuiltinPlugin::on_notification_with_host`] (API v65; e.g. replace a
+    /// `ListBox`'s rows with [`crate::dialog::DialogValue::ChoiceOptions`]), and
+    /// enters ordinary command dispatch to change the drawing.
     ///
     /// Before any write based on a snapshot, the plugin must reject every snapshot
     /// whose `errors` is non-empty, re-read the authoritative document records, and
@@ -3387,6 +3568,50 @@ pub trait HostApi {
         _grips: Vec<PluginGripDecl>,
     ) -> Result<(), String> {
         Err("Reference-anchored grips are not supported by this host".to_owned())
+    }
+
+    /// The paper sizes the plot device `device` offers, as canonical media
+    /// names (`ISO_A4_(210.00_x_297.00_MM)`), the form a layout's
+    /// `CanonicalMediaName` stores (API v67, additive; appended at the ABI
+    /// tail). A printer lists the sheets it reported; PDF output, a plotter
+    /// configuration and a printer that could not be asked list the paper
+    /// catalogue.
+    fn plot_media_names(&mut self, _device: &str) -> Result<Vec<String>, String> {
+        Err("this host does not list plot media".to_owned())
+    }
+
+    /// Declare the calling plugin's custom grips, each with the point the
+    /// drag's drafting aids measure from (API v70, additive). The batch
+    /// follows the v11 law of [`Self::set_plugin_grips`]: it replaces the
+    /// plugin's grips in this drawing, with the same checks and caps.
+    ///
+    /// The v11 batch keeps its exact payload, so an older plugin's bytes
+    /// decode unchanged; this batch is its tail twin. The default refuses
+    /// with a reason, so a host that does not implement it keeps compiling.
+    fn set_plugin_grips_based(
+        &mut self,
+        _plugin_id: &str,
+        _grips: Vec<PluginGripBased>,
+    ) -> Result<(), String> {
+        Err("Grips with a drafting base are not supported by this host".to_owned())
+    }
+
+    /// Change where `handles` draw among the entities of their space (API
+    /// v81, additive), as the draw order command does: a plugin keeps a
+    /// symbol above the lines it sits on after it rewrites those lines.
+    ///
+    /// The order is written to the drawing, so it saves and reopens. A
+    /// change inside a plugin-opened `push_undo` scope joins it; a call with
+    /// no scope open is one undo step of its own. An unknown handle, or no
+    /// usable reference for `Above` / `Under`, is refused before anything
+    /// changes. The default refuses with a reason, so a host that does not
+    /// implement it keeps compiling.
+    fn set_draw_order(
+        &mut self,
+        _handles: &[Handle],
+        _placement: DrawOrderPlacement,
+    ) -> Result<(), String> {
+        Err("Draw order is not supported by this host".to_owned())
     }
 }
 

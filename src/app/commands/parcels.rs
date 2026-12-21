@@ -11,9 +11,11 @@ use crate::app::{Message, ModalKind, OpenCADStudio};
 use crate::modules::civil::parcel_layout::{LayoutMark, ParcelLayoutCommand, Picks, Step, Tool, LAYOUT_ACCEPT, LAYOUT_ADD, LAYOUT_END, LAYOUT_FREE, LAYOUT_JOIN, LAYOUT_PI, LAYOUT_PICK, LAYOUT_SOLVE, LAYOUT_TOOL};
 use crate::modules::civil::parcel_solve::{self as solve, Frontage, Sizing};
 use glam::{DVec2, DVec3};
+use ocs_geom::geom2d::right_of_way::{right_of_way_lines, RightOfWay, RowCleanup};
+use ocs_geom::geom2d::Vec2;
 use crate::scene::ChangeKind;
 use crate::ui::dock::PanelId;
-use crate::ui::window::parcel_dialogs::{layout_menu, Cleanup, MarkerDesign, StyleDesign, StyleField, HatchField, StyleHatchRow, StyleRow, STYLE_COLORS, STYLE_LINEWEIGHTS, LayoutMenu, Multiline, ParcelCreateWindow, ParcelDialogMsg as M, ParcelForm, RenumberWindow, RowWindow, SitePropsWindow, StyleAction, StyleDetailWindow, StyleEditWindow, StyleList, LAYOUT_PARAMETERS};
+use crate::ui::window::parcel_dialogs::{layout_menu, Cleanup, MarkerDesign, StyleDesign, StyleField, HatchField, StyleHatchRow, StyleRow, STYLE_COLORS, STYLE_LINEWEIGHTS, LayoutMenu, Multiline, ParcelCreateWindow, ParcelDialogMsg as M, ParcelForm, ParcelTableWindow, RenumberWindow, RowWindow, SitePropsWindow, StyleAction, StyleDetailWindow, StyleEditWindow, StyleList, LAYOUT_PARAMETERS};
 
 /// A lot line to add: its vertices with the bulge of the segment from
 /// each, and whether it closes.
@@ -60,6 +62,8 @@ pub struct ParcelDialogs {
     renaming: Option<Option<(String, usize, i32, i32)>>,
     /// Renumbering, the names go back to the style's template.
     renumber_template: bool,
+    /// Add Parcel Table.
+    pub table: Option<ParcelTableWindow>,
 }
 
 /// What the layout tools' lot lines and parcels take.
@@ -76,7 +80,7 @@ struct LayoutSettings {
 }
 
 /// The drawing's sites: (record, name).
-fn sites(doc: &document::Document) -> Vec<(Handle, String)> {
+pub(in crate::app) fn sites(doc: &document::Document) -> Vec<(Handle, String)> {
     doc.entities()
         .filter_map(|e| match e {
             EntityType::Extended(x) => match &x.data {
@@ -320,6 +324,10 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn on_parcel_dialog(&mut self, message: M) -> Task<Message> {
+        // Site Properties over Create Feature Lines.
+        if self.active_modal == Some(ModalKind::FeatureLineCreate) && self.feature_line_site_message(&message) {
+            return Task::none();
+        }
         if let Some(w) = self.dialogs.parcel_dialogs.create.as_mut() {
             w.error = None;
         }
@@ -463,6 +471,26 @@ impl OpenCADStudio {
                 M::RenameField(k) => w.field = *k,
                 _ => {}
             }
+        }
+        if let Some(w) = self.dialogs.parcel_dialogs.table.as_mut() {
+            w.error = None;
+            match &message {
+                M::TableLayer(v) => w.layer = v.clone(),
+                M::TableApply(k, b) => {
+                    if let Some(s) = w.label_styles.get_mut(*k) {
+                        s.2 = *b;
+                    }
+                }
+                M::TableSplit(b) => w.split = *b,
+                M::TableRows(v) => w.max_rows = v.clone(),
+                M::TableStack(v) => w.max_stack = v.clone(),
+                M::TableOffset(v) => w.offset = v.clone(),
+                M::TableAcross(b) => w.across = *b,
+                _ => {}
+            }
+        }
+        if matches!(message, M::TableApply(..)) {
+            self.recount_parcel_table();
         }
         match message {
             M::StyleMenu(StyleList::Marker) => {
@@ -682,6 +710,15 @@ impl OpenCADStudio {
                 self.tabs[i].active_cmd = Some(Box::new(c));
             }
             M::RenumberOk => self.parcel_renumber_ok(),
+            M::TablePick => {
+                use crate::command::CadCommand;
+                let i = self.active_tab;
+                self.active_modal = None;
+                let c = crate::modules::annotate::point_table_cmd::PointTableCommand::parcels(Vec::new());
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            M::TableOk => self.parcel_table_ok(),
             M::PickSite | M::PickStyle => {
                 use crate::command::CadCommand;
                 let i = self.active_tab;
@@ -699,6 +736,7 @@ impl OpenCADStudio {
                     "style" => "A parcel style: its information, the fill distance and name template, the section marker style and how its segments and area fill show in each view direction.",
                     "site" => "The site's name and description, how its members show in 3D, the layers of its construction geometry and the counters its parcels are numbered from.",
                     "renumber" => "The site's parcels take numbers from the starting number, by the increment, in the order a path drawn through them crosses them.",
+                    "table" => "A table of the ticked label styles' parcels and the picked ones: number, area, perimeter and each segment's length and bearing; a long table splits into tables of the maximum rows, tiled across or down.",
                     _ => "Lot lines are drawn at the offset to both sides of the site's alignments through the selected parcels, with their ends cleaned up at the parcel boundaries.",
                 })
                 .as_ref(),
@@ -929,11 +967,11 @@ impl OpenCADStudio {
             return;
         }
         let cleanup = |c: Cleanup| match c {
-            Cleanup::Fillet => c3d::RowCleanup::Fillet,
-            Cleanup::Chamfer => c3d::RowCleanup::Chamfer,
-            Cleanup::None => c3d::RowCleanup::None,
+            Cleanup::Fillet => RowCleanup::Fillet,
+            Cleanup::Chamfer => RowCleanup::Chamfer,
+            Cleanup::None => RowCleanup::None,
         };
-        let row = c3d::RightOfWay {
+        let row = RightOfWay {
             offset,
             boundary_radius: boundary,
             boundary_cleanup: cleanup(w.boundary_method),
@@ -946,7 +984,7 @@ impl OpenCADStudio {
         let layer = self.tabs[i].active_layer.clone();
         let parcels: Vec<Handle> = w.parcels.iter().map(|h| Handle::new(*h)).collect();
         let doc = &mut self.tabs[i].scene.session.document;
-        match c3d::add_right_of_way(doc, &parcels, &row, Some(&layer)) {
+        match add_right_of_way(doc, &parcels, &row, Some(&layer)) {
             Ok(_) => {
                 self.finish_parcel_edit(i, &[]);
                 self.dialogs.parcel_dialogs.row = None;
@@ -1844,7 +1882,7 @@ impl OpenCADStudio {
 
 /// A Site Properties field typed (the window over Create Parcels or on
 /// its own).
-fn site_field(p: &mut SitePropsWindow, message: &M) {
+pub(in crate::app) fn site_field(p: &mut SitePropsWindow, message: &M) {
     let use_flatten = crate::t!("Flatten to elevation").into_owned();
     match message {
         M::SiteTab(t) => p.tab = *t,
@@ -2481,7 +2519,7 @@ fn apply_design(doc: &document::CadDocument, mut st: c3d::ParcelStyleSettings, d
 
 /// What is wrong with Site Properties' values (`taken`: another site has
 /// the name).
-fn site_error(p: &SitePropsWindow, taken: bool) -> Option<String> {
+pub(in crate::app) fn site_error(p: &SitePropsWindow, taken: bool) -> Option<String> {
     let number = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite());
     let count = |v: &str| v.trim().parse::<i32>().ok().filter(|v| *v >= 1);
     let name = p.name.trim();
@@ -2497,18 +2535,18 @@ fn site_error(p: &SitePropsWindow, taken: bool) -> Option<String> {
 }
 
 /// Seconds since 1970 now.
-fn now_secs() -> f64 {
+pub(super) fn now_secs() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 /// The user a style's Information names (measured: the login name).
-fn user_name() -> String {
+pub(in crate::app) fn user_name() -> String {
     std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default()
 }
 
 /// A time (seconds since 1970, UTC) as the style Information shows it:
 /// local, `d.m.yyyy hh:mm:ss`.
-fn local_stamp(secs: Option<f64>) -> String {
+pub(in crate::app) fn local_stamp(secs: Option<f64>) -> String {
     let Some(secs) = secs else { return String::new() };
     let t = (secs + crate::entities::field::utc_offset_days_at(secs.floor() as i64) * 86_400.0).floor() as i64;
     let (days, rest) = (t.div_euclid(86_400), t.rem_euclid(86_400));
@@ -2589,7 +2627,15 @@ impl OpenCADStudio {
             w.style_menu = None;
         }
         let (names, k) = self.style_list(list);
-        let Some(&(ref current, source)) = names.get(k) else { return Task::none() };
+        let Some(&(ref current, source)) = names.get(k) else {
+            // Every action starts from a style of the list (a new one is
+            // made in its collection), so an empty list says why nothing
+            // happens instead (#4921).
+            if let Some(w) = self.dialogs.parcel_dialogs.create.as_mut() {
+                w.error = Some(crate::t!("The drawing has no styles in this list yet. Start the drawing from a template that has Civil styles.").into_owned());
+            }
+            return Task::none();
+        };
         let doc = &self.tabs[i].scene.session.document;
         // A name no style of the list has: the one given, then "(n)" after it.
         let free = |base: String| std::iter::once(base.clone()).chain((2..).map(|n| format!("{base} ({n})"))).find(|n| !names.iter().any(|s| s.0.eq_ignore_ascii_case(n))).unwrap_or(base);
@@ -3310,4 +3356,48 @@ mod tests {
         assert_eq!(labels.len(), 6);
         assert!((labels[0].2.x - 50.0).abs() < 1e-9 && (labels[1].2.x - 200.0).abs() < 1e-9);
     }
+}
+
+/// Adds the right of way of `parcels`: for each parcel and each alignment
+/// of its site crossing it, the lot lines `row.offset` to each side (see
+/// [`right_of_way_lines`]). The lot lines and the parcels they make go on
+/// `layer`; the parcels take the style and area label style of the parcel
+/// they cut. Returns the parcels made.
+fn add_right_of_way(doc: &mut document::CadDocument, parcels: &[Handle], row: &RightOfWay, layer: Option<&str>) -> Result<Vec<Handle>, String> {
+    if !(row.offset > 0.0) || !row.boundary_radius.is_finite() || row.boundary_radius < 0.0 {
+        return Err(crate::t!("The offset must be positive and the radii not negative.").into_owned());
+    }
+    let parcel = |doc: &document::CadDocument, h: Handle| match doc.get_entity(h) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            document::entities::ExtendedEntityData::Arch(a) if a.dxf_name == "AECC_PARCEL" => Some(a.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    // Measured: the parcels are cut from the highest number down (the
+    // right of way parcels are numbered in that order).
+    let mut parcels = parcels.to_vec();
+    parcels.sort_by_key(|h| std::cmp::Reverse(parcel(doc, *h).and_then(|a| a.parcel_face()).map_or(0, |f| f.0)));
+    // The lines first, from the sites as they are; then each is added.
+    let mut lines = Vec::new();
+    let v = |p: Vector2| Vec2::new(p.x, p.y);
+    for h in parcels {
+        let Some(a) = parcel(doc, h) else { continue };
+        let Some(site) = a.parcel_site().map(Handle::new) else { continue };
+        let refs = a.typed_handles();
+        let slot = |k: usize| refs.get(k).map(|r| Handle::new(r.0)).filter(|h| h.value() != 0);
+        let geometry = c3d::site_geometry(doc, site).map_err(|e| e.to_string())?;
+        let Some(ring) = geometry.faces.iter().find(|f| f.0 == h).map(|f| f.1.iter().map(|p| v(*p)).collect::<Vec<_>>()) else { continue };
+        let alignments: Vec<Vec<_>> = geometry.alignments.iter().map(|path| path.iter().map(|(a, b, bulge)| (v(*a), v(*b), *bulge)).collect()).collect();
+        let options = c3d::LotLineOptions { parcel_layer: layer.map(str::to_string), parcel_style: slot(3), area_label_style: slot(4), attach: None };
+        for line in right_of_way_lines(&alignments, &ring, row) {
+            lines.push((site, line.into_iter().map(|(p, bulge)| (Vector2::new(p.x, p.y), bulge)).collect::<Vec<_>>(), options.clone()));
+        }
+    }
+    let mut made = Vec::new();
+    for (site, points, options) in lines {
+        let (_, parcels) = c3d::add_lot_line_with(doc, site, &points, false, layer, &options).map_err(|e| e.to_string())?;
+        made.extend(parcels);
+    }
+    Ok(made)
 }

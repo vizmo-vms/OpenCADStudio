@@ -49,6 +49,11 @@ pub enum HatchEditOperation {
         region: bool,
     },
     BeginAssociate,
+    /// New boundary for the hatch, associative or not: by internal points, or
+    /// by selecting objects first.
+    PickBoundary {
+        select: bool,
+    },
     AssociatePaths(Vec<document::entities::BoundaryPath>),
     DrawOrderBoundary {
         above: bool,
@@ -56,6 +61,8 @@ pub enum HatchEditOperation {
     Separate,
     AddBoundaries(Vec<Handle>),
     RemoveBoundaries(Vec<Handle>),
+    /// Remove the boundary loops nearest these WCS points (#5071).
+    RemovePathsAt(Vec<[f64; 3]>),
     DrawOrderFront,
     DrawOrderBack,
 }
@@ -800,6 +807,19 @@ impl<'a> PromptAnswers<'a> {
             .ok_or(PromptStep::Retry("Invalid option keyword."))
     }
 
+    /// The answer as typed, at a prompt that also shows `options` as
+    /// buttons (a value or a keyword, the caller tells them apart).
+    pub fn answer(
+        &mut self,
+        prompt: String,
+        default: Option<String>,
+        options: &[(&'static str, &'static str)],
+    ) -> Result<String, PromptStep> {
+        let answer = self.answers.get(self.pos).cloned();
+        self.pos += 1;
+        answer.ok_or(PromptStep::Ask(prompt, default, options.to_vec()))
+    }
+
     pub fn yes_no(&mut self, prompt: String, default: bool) -> Result<bool, PromptStep> {
         let default = if default { "Y" } else { "N" };
         Ok(self.keyword(prompt, Some(default), &[("Yes", "Y"), ("No", "N")])? == "Y")
@@ -1095,8 +1115,7 @@ impl CadCommand for FromPointCommand {
             false,
         );
         let [dash, gap] = TRACKING_DASH_PX;
-        guide.pattern_length = dash + gap;
-        guide.pattern = [dash, -gap, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        guide.set_dash_pattern(dash + gap, [dash, -gap, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         // The renderer converts the tracking cadence to world units per viewport.
         guide.dash_from_start = true;
         guide.set_fixed_screen_width(1.5);
@@ -1362,8 +1381,7 @@ impl CadCommand for TrackingCommand {
             false,
         );
         let [dash, gap] = TRACKING_DASH_PX;
-        guide.pattern_length = dash + gap;
-        guide.pattern = [dash, -gap, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        guide.set_dash_pattern(dash + gap, [dash, -gap, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         guide.dash_from_start = true;
         guide.set_fixed_screen_width(1.5);
         vec![guide]
@@ -2056,6 +2074,9 @@ pub enum DynRole {
     Z,
     /// Linear distance from the anchor.
     Distance,
+    /// How much longer (or, negative, shorter) a line gets: its resulting
+    /// length less the length it had.
+    LengthChange,
     /// Angle from the anchor, degrees.
     Angle,
     /// Distance shown labelled `R` (circle/arc radius).
@@ -2097,7 +2118,10 @@ impl DynRole {
             DynRole::X => "X",
             DynRole::Y => "Y",
             DynRole::Z => "Z",
-            DynRole::Distance | DynRole::Angle | DynRole::Factor => "",
+            DynRole::Distance
+            | DynRole::LengthChange
+            | DynRole::Angle
+            | DynRole::Factor => "",
             DynRole::Radius => "R",
             DynRole::Diameter => "\u{2300}",
             DynRole::Width => "W",
@@ -2123,6 +2147,9 @@ pub enum DynGuide {
     None,
     /// +X reference line and the angle arc (polar point entry).
     Polar,
+    /// As `Polar`, with the measured length drawn as a dimension offset off
+    /// the line, on the side away from the arc (a line's hot end grip).
+    PolarDim,
     /// Dotted projections from the cursor down to the anchor's X and Y axes.
     AxisDelta,
     /// A line from the anchor to the cursor (radius / single distance).
@@ -2949,6 +2976,12 @@ pub trait PointStepDetails {
     fn wants_raw_point(&self) -> bool {
         false
     }
+    /// The step picks the base point of an edit: nothing is drawn to it, so
+    /// Ortho/Polar must not line it up with the last point, which is a corner
+    /// of the selection window. Object snap still applies. Default `false`.
+    fn picks_base_point(&self) -> bool {
+        false
+    }
     /// The step picks the opposite corner of an axis-aligned rectangle
     /// (REVCLOUD Rectangular): Ortho/Polar would pin it to an axis through
     /// the first corner and flatten the rectangle, so the host skips them.
@@ -3153,6 +3186,11 @@ pub trait CursorConstraint {
     /// Override the model-space plane onto which viewport cursor rays are
     /// projected for this command step.
     fn cursor_plane(&self) -> Option<(DVec3, DVec3)> {
+        None
+    }
+    /// The point ORTHO and polar tracking draw from inside `cursor_plane`;
+    /// `None` leaves the plane free of them.
+    fn drafting_base(&self) -> Option<DVec3> {
         None
     }
 }
@@ -3921,6 +3959,11 @@ pub trait PluginCommand {
     fn plugin_command_id(&self) -> Option<u64> {
         None
     }
+    /// The point the plugin named for ortho and polar tracking to measure the
+    /// next point from (API v71); `None` keeps the host's last point.
+    fn drafting_base(&self) -> Option<DVec3> {
+        None
+    }
     /// Run the step stored when the command returned `CmdResult::PluginStep`,
     /// with `host` serving the plugin's reads and table changes meanwhile.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3973,6 +4016,11 @@ pub trait HatchPanel {
     }
     /// Settings edited in the Hatch panel.
     fn set_hatch_settings(&mut self, _settings: crate::entities::hatch::HatchSettings) {}
+    /// The panel's Inherit Properties: ask for a hatch to take the settings
+    /// from. `false` when the command has no such pick (HATCHEDIT).
+    fn begin_hatch_inherit(&mut self) -> bool {
+        false
+    }
     /// HATCHEDIT's panel edit: the hatch, the settings the panel opened
     /// with, and the settings it shows now. Default `None`.
     fn hatch_panel_edit(
@@ -4137,6 +4185,9 @@ pub fn command_start(name: &str) -> Option<&'static CommandStart> {
 pub fn command_summary(name: &str) -> Option<&'static str> {
     static SUMMARIES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/command_summaries.rs"));
     let name = name.trim_start_matches(['\'', '_']).to_ascii_uppercase();
+    if let Some(summary) = ocs_base::i18n::command_summary(&name) {
+        return Some(summary);
+    }
     SUMMARIES
         .binary_search_by(|(key, _)| (*key).cmp(name.as_str()))
         .ok()
@@ -4209,6 +4260,23 @@ mod constraint_registry_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each translated summary names a command or variable that has an
+    /// English one, so a renamed page cannot leave a stale line (#3191).
+    #[test]
+    fn translated_summaries_name_known_commands() {
+        static SUMMARIES: &[(&str, &str)] =
+            include!(concat!(env!("OUT_DIR"), "/command_summaries.rs"));
+        let german = include_str!("../../../../locales/de-DE/command-summaries.txt");
+        let mut count = 0;
+        for line in german.lines().filter(|line| !line.starts_with('#')) {
+            let (name, summary) = line.split_once(" = ").expect(line);
+            assert!(!summary.trim().is_empty(), "{line}");
+            assert!(SUMMARIES.iter().any(|(key, _)| *key == name), "{name}");
+            count += 1;
+        }
+        assert!(count > 1000, "{count}");
+    }
 
     #[test]
     fn mid2point_command() {

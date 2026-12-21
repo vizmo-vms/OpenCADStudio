@@ -6,6 +6,10 @@ use iced::Task;
 use std::path::PathBuf;
 
 mod anno_scaling;
+mod clip_boundary;
+mod survey_label;
+mod topo_grid;
+mod legend;
 mod attdef;
 mod attout;
 mod attman;
@@ -23,6 +27,12 @@ mod hatch_panel_typed_tests;
 mod linetype_cmd_tests;
 #[cfg(test)]
 mod linetype_imperial_tests;
+#[cfg(test)]
+mod mview_model_tests;
+#[cfg(test)]
+mod setvar_readout_units_tests;
+#[cfg(test)]
+mod sysvar_handler_units_tests;
 #[cfg(test)]
 mod typed_args_tests;
 #[cfg(test)]
@@ -50,6 +60,7 @@ mod count;
 #[cfg(test)]
 mod cutbase_tests;
 mod dash;
+mod dash_group;
 mod dgn_import;
 mod geometry_cleanup;
 mod quick_profile;
@@ -59,6 +70,8 @@ mod quick_profile_tests;
 mod geometry_cleanup_tests;
 mod ifc_plan;
 mod ifc_xref_actions;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod ifc_work;
 #[cfg(test)]
 mod layer_variable_tests;
 #[cfg(test)]
@@ -93,6 +106,7 @@ mod field;
 mod fileops;
 mod group_display;
 mod hatch_dialogs;
+mod hatch_tab;
 mod hatch_vars;
 mod modemacro;
 pub(in crate::app) use modemacro::diesel;
@@ -103,23 +117,34 @@ pub(crate) use log_file::{
     set_log_file_folder, set_log_file_mode,
 };
 mod anno_scale_prompt;
+mod shrink_wrap;
 mod surface_list;
-mod adjust_network;
-mod point_status;
-mod import_fxl;
+pub(in crate::app) mod composite_surface;
 mod conform_surface;
+mod surface_offset;
 mod conform_drainage;
 mod conform_string;
 mod mc_export;
+mod review_notes;
 mod conform_point;
-mod import_jobxml;
+/// Millimetres in a drawing unit; a unitless drawing is taken as metres.
+pub(in crate::app) fn units_mm(insertion_units: i16) -> f64 {
+    conform_surface::units(insertion_units).0
+}
+
+pub(crate) mod alignment_import;
 mod import_points;
+pub(in crate::app) mod string_name;
 mod process_linework;
 pub(super) mod point_tools;
 mod point_table;
 mod parcel_table;
+mod surface_style;
+mod surface_elevations;
 pub(crate) mod surfaces;
 pub(crate) mod parcels;
+pub(crate) mod feature_lines;
+pub(crate) mod grading;
 mod dem_files;
 mod hyperlink;
 mod inquiry;
@@ -410,8 +435,13 @@ impl OpenCADStudio {
     }
 
     pub(super) fn dispatch_command(&mut self, cmd: &str) -> Task<Message> {
+        // A command started from a grip mode is set up again after this.
+        self.grip_edit.grip_mode_cycle = None;
         // A Text Editor tool works on the open editor, which stays open.
         if let Some(task) = self.dispatch_text_editor_tool(cmd) {
+            return task;
+        }
+        if let Some(task) = self.dispatch_hatch_tool(cmd) {
             return task;
         }
         // Another command ends the in-place text editor, keeping what was
@@ -454,6 +484,9 @@ impl OpenCADStudio {
     /// none runs (`PDFIMPORT;FILE`).
     pub(super) fn dispatch_ribbon_command(&mut self, cmd: &str) -> Task<Message> {
         if let Some(task) = self.dispatch_text_editor_tool(cmd) {
+            return task;
+        }
+        if let Some(task) = self.dispatch_hatch_tool(cmd) {
             return task;
         }
         if self.mtext_editor.is_some() {
@@ -556,6 +589,8 @@ impl OpenCADStudio {
     }
 
     fn dispatch_command_inner(&mut self, cmd: &str, allow_suggest: bool) -> Task<Message> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_deferred_meshes_before(cmd);
         self.try_dispatch_command(cmd, allow_suggest)
             .unwrap_or_else(|| {
                 self.command_line
@@ -694,6 +729,10 @@ impl OpenCADStudio {
         if !quoted {
             self.tabs[i].history.begin_command_run();
         }
+        self.hatch_ui.hatch_dash_start = cmd
+            .split_whitespace()
+            .next()
+            .is_some_and(|verb| verb.trim_start_matches(['_', '.']).starts_with('-'));
         let resolved = self.resolve_alias(cmd);
         let cmd = resolved.as_deref().unwrap_or(cmd);
         #[cfg(feature = "secureplan")]
@@ -705,6 +744,16 @@ impl OpenCADStudio {
         for family in inventory::iter::<AppTransparentFamily> {
             if let Some(task) = (family.dispatch)(self, cmd, i) {
                 return Some(task);
+            }
+        }
+        // What plugins are told ran, should it start and end before they
+        // look (#4659); an internal step is part of the command that sent it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !quoted {
+            let word = cmd.split([' ', ':']).next().unwrap_or(cmd).trim();
+            let name = word.trim_start_matches(['_', '.']).to_ascii_uppercase();
+            if command_names().binary_search(&name.as_str()).is_ok() {
+                self.plugins.dispatched_command = Some((self.tabs[i].id, name));
             }
         }
         let verb = cmd
@@ -818,6 +867,7 @@ impl OpenCADStudio {
                     | "REFEDIT_BEGIN"
                     | "BSAVE"
                     | "BSAVEAS"
+                    | "BSAVEFILE"
                     | "SAVE"
                     | "QSAVE"
                     | "SAVEAS"
@@ -1300,6 +1350,8 @@ inventory::submit!(crate::command::CommandRegistration {
         // Dispatched commands that the alias file names (#2452).
         "CTABLESTYLE",
         "HPNAME",
+        "HPSCALE",
+        "HPANG",
         "MODEMACRO",
         "SELHANDLES",
         "SELH",
@@ -1473,6 +1525,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "NCOPYALL",
         // Close tab, hidden-line / visual styles, calculator, hyperlink.
         "CLOSE",
+        "CLOSEALL",
         "HIDE",
         "HI",
         "VISUALSTYLES",
@@ -1694,6 +1747,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "TOOLBAR",
         "-TOOLBAR",
         "WSCURRENT",
+        "WSSAVE",
         "COMMANDLINE",
         "COMMANDLINEHIDE",
         "COMMANDLINETOGGLE",
@@ -1787,6 +1841,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "BMPOUT",
         "TIFOUT",
         "SVGOUT",
+        "WMFOUT",
         "EXTERNALREFERENCES",
         "EXTERNALREFERENCESCLOSE",
         "ERSTATE",

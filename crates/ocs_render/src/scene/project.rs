@@ -1,6 +1,14 @@
 // Auto-split from scene/mod.rs. Pure text-move; behaviour unchanged.
 use super::*;
 
+/// The sagitta a plotted curve may keep, as a fraction of its viewport's
+/// larger paper side: about 0.006 mm on a 600 mm viewport, below what a
+/// 1200 DPI printer resolves.
+const PLOT_SAGITTA_OF_VIEWPORT: f64 = 1e-5;
+
+/// Share of a body's colour its edges keep when a shaded viewport plots them.
+const PLOT_EDGE_SHADE: f32 = 0.3;
+
 impl Scene {
     /// Collect model-space wires projected into paper space for all (or one specific)
     /// user viewports.  `only_vp = Some(h)` restricts output to that viewport.
@@ -88,11 +96,11 @@ impl Scene {
             // Pass 0.0 for screen height — the CPU-projection / hit-test
             // path wants the full-fidelity (no-LOD-stub) wire list,
             // regardless of paper zoom.
-            // A plot has no later frame to catch up on a zoom that just ended.
-            if plot {
-                self.viewport_complex_lt_factor(vp_handle, true);
-            }
+            // A plot has no later frame to catch up on a zoom that just ended,
+            // and no pixel to leave a complex linetype's pattern under.
+            self.tessellation.complex_lt_plot.set(plot);
             let model_wires = self.model_wires_for_viewport_arc(vp_handle, 0.0);
+            self.tessellation.complex_lt_plot.set(false);
             let mut model_wires = crate::scene::model::instance_model::expand_stubs(&model_wires);
             if plot {
                 let frozen: HashSet<Handle> = vp.frozen_layers.iter().copied().collect();
@@ -100,8 +108,13 @@ impl Scene {
                 let view = (cam_frame.rotation * glam::Vec3::Z).as_dvec3().to_array();
                 let mesh_wires = self.mesh_plot_wires(&meshes, view, Some(vp_handle), shade);
                 model_wires.to_mut().extend(mesh_wires);
+                // Curves are resampled for what this viewport can show: a
+                // sagitta of PLOT_SAGITTA_OF_VIEWPORT of its paper size, in
+                // model units. Independent of the paper unit (mm or inch).
+                let max_sagitta = (scale > 0.0)
+                    .then(|| PLOT_SAGITTA_OF_VIEWPORT * vp.width.max(vp.height) / f64::from(scale));
                 for wire in model_wires.to_mut() {
-                    wire.resample_plot_curve();
+                    wire.resample_plot_curve(max_sagitta);
                 }
             }
 
@@ -401,12 +414,11 @@ impl Scene {
                 // midpoint / centre snaps land on the visible sheet geometry
                 // instead of the model's UTM coordinates.
                 let snap_pts: Vec<(glam::DVec3, model::wire_model::SnapHint)> = wire
-                    .snap_pts
-                    .iter()
+                    .iter_snap_points()
                     .filter_map(|(w, h)| {
                         let p = proj_abs(w.x, w.y, w.z);
                         (p[0].is_finite() && in_vp(p[0], p[1]))
-                            .then(|| (glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64), *h))
+                            .then(|| (glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64), h))
                     })
                     .collect();
                 let key_vertices: Vec<[f64; 3]> = wire
@@ -489,12 +501,12 @@ impl Scene {
                 // here would add a model-scale offset to the paper points.
                 out.points_low = Default::default();
                 out.point_marker = None;
-                out.snap_pts = snap_pts;
+                out.node_snap_from_dot = false;
                 out.key_vertices = key_vertices;
                 // Tangent geometry is in model space and can't be trivially
                 // re-expressed in paper coords — drop it (no tangent snap on
                 // projected viewport content) rather than snap to UTM.
-                out.clear_tangent_geometry();
+                out.tangent_from_points = false;
                 // Same for thickness walls: `points` above were projected and
                 // clipped into paper coords, and the clone's wall triangles are
                 // still model-space. Left in place they would hit-test at a
@@ -503,6 +515,8 @@ impl Scene {
                 // selectable by its edges, which do get projected.
                 let prev_extras = wire.geom.extras.as_deref();
                 out.geom_mut().extras = crate::scene::model::wire_model::WireExtras {
+                    snap_pts,
+                    tangent_geoms: Vec::new(),
                     plot_clip: plot_clip.clone(),
                     fill_tris: projected_fill,
                     fill_tris_low: Vec::new(),
@@ -535,8 +549,10 @@ impl Scene {
                 } else {
                     scale
                 };
-                out.pattern_length = wire.pattern_length * dash_scale;
-                out.pattern = wire.pattern.map(|v| v * dash_scale);
+                out.set_dash_pattern(
+                    wire.pattern_length() * dash_scale,
+                    wire.pattern().map(|v| v * dash_scale),
+                );
                 projected.push(out);
             }
 
@@ -563,6 +579,20 @@ impl Scene {
         Vec<HatchModel>,
         Vec<PlotImage>,
     ) {
+        self.viewport_plot_fills_skipping(&[])
+    }
+
+    /// [`Self::viewport_plot_fills`] without the viewports in `skip`, which a
+    /// plot draws as rasters.
+    pub fn viewport_plot_fills_skipping(
+        &self,
+        skip: &[Handle],
+    ) -> (
+        Vec<(WireModel, f32)>,
+        Vec<HatchModel>,
+        Vec<HatchModel>,
+        Vec<PlotImage>,
+    ) {
         use document::entities::Viewport;
         use model::hatch_model::HatchPattern;
 
@@ -576,7 +606,9 @@ impl Scene {
             .iter()
             .filter_map(|handle| match self.session.document.get_entity(*handle) {
                 Some(EntityType::Viewport(viewport))
-                    if viewport.common.owner_handle == paper_block && viewport.is_on() =>
+                    if viewport.common.owner_handle == paper_block
+                        && viewport.is_on()
+                        && !skip.contains(handle) =>
                 {
                     Some(&**viewport)
                 }
@@ -756,7 +788,7 @@ impl Scene {
                             hatch.color,
                             false,
                         );
-                        wire.effective_layer = hatch.effective_layer.clone();
+                        wire.set_effective_layer(hatch.effective_layer.clone());
                         wire.aci = hatch.aci;
                         wire.line_weight_px = hatch.line_weight_px;
                         wire.aabb = aabb;
@@ -965,9 +997,17 @@ impl Scene {
             if points.is_empty() {
                 continue;
             }
-            let color = set.display_color().unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let body = set.display_color().unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            // Over shaded faces an edge in the body's own colour vanishes (a white insulator on
+            // white paper): draw it in a dark shade of that colour, as the screen does.
+            let color = if shaded {
+                let [r, g, b, a] = body;
+                [r * PLOT_EDGE_SHADE, g * PLOT_EDGE_SHADE, b * PLOT_EDGE_SHADE, a]
+            } else {
+                body
+            };
             let mut wire = WireModel::solid_f64(handle.value().to_string(), points, color, false);
-            wire.effective_layer = set.effective_layer.clone();
+            wire.set_effective_layer(set.effective_layer.clone());
             if let Some(entity) = self.session.document.get_entity(handle) {
                 wire.line_weight_px =
                     view::render::render_style_for_viewport(&self.session.document, entity, viewport).3;
@@ -1067,7 +1107,7 @@ impl Scene {
                     wire.fill_tris_low = low;
                 }
                 wire.fill_is_3d = true;
-                wire.effective_layer = layer.clone();
+                wire.set_effective_layer(layer.clone());
                 Some(wire)
             })
             .collect()

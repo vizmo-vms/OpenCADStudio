@@ -1,6 +1,7 @@
 //! DESIGN CENTER: browse the named content of an open or saved drawing
 //! and add the picked items to the current drawing.
 
+use crate::ui::list_keys::{ListKeys, ListView};
 use crate::ui::message::Message;
 use crate::ui::style::form::hdivider;
 use iced::widget::{Space, button, column, container, row, scrollable, text};
@@ -21,10 +22,15 @@ pub const KINDS: &[&str] = &[
 pub enum DesignCenterMsg {
     Source(usize),
     Kind(usize),
+    /// The list of drawings scrolled.
+    SourceListScrolled(ListView),
+    /// The list of kinds scrolled.
+    KindListScrolled(ListView),
     Toggle(String),
     SelectAll,
     Browse,
     Picked(Result<std::path::PathBuf, String>),
+    Loaded(u64, std::path::PathBuf, Result<Box<document::Document>, String>),
     Add,
 }
 
@@ -42,6 +48,30 @@ pub struct State {
     pub kind: usize,
     pub items: Vec<String>,
     pub picked: std::collections::BTreeSet<String>,
+    pub pending_load: u64,
+    /// Up and Down in the list of drawings. The keys belong to the list
+    /// clicked last, so one of the two at most is active. The items have no
+    /// keys: a click there picks or unpicks, and selects no single row.
+    pub source_keys: ListKeys,
+    /// Up and Down in the list of kinds.
+    pub kind_keys: ListKeys,
+}
+
+impl State {
+    /// Neither list has the arrow keys.
+    pub fn release_keys(&mut self) {
+        self.source_keys.active = false;
+        self.kind_keys.active = false;
+    }
+}
+
+/// The ids of the lists the arrow keys scroll to the row they reach.
+pub fn source_list_id() -> iced::widget::Id {
+    iced::widget::Id::new("design-center-drawings")
+}
+
+pub fn kind_list_id() -> iced::widget::Id {
+    iced::widget::Id::new("design-center-kinds")
 }
 
 fn kind_label(kind: &str) -> String {
@@ -66,15 +96,34 @@ fn list_item_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button:
     }
 }
 
-fn list<'a>(rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    container(scrollable(column(rows).spacing(2)).height(Fill))
+fn rows_area<'a>(
+    rows: Vec<Element<'a, Message>>,
+) -> iced::widget::scrollable::Scrollable<'a, Message> {
+    scrollable(column(rows).spacing(2)).height(Fill)
+}
+
+/// [`rows_area`] for a list with arrow keys.
+fn keyed_rows<'a>(
+    rows: Vec<Element<'a, Message>>,
+    id: iced::widget::Id,
+    scrolled: fn(ListView) -> DesignCenterMsg,
+) -> iced::widget::scrollable::Scrollable<'a, Message> {
+    rows_area(rows).id(id).on_scroll(move |viewport| {
+        Message::DesignCenter(scrolled(ListView::from_viewport(viewport)))
+    })
+}
+
+fn list<'a>(rows: iced::widget::scrollable::Scrollable<'a, Message>) -> Element<'a, Message> {
+    container(rows)
         .style(container::bordered_box)
         .padding(2)
         .height(Fill)
         .into()
 }
 
-pub fn view(state: &State, sizing: crate::ui::modal::ModalSizing) -> Element<'_, Message> {
+/// The Design Center pallet: drawings, named-object kinds and items stacked
+/// top to bottom, with Browse / Select All / Add under them.
+pub fn view(state: &State, width: f32, chrome: crate::ui::dock::Chrome) -> Element<'_, Message> {
     let row_button =
         |label: String, selected: bool, msg: DesignCenterMsg| -> Element<'_, Message> {
             button(text(label).size(12))
@@ -118,45 +167,54 @@ pub fn view(state: &State, sizing: crate::ui::modal::ModalSizing) -> Element<'_,
             )
         })
         .collect();
-    let lists = row![
-        column![
-            text(crate::tr!("design-center", "drawings")).size(12),
-            list(sources),
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(3)),
-        column![
-            text(crate::tr!("rename-dialog", "named-objects")).size(12),
-            list(kinds),
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(2)),
-        column![
-            text(crate::tr!("rename-dialog", "items")).size(12),
-            list(items)
-        ]
-        .spacing(4)
-        .width(Length::FillPortion(3)),
+    let section = |label: String, rows, portion| {
+        column![text(label).size(12), list(rows)]
+            .spacing(4)
+            .height(Length::FillPortion(portion))
+    };
+    let lists = column![
+        section(
+            crate::tr!("design-center", "drawings"),
+            keyed_rows(
+                sources,
+                source_list_id(),
+                DesignCenterMsg::SourceListScrolled
+            ),
+            2,
+        ),
+        section(
+            crate::tr!("rename-dialog", "named-objects"),
+            keyed_rows(kinds, kind_list_id(), DesignCenterMsg::KindListScrolled),
+            2,
+        ),
+        section(crate::tr!("rename-dialog", "items"), rows_area(items), 3),
     ]
-    .spacing(12)
+    .spacing(8)
     .height(Fill);
 
     let send = |msg| Message::DesignCenter(msg);
     let buttons = row![
-        button(text(crate::tr!("design-center", "browse"))).on_press(send(DesignCenterMsg::Browse)),
-        button(text(crate::tr!("design-center", "select-all")))
+        button(text(crate::tr!("design-center", "browse")).size(12))
+            .padding([4, 8])
+            .on_press(send(DesignCenterMsg::Browse)),
+        button(text(crate::tr!("design-center", "select-all")).size(12))
+            .padding([4, 8])
             .on_press_maybe((!state.items.is_empty()).then_some(send(DesignCenterMsg::SelectAll))),
         Space::new().width(Fill),
-        button(text(crate::tr!("design-center", "add")))
+        button(text(crate::tr!("design-center", "add")).size(12))
+            .padding([4, 8])
             .on_press_maybe((!state.picked.is_empty()).then_some(send(DesignCenterMsg::Add)))
             .style(button::primary),
-        button(text(crate::t!("Close").into_owned())).on_press(Message::CloseModal),
     ]
-    .spacing(8);
+    .spacing(6);
 
-    container(column![lists, hdivider(sizing.width), buttons].spacing(10))
-        .padding(16)
-        .width(sizing.width)
-        .height(sizing.height)
-        .into()
+    let title_bar = crate::ui::dock::title_bar(
+        crate::ui::dock::PanelId::DesignCenter,
+        crate::tr!("design-center", "title"),
+        chrome,
+    );
+    let body = container(column![lists, hdivider(Fill), buttons].spacing(8))
+        .padding(8)
+        .height(Fill);
+    crate::ui::kit::palette(title_bar, body, width)
 }

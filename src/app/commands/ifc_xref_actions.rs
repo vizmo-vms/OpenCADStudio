@@ -77,6 +77,7 @@ impl OpenCADStudio {
         };
         state.remembered = state.selected;
         state.current_available = false;
+        state.partial_projection = false;
         state.legacy_available = false;
         // A still-running inspection has its own generation guard; retaining
         // its loading state is safe only while its original tab stays current.
@@ -132,6 +133,11 @@ impl OpenCADStudio {
     }
 
     pub(crate) fn inspect_ifc_reference(&mut self, row: XrefRowId) -> Task<Message> {
+        if self.xref_ui.xref_manager.ifc_details.as_ref()
+            .is_some_and(|s| s.row == row && s.applying)
+        {
+            return Task::none();
+        }
         let Some(block) = self.ifc_row_block(&row) else {
             return Task::none();
         };
@@ -170,10 +176,12 @@ impl OpenCADStudio {
             row,
             generation,
             loading: true,
+            applying: false,
             legacy,
             selected,
             remembered: selected,
             current_available: false,
+            partial_projection: false,
             legacy_available: false,
             geometry_warning: false,
             known_affected_objects: None,
@@ -291,6 +299,7 @@ impl OpenCADStudio {
                         state.warnings = review.warnings.clone();
                         state.error = review.current_error.clone();
                         if let Some(current) = &review.current {
+                            state.partial_projection = current.partial_projection;
                             state.expected_dimensions = current.new_unresolved_dimensions;
                             state.expected_points = current.new_unresolved_references;
                         }
@@ -329,10 +338,15 @@ impl OpenCADStudio {
         let Some(choice) = state.selected else {
             return Task::none();
         };
-        let Some((tab, generation, review_generation, review_row, review)) =
+        let Some((tab, generation, review_generation, review_row, _review)) =
             &self.xref_ui.ifc_method_review
         else {
-            return Task::none();
+            // The source may have become available since the last inspection.
+            let task = self.inspect_ifc_reference(row);
+            if let Some(state) = &mut self.xref_ui.xref_manager.ifc_details {
+                state.selected = Some(choice);
+            }
+            return task;
         };
         if *tab != self.tabs[i].id
             || *generation != self.tabs[i].document_generation
@@ -341,24 +355,71 @@ impl OpenCADStudio {
         {
             return Task::none();
         }
-        let mut candidate = self.tabs[i].scene.session.document.clone();
         let choice = match choice {
             DrawingMethod::Legacy => reload_policy::Choice::Legacy,
             DrawingMethod::Current => reload_policy::Choice::Current,
         };
-        let base = self.tabs[i]
-            .current_path
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .unwrap_or_else(|| std::path::Path::new("."));
-        if let Err(error) = review.apply(&mut candidate, base, choice) {
-            if let Some(state) = &mut self.xref_ui.xref_manager.ifc_details {
-                state.error = Some(error);
-                state.current_available = false;
-                state.legacy_available = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let generation = state.generation;
+            if self.ifc_busy() {
+                return Task::none();
             }
-            return Task::none();
+            let (_, _, _, _, review) = self.xref_ui.ifc_method_review.take().unwrap();
+            let state = self.xref_ui.xref_manager.ifc_details.as_mut().unwrap();
+            state.loading = true;
+            state.applying = true;
+            state.error = None;
+            self.prepare_ifc_work(
+                crate::tr!("ifc-xref", "applying"),
+                vec![row.saved_path.clone()],
+                move |candidate, base| review.apply(candidate, base, choice).map(|_| ()),
+                move |app, i, result| {
+                    let Some(state) = app.xref_ui.xref_manager.ifc_details.as_mut()
+                        .filter(|s| s.row == row && s.generation == generation && s.applying)
+                    else {
+                        app.command_line.push_error(&crate::tr!("ifc-xref", "job-stale"));
+                        return;
+                    };
+                    state.applying = false;
+                    state.loading = false;
+                    match result {
+                        Ok((candidate, ())) => app.accept_ifc_method(i, block, candidate),
+                        Err(error) => {
+                            app.command_line.push_error(&error);
+                            state.error = Some(error);
+                            state.details_open = true;
+                            state.current_available = false;
+                            state.legacy_available = false;
+                        }
+                    }
+                },
+            )
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut candidate = self.tabs[i].scene.session.document.clone();
+            let base = self.tabs[i]
+                .current_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if let Err(error) = _review.apply(&mut candidate, base, choice) {
+                if let Some(state) = &mut self.xref_ui.xref_manager.ifc_details {
+                    state.error = Some(error);
+                    state.details_open = true;
+                    state.current_available = false;
+                    state.legacy_available = false;
+                }
+                self.xref_ui.ifc_method_review = None;
+                return Task::none();
+            }
+            self.accept_ifc_method(i, block, candidate);
+            Task::none()
+        }
+    }
+
+    fn accept_ifc_method(&mut self, i: usize, block: Handle, candidate: document::Document) {
         // All source/target checks precede history. The saved choice, regenerated
         // content and attachment updates share one accepted undo transaction.
         self.push_undo_snapshot(i, "IFC-XREF-RELOAD");
@@ -379,9 +440,9 @@ impl OpenCADStudio {
             state.loading = false;
             state.error = None;
             state.current_available = false;
+            state.partial_projection = false;
             state.legacy_available = false;
         }
-        Task::none()
     }
 
     pub(crate) fn show_ifc_affected_dimensions(

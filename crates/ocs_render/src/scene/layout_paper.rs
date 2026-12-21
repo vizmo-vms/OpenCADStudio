@@ -148,6 +148,32 @@ impl Scene {
         false
     }
 
+    /// Whether `layout_name` has never been opened, so that opening it gives it
+    /// its first viewport (LAYOUTCREATEVIEWPORT).
+    pub fn layout_awaits_first_open(&self, layout_name: &str) -> bool {
+        self.layout_setup.unopened_layouts.contains(layout_name)
+            || self.session.document.objects.values().any(|object| {
+                matches!(object, ObjectType::Layout(layout)
+                    if layout.name == layout_name && page_setup_uninitialized(layout))
+            })
+    }
+
+    /// The area of the current layout MVIEW fits viewports to.
+    pub fn mview_paper_bounds(&self) -> ((f64, f64), (f64, f64)) {
+        self.printable_area_limits()
+            .or_else(|| self.paper_limits())
+            .unwrap_or(((0.0, 0.0), (297.0, 210.0)))
+    }
+
+    /// The scales MVIEW places a view at, as (name, paper per drawing unit).
+    pub fn mview_scales(&self) -> Vec<(String, f64)> {
+        self.scale_picker_list()
+            .into_iter()
+            .filter(|(_, _, factor)| factor.is_finite() && *factor > 0.0)
+            .map(|(name, _, factor)| (name, factor))
+            .collect()
+    }
+
     /// The viewport a layout gets when it first opens (LAYOUTCREATEVIEWPORT),
     /// as the reference makes it: centred on the printable area, 0.8 of its
     /// width and height, showing the model's extents.
@@ -252,7 +278,9 @@ impl Scene {
             return false;
         }
         let layer = self.session.document.layers.get(&common.layer);
-        if layer.is_some_and(|l| l.flags.off || l.flags.frozen) {
+        if layer.is_some_and(|l| {
+            crate::scene::render_graph::layer_hides_entity(&self.session.document, entity, l)
+        }) {
             return false;
         }
         if require_plottable && layer.is_some_and(|l| !l.is_plottable) {
@@ -635,8 +663,7 @@ impl Scene {
         // scale them into the layout's paper-space units too (`f`) — otherwise
         // an inch paper space draws 4-"inch" dashes (25.4× too long).
         let ff = f as f32;
-        wire.pattern_length = 7.0 * ff;
-        wire.pattern = [4.0 * ff, -3.0 * ff, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        wire.set_dash_pattern(7.0 * ff, [4.0 * ff, -3.0 * ff, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         Some(wire)
     }
 

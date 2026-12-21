@@ -92,7 +92,11 @@ impl Scene {
         grid_on(sheet) || content.iter().copied().any(grid_on)
     }
 
-    pub fn grid_views(&self, vw: f32, vh: f32) -> Vec<(iced::Rectangle, Camera, Handle)> {
+    pub fn grid_views(
+        &self,
+        vw: f32,
+        vh: f32,
+    ) -> Vec<(iced::Rectangle, Camera, Handle, ViewSpacing)> {
         // `active_viewports` resolves a camera for every viewport, and
         // `camera_for_viewport` reaches `model_space_extents`, which outside the
         // Model layout tessellates the whole drawing. Filtering on `grid_on`
@@ -104,7 +108,7 @@ impl Scene {
         self.active_viewports(vw, vh, document::entities::ViewportRenderMode::Wireframe2D)
             .into_iter()
             .filter(|inst| inst.grid_on)
-            .map(|inst| (inst.screen_rect, inst.camera, inst.handle))
+            .map(|inst| (inst.screen_rect, inst.camera, inst.handle, inst.spacing))
             .collect()
     }
     /// The viewports to render this frame, one entry per scissor pass.
@@ -160,6 +164,7 @@ impl Scene {
                         },
                         active: i == active,
                         grid_on: tile.grid_on,
+                        spacing: tile.spacing,
                         paper_sheet: false,
                         sheet_over: false,
                     }
@@ -178,9 +183,12 @@ impl Scene {
         sheet_cam.pitch = std::f32::consts::FRAC_PI_2;
         sheet_cam.rotation = view::camera::yaw_pitch_to_quat(0.0, std::f32::consts::FRAC_PI_2, 0.0);
         sheet_cam.projection = view::camera::Projection::Orthographic;
-        let sheet_grid_on = match self.session.document.get_entity(sheet_handle) {
-            Some(EntityType::Viewport(vp)) => vp.status.grid_on,
-            _ => false,
+        let metric = self.drawing_is_metric();
+        let (sheet_grid_on, sheet_spacing) = match self.session.document.get_entity(sheet_handle) {
+            Some(EntityType::Viewport(vp)) => {
+                (vp.status.grid_on, ViewSpacing::of_viewport(vp, metric))
+            }
+            _ => (false, ViewSpacing::of_units(metric)),
         };
         out.push(ViewportInstance {
             handle: Handle::NULL,
@@ -195,6 +203,7 @@ impl Scene {
             render_mode: document::entities::ViewportRenderMode::Wireframe2D,
             active: false,
             grid_on: sheet_grid_on,
+            spacing: sheet_spacing,
             paper_sheet: true,
             sheet_over: false,
         });
@@ -230,6 +239,7 @@ impl Scene {
                 },
                 active: self.session.active_viewport == Some(h),
                 grid_on: vp.status.grid_on,
+                spacing: ViewSpacing::of_viewport(vp, metric),
                 paper_sheet: false,
                 sheet_over: false,
             });
@@ -326,6 +336,9 @@ impl Scene {
         };
         let annotation_scale = self.session.paper_annotation_scale_handle();
         let annotation_all_visible = self.annotation_all_visible();
+        let sheet_frozen = self
+            .sheet_frozen_layers()
+            .map_or(0, |frozen| Self::frozen_layers_sig(&frozen));
         let reuse = {
             let cache = self.caches.paper_sheet_render_cache.borrow();
             if let Some(cache) = cache.get(&self.session.current_layout) {
@@ -333,6 +346,7 @@ impl Scene {
                 // block, and the sheet's annotation scale can hide it.
                 let hatch_memo = std::cell::RefCell::new(std::collections::HashMap::new());
                 if cache.layout == self.session.current_layout
+                    && cache.sheet_frozen == sheet_frozen
                     && cache.selected == selected
                     && cache.paper_bg == self.view_state.paper_bg_color
                     && cache.annotation_scale == annotation_scale
@@ -397,6 +411,7 @@ impl Scene {
                 paper_bg: self.view_state.paper_bg_color,
                 annotation_scale,
                 annotation_all_visible,
+                sheet_frozen,
                 hatches: Arc::clone(&hatches),
                 fill_hosts,
                 wipeouts: Arc::clone(&wipeouts),
@@ -517,11 +532,13 @@ impl Scene {
         // visible set hide here as if frozen — captured once, like the walk
         // never changes within a build.
         let layer_walk = self.render_space_layer_walk(layout_block, None);
+        let sheet_frozen = self.sheet_frozen_layers();
         let layer_hidden = |layer: &str| {
             self.session.document.layers.get(layer).is_some_and(|l| {
                 l.flags.off
                     || l.flags.frozen
                     || layer_walk.is_some_and(|walk| !walk.contains(&l.handle))
+                    || sheet_frozen.as_ref().is_some_and(|frozen| frozen.contains(&l.handle))
             })
         };
         let mut models: Vec<HatchModel> = Vec::new();
@@ -620,10 +637,10 @@ impl Scene {
     }
     pub fn paper_plot_hatches(&self) -> Arc<Vec<HatchModel>> {
         let layout_block = self.current_layout_block_handle();
-
+        let frozen = self.sheet_frozen_layers();
         Arc::new(self.plot_hatches_for_block(
             layout_block,
-            None,
+            frozen.as_ref(),
             self.session.paper_annotation_scale_handle(),
             self.annotation_all_visible(),
             false,
@@ -772,6 +789,26 @@ impl Scene {
         )
     }
 
+    /// The layers frozen in the current layout's sheet viewport (the paper
+    /// itself, id 1): the sheet hides its own objects on them, in that layout
+    /// only. What a viewport onto the model shows follows that viewport's own
+    /// list. `None` in Model, or when the sheet freezes no layer.
+    pub(super) fn sheet_frozen_layers(&self) -> Option<HashSet<Handle>> {
+        if self.session.current_layout == "Model" {
+            return None;
+        }
+        match self
+            .session
+            .document
+            .get_entity(self.current_layout_sheet_viewport_handle())
+        {
+            Some(EntityType::Viewport(sheet)) if !sheet.frozen_layers.is_empty() => {
+                Some(sheet.frozen_layers.iter().copied().collect())
+            }
+            _ => None,
+        }
+    }
+
     /// Paper-layout wipeout fills (paper hit-testing / export). Same rationale as
     /// `paper_canvas_hatches` — only include wipeouts owned by the
     /// active paper layout block, so model wipeouts (drawn through their
@@ -779,9 +816,10 @@ impl Scene {
     /// copy on the paper sheet.
     pub fn paper_canvas_wipeouts(&self) -> Arc<Vec<HatchModel>> {
         let layout_block = self.current_layout_block_handle();
+        let frozen = self.sheet_frozen_layers();
         Arc::new(self.wipeout_models_for_block_graph(
             layout_block,
-            None,
+            frozen.as_ref(),
             self.session.paper_annotation_scale_handle(),
             self.annotation_all_visible(),
             self.view_state.paper_bg_color,
@@ -792,9 +830,10 @@ impl Scene {
 
     pub fn paper_plot_wipeouts(&self) -> Arc<Vec<HatchModel>> {
         let layout_block = self.current_layout_block_handle();
+        let frozen = self.sheet_frozen_layers();
         Arc::new(self.plot_wipeouts_for_block(
             layout_block,
-            None,
+            frozen.as_ref(),
             self.session.paper_annotation_scale_handle(),
             self.annotation_all_visible(),
         ))
@@ -953,6 +992,27 @@ impl Scene {
             Some(EntityType::Viewport(vp)) => vp,
             _ => return None,
         };
+        let view = self.viewport_view(vp_handle)?;
+        self.camera_from_view_mode(
+            vp.view_direction,
+            view.target,
+            view.center,
+            view.height,
+            vp.twist_angle,
+            vp.status.perspective,
+            vp.lens_length,
+        )
+    }
+
+    /// The target, view centre and height a floating viewport's camera is
+    /// made from: its saved view, or the auto-fit's. Kept apart from the
+    /// camera, which holds its height in f32, for what measures through the
+    /// viewport ([`Scene::viewport_frame`]).
+    pub(super) fn viewport_view(&self, vp_handle: Handle) -> Option<ViewportView> {
+        let vp = match self.session.document.get_entity(vp_handle) {
+            Some(EntityType::Viewport(vp)) => vp,
+            _ => return None,
+        };
 
         // Floating-viewport–specific step: decide saved-view vs auto-fit, then
         // hand the effective view to the shared `camera_from_view` decoder so
@@ -1020,20 +1080,25 @@ impl Scene {
         // sits far away — that case still falls through to the overlap test.
         let center_set = vp.view_center.x.abs() > 1e-6 || vp.view_center.y.abs() > 1e-6;
 
-        if let Some(cam) = self.camera_from_view_mode(
-            vp.view_direction,
-            vp.view_target,
-            document::types::Vector2 {
+        let saved = ViewportView {
+            target: vp.view_target,
+            center: document::types::Vector2 {
                 x: vp.view_center.x,
                 y: vp.view_center.y,
             },
-            saved_h,
+            height: saved_h,
+        };
+        if let Some(cam) = self.camera_from_view_mode(
+            vp.view_direction,
+            saved.target,
+            saved.center,
+            saved.height,
             vp.twist_angle,
             vp.status.perspective,
             vp.lens_length,
         ) {
             if target_set || !center_set {
-                return Some(cam);
+                return Some(saved);
             }
             let half_h = saved_h * 0.5;
             let half_w = half_h * aspect_d;
@@ -1069,7 +1134,7 @@ impl Scene {
                 && ty + half_h >= by0
                 && ty - half_h <= by1;
             if overlaps {
-                return Some(cam);
+                return Some(saved);
             }
         }
 
@@ -1080,15 +1145,12 @@ impl Scene {
             y: cy,
             z: vp.view_target.z,
         };
-        self.camera_from_view_mode(
-            vp.view_direction,
-            tgt,
-            document::types::Vector2::ZERO,
-            fit_h,
-            vp.twist_angle,
-            vp.status.perspective,
-            vp.lens_length,
-        )
+        // A view no camera can be made from has none (`camera_from_view_mode`).
+        (fit_h.abs() >= 1e-9).then_some(ViewportView {
+            target: tgt,
+            center: document::types::Vector2::ZERO,
+            height: fit_h,
+        })
     }
 
     /// Collect model-space WireModels visible through `vp_handle`, respecting
@@ -1117,7 +1179,7 @@ impl Scene {
 
         let scale_handle = self.viewport_scale_handle(vp_handle);
         self.tessellation.viewport_complex_lt
-            .set(self.viewport_complex_lt_factor(vp_handle, false));
+            .set(self.viewport_complex_lt(vp_handle, false));
         let wires = self.resident_wires_for(&self.view_spec(
             self.model_space_block_handle(),
             Some(self.viewport_annotation_multiplier(vp_handle)),
@@ -1213,9 +1275,11 @@ impl Scene {
     ///
     /// A block reference is drawn from definitions shared by every viewport,
     /// so the lines its members draw on a frozen layer come along with it.
-    /// Each such line knows the layer it shows on (`effective_layer`); a copy
-    /// of a block drawn as a stub is expanded only when its definition holds
-    /// one.
+    /// Each such line knows the layer it shows on (`effective_layer`) and the
+    /// layers of the references and dimensions inside the block it is drawn
+    /// through (`container_layers`): a layer frozen here hides it if it is
+    /// any of them. A copy of a block drawn as a stub is expanded only when
+    /// its definition holds one.
     fn without_viewport_frozen_members(
         &self,
         viewport: Handle,
@@ -1387,10 +1451,11 @@ impl Scene {
             changes.len() <= LIMIT
         };
         for (&handle, &(start, len)) in before_ranges {
+            let (start, len) = (start as usize, len as usize);
             let old = &before[start..start + len];
             match layout.ranges.get(&handle) {
                 Some(&(new_start, new_len)) => {
-                    let new = &kept[new_start..new_start + new_len];
+                    let new = &kept[new_start as usize..new_start as usize + new_len as usize];
                     if !same_run(old, new) && !note(handle, ChangeKind::Modified, old, new) {
                         return;
                     }
@@ -1403,6 +1468,7 @@ impl Scene {
             }
         }
         for (&handle, &(start, len)) in &layout.ranges {
+            let (start, len) = (start as usize, len as usize);
             if !before_ranges.contains_key(&handle)
                 && !note(handle, ChangeKind::Added, &[], &kept[start..start + len])
             {
@@ -1410,8 +1476,8 @@ impl Scene {
             }
         }
         // The synthesized markers at the tail have no object to patch.
-        if before.len() - before_ranges.values().map(|&(_, len)| len).sum::<usize>()
-            != kept.len() - layout.ranges.values().map(|&(_, len)| len).sum::<usize>()
+        if before.len() - before_ranges.values().map(|&(_, len)| len as usize).sum::<usize>()
+            != kept.len() - layout.ranges.values().map(|&(_, len)| len as usize).sum::<usize>()
         {
             return;
         }
@@ -1473,6 +1539,7 @@ impl Scene {
         let mut layout = entry.layout.take()?;
         for (handle, _) in patch.changes.iter() {
             if let Some((start, len)) = layout.ranges.remove(handle) {
+                let (start, len) = (start as usize, len as usize);
                 for slot in &mut wires[start..start + len] {
                     *slot = crate::scene::resident_wires::blank_resident_wire();
                 }
@@ -1480,9 +1547,14 @@ impl Scene {
             }
             if let Some(run) = patch.runs.get(handle).filter(|run| !run.is_empty()) {
                 let at = layout.marker_start;
+                let (Ok(at_u32), Ok(len_u32)) =
+                    (u32::try_from(at), u32::try_from(run.len()))
+                else {
+                    return None;
+                };
                 wires.splice(at..at, run.iter().cloned());
                 layout.marker_start += run.len();
-                layout.ranges.insert(*handle, (at, run.len()));
+                layout.ranges.insert(*handle, (at_u32, len_u32));
             }
         }
         if layout.blanks > wires.len() / 2 {
@@ -1512,44 +1584,33 @@ impl Scene {
     /// glyphs are geometry, so a new factor means a new resident set: it follows
     /// the viewport's scale only once the view has stopped moving, unless
     /// `settle` asks for the current one. A drawing with no complex linetype gets
-    /// `None`, which leaves its resident set alone.
+    /// `None`, which leaves its resident set alone. The rest of the bake is
+    /// [`Scene::viewport_complex_lt`]'s.
     pub(super) fn viewport_complex_lt_factor(
         &self,
         vp_handle: Handle,
         settle: bool,
     ) -> Option<f32> {
-        if !crate::catalog::linetypes::defines_complex_lt(&self.session.document) {
-            return None;
-        }
-        let current = self.viewport_psltscale_factor(vp_handle)?;
-        let mut baked = self.tessellation.viewport_complex_lt_baked.borrow_mut();
-        match baked.get(&vp_handle) {
-            Some(&factor) if factor == current || (!settle && self.navigating_lod()) => {
-                Some(factor)
-            }
-            _ => {
-                baked.insert(vp_handle, current);
-                // Hit-testing reads the projected copy of the old set.
-                self.caches.paper_projected_cache.borrow_mut().remove(&vp_handle);
-                Some(current)
-            }
-        }
+        self.viewport_complex_lt(vp_handle, settle).map(|lt| lt.factor)
     }
 
-    /// The factor on complex linetypes for a tessellation pass: the viewport's
-    /// PSLTSCALE factor, else 1 for any other viewport content.
-    pub(super) fn viewport_lt_for(&self, anno_scale_override: Option<f32>) -> Option<f32> {
+    /// How complex linetypes are walked in a tessellation pass: as the
+    /// viewport's bake says, else at factor 1 for any other viewport content.
+    pub(super) fn viewport_lt_for(
+        &self,
+        anno_scale_override: Option<f32>,
+    ) -> Option<crate::scene::viewport_walk::ViewportLt> {
         self.tessellation.viewport_complex_lt
             .get()
-            .or(anno_scale_override.map(|_| 1.0))
+            .or(anno_scale_override.map(|_| crate::scene::viewport_walk::ViewportLt::plain(1.0)))
     }
 
-    /// Part of the resident memo's guard: what the memo holds is baked at this
-    /// factor.
+    /// Part of the resident memo's guard: what the memo holds is baked as
+    /// this says.
     pub(super) fn viewport_complex_lt_guard(&self) -> u64 {
         self.tessellation.viewport_complex_lt
             .get()
-            .map_or(0, |factor| (factor.to_bits() as u64 + 1).rotate_left(31))
+            .map_or(0, |lt| lt.key().wrapping_add(1).rotate_left(31))
     }
 
     /// Resident model wires for a paper content viewport. Just the unified
@@ -1746,9 +1807,27 @@ fn frozen_wires_layout(wires: &[WireModel]) -> Option<FrozenWiresLayout> {
         }
         // An object whose wires are not side by side cannot be patched by
         // its run: leave the set to the full filter.
-        if layout.ranges.insert(Handle::new(value), (start, index - start)).is_some() {
+        if layout
+            .ranges
+            .insert(
+                Handle::new(value),
+                (u32::try_from(start).ok()?, u32::try_from(index - start).ok()?),
+            )
+            .is_some()
+        {
             return None;
         }
     }
     Some(layout)
+}
+
+/// The view a floating viewport's camera is made from ([`Scene::viewport_view`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ViewportView {
+    /// WCS point the view looks at.
+    pub target: document::types::Vector3,
+    /// Offset of the view's centre from `target`, in the view plane.
+    pub center: document::types::Vector2,
+    /// Model units shown across the viewport's height.
+    pub height: f64,
 }

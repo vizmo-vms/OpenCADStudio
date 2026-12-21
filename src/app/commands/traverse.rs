@@ -199,6 +199,12 @@ impl OpenCADStudio {
         if owner == cur {
             return Task::none();
         }
+        // Reopened at start (the settings kept it open) while the Start page
+        // showed: it belongs to the first drawing shown, not to the Start
+        // page (#4892).
+        if p.traverse.open && self.tabs.iter().any(|t| t.id == owner && t.is_start) {
+            return Task::none();
+        }
         let was_open = p.traverse.open;
         let mine = p.traverse_docs.remove(&cur).unwrap_or_default();
         let theirs = std::mem::replace(&mut p.traverse, mine);
@@ -278,7 +284,14 @@ impl OpenCADStudio {
 
     pub(crate) fn on_traverse(&mut self, m: TraverseMsg) -> Task<Message> {
         let t = &mut self.palettes.traverse;
-        if !matches!(m, TraverseMsg::Edit(..) | TraverseMsg::ToggleMenu(_) | TraverseMsg::GridScrolled(_) | TraverseMsg::ScrollGrid(_)) {
+        if !matches!(
+            m,
+            TraverseMsg::Edit(..)
+                | TraverseMsg::ToggleMenu(_)
+                | TraverseMsg::GridScrolled(_)
+                | TraverseMsg::RowsScrolled(..)
+                | TraverseMsg::ScrollGrid(_)
+        ) {
             t.menu = None;
         }
         match m {
@@ -287,6 +300,10 @@ impl OpenCADStudio {
                     iced::widget::Id::new(crate::ui::traverse_editor::HEADER_SCROLL),
                     iced::widget::scrollable::AbsoluteOffset { x, y: 0.0 },
                 );
+            }
+            TraverseMsg::RowsScrolled(x, view) => {
+                t.list_keys.view = Some(view);
+                return self.on_traverse(TraverseMsg::GridScrolled(x));
             }
             // A scroll set by a program does not report itself, so the
             // headings are moved here as the rows' own report would.
@@ -424,11 +441,14 @@ impl OpenCADStudio {
                     self.traverse_zoom();
                     self.traverse_labels();
                 }
+                self.palettes.traverse.list_keys.active = true;
             }
+            TraverseMsg::Step(direction) => return self.traverse_step(direction),
             TraverseMsg::Focus(k, c) => {
                 // Measured: choosing a cell opens it for editing with its
                 // value selected (the grid edits on entering a cell).
                 let task = self.on_traverse(TraverseMsg::Select(k));
+                self.palettes.traverse.list_keys.active = false;
                 let id = crate::ui::traverse_editor::cell_id(k, c);
                 return Task::batch([task, iced::widget::operation::focus(id.clone()), iced::widget::operation::select_all(id)]);
             }
@@ -453,6 +473,7 @@ impl OpenCADStudio {
                 }
                 t.editing = Some((k, c));
                 t.selected = k;
+                t.list_keys.active = false;
                 if previous.is_some_and(|p| p.0 != k) {
                     self.traverse_redraw();
                 }

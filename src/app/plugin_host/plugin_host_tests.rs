@@ -832,6 +832,21 @@ mod host_tables;
 
 mod staged_entity_lifecycle;
 
+/// Whether a digest matches the expected one, field by field (separated by
+/// spaces). An expected field `name*` matches any field that starts with
+/// `name`: a value the reader measures with the fonts the machine has.
+fn digest_matches(actual: &str, expected: &str) -> bool {
+    let (actual, expected): (Vec<&str>, Vec<&str>) =
+        (actual.split(' ').collect(), expected.split(' ').collect());
+    actual.len() == expected.len()
+        && actual.iter().zip(&expected).all(|(actual, expected)| {
+            actual == expected
+                || expected
+                    .strip_suffix('*')
+                    .is_some_and(|name| actual.starts_with(name))
+        })
+}
+
 /// One scripted lifecycle shared by the mesh kinds: create, edit,
 /// reject, save/reopen both formats, re-edit, delete, undo/redo.
 struct MeshCase {
@@ -846,6 +861,7 @@ struct MeshCase {
     expect_reedited: &'static str,
     /// Digest a DXF reopen yields when the engine loses a field (empty:
     /// same as DWG). A canary that fails once the engine round-trips it.
+    /// A field written `name*` matches any value (see [`digest_matches`]).
     expect_edited_dxf: &'static str,
     expect_reedited_dxf: &'static str,
     /// Same idea for DWG (empty: same as the in-session digest).
@@ -1118,7 +1134,7 @@ fn run_mesh_lifecycle(case: &MeshCase) {
             case.expect_edited
         };
         match document.get_entity(handle) {
-            Some(entity) if (case.digest)(entity) == expected_digest => {}
+            Some(entity) if digest_matches(&(case.digest)(entity), expected_digest) => {}
             Some(entity) => gaps.push(format!("{format}: {}", (case.digest)(entity))),
             None => gaps.push(format!("{format}: entity missing")),
         }
@@ -1150,10 +1166,10 @@ fn run_mesh_lifecycle(case: &MeshCase) {
         } else {
             case.expect_reedited
         };
-        assert_eq!(
-            (case.digest)(reopened.get_entity(handle).unwrap()),
-            expected_digest,
-            "{name}"
+        let digest = (case.digest)(reopened.get_entity(handle).unwrap());
+        assert!(
+            digest_matches(&digest, expected_digest),
+            "{name}: {digest} != {expected_digest}"
         );
     }
 
@@ -4277,6 +4293,7 @@ fn shared_document_view_read_then_write_xdata_roundtrip() {
     assert!(matches!(got.values[0], XDataValue::Integer32(123)));
 }
 
+mod civil_create;
 mod layer_management;
 
 #[test]
@@ -7748,8 +7765,8 @@ fn op_invoke_entity_create_refuses_bad_field_keys_and_an_all_refused_request() {
                         r#""/civil/glyph":"x"}}"#,
                     ),
                 ),
-                item(2, r#"{"kind":"cogo_point","params":{"/common/layer":"Walls"}}"#),
-                item(3, r#"{"kind":"cogo_point","params":{"/civil/name":"P1"}}"#),
+                item(2, r#"{"kind":"cogo_point","params":{"/civil/position":[0,0,null],"/common/layer":"Walls"}}"#),
+                item(3, r#"{"kind":"cogo_point","params":{"/civil/position":[0,0,null],"/civil/name":"   "}}"#),
                 item(4, r#"{"kind":"cogo_point","params":{"/common/handle":"1F"}}"#),
                 item(5, r#"{"kind":"alignment","params":{}}"#),
                 item(6, r#"{"kind":"tin_surface","params":{"/civil/name":""}}"#),
@@ -7792,9 +7809,9 @@ fn op_invoke_entity_create_refuses_bad_field_keys_and_an_all_refused_request() {
     assert_eq!(errors(0)[0].path, "/from_entity");
     assert_eq!(errors(1)[0].code, "UnknownField");
     assert_eq!(errors(1)[0].path, "/civil/glyph");
-    assert_eq!(errors(2)[0].code, "NotServedByCreate");
+    assert_eq!(errors(2)[0].code, "UnknownLayer");
     assert_eq!(errors(2)[0].path, "/common/layer");
-    assert_eq!(errors(3)[0].code, "NotServedByCreate");
+    assert_eq!(errors(3)[0].code, "InvalidValue");
     assert_eq!(errors(3)[0].path, "/civil/name");
     // A given handle carries the boundary's own code.
     assert_eq!(errors(4)[0].code, "HostAssignedField");
@@ -12771,4 +12788,93 @@ fn plugin_stage_teardown_on_the_deadline_and_at_plugin_death() {
         before,
         "teardown changes nothing persisted"
     );
+}
+
+/// LISP `(command ...)` lines as the plugin sends them: a quoted word is one
+/// answer, spaces and all, and -HATCH and -GROUP take their answers in the
+/// order routines write them (#5220, #5221, #5222).
+#[test]
+fn command_lines_keep_quoted_words_and_drive_dash_hatch_and_dash_group() {
+    use document::objects::ObjectType;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    assert!(host.execute_command("PLINE 0,0 10,0 10,10 0,10 C\n"));
+    let square = host
+        .document()
+        .entities()
+        .last()
+        .map(|entity| entity.common().handle.value())
+        .expect("the square");
+
+    assert!(host.execute_command(&format!(
+        "-HATCH _P ANSI38 1 0 _S 0x{square:X} ENTER ENTER"
+    )));
+    let hatches = host
+        .document()
+        .entities()
+        .filter(|entity| matches!(entity, document::EntityType::Hatch(_)))
+        .count();
+    assert_eq!(hatches, 1, "-HATCH made no hatch: {:?}", host.app.command_line.last_error);
+    assert!(host.app.tabs[0].active_cmd.is_none());
+
+    // The whole line at once, and the answers after the command started.
+    assert!(host.execute_command(&format!(
+        "-GROUP _C \"Beam 1\" \"Top bars\" 0x{square:X} ENTER"
+    )));
+    assert!(host.execute_command("-GROUP"));
+    assert!(host.execute_command(&format!("_C * \"\" 0x{square:X} ENTER")));
+    let groups: Vec<(String, String, bool, usize)> = host
+        .document()
+        .objects
+        .values()
+        .filter_map(|object| match object {
+            ObjectType::Group(group) => Some((
+                group.name.clone(),
+                group.description.clone(),
+                group.unnamed,
+                group.entities.len(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        groups.contains(&("Beam 1".to_string(), "Top bars".to_string(), false, 1)),
+        "{groups:?}"
+    );
+    assert!(
+        groups.iter().any(|(name, _, unnamed, count)| name.starts_with("*A") && *unnamed && *count == 1),
+        "{groups:?}"
+    );
+
+    assert!(host.execute_command("-GROUP _REN \"Beam 1\" \"Beam A\"\n"));
+    assert!(host.document().objects.values().any(
+        |object| matches!(object, ObjectType::Group(group) if group.name == "Beam A")
+    ));
+}
+
+/// The drawing's file variables, a drawing never saved being in the
+/// Documents folder (#5223).
+#[test]
+fn drawing_file_variables_of_an_unsaved_drawing() {
+    use ocs_plugin_api::host::HostSettingValue;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let host = HostSession::new(&mut app, 0);
+    assert!(matches!(
+        host.system_variable("DWGPREFIX"),
+        Some(HostSettingValue::Text(prefix)) if prefix.ends_with(std::path::MAIN_SEPARATOR)
+    ));
+    assert!(matches!(
+        host.system_variable("DWGNAME"),
+        Some(HostSettingValue::Text(name)) if name == "Drawing1.dwg"
+    ));
+    assert!(matches!(
+        host.system_variable("DWGTITLED"),
+        Some(HostSettingValue::Number(n)) if n == 0.0
+    ));
+    assert!(matches!(
+        host.system_variable("PRODUCT"),
+        Some(HostSettingValue::Text(name)) if name == "OpenCAD Studio"
+    ));
 }

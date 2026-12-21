@@ -124,6 +124,44 @@ pub fn save_visibility_name(
     }
 }
 
+/// Update the cached visibility grip point on a reference, creating the record
+/// with `fallback_name` when no visibility cache exists yet.
+pub fn save_visibility_point(
+    doc: &mut Document,
+    insert: Handle,
+    id: i32,
+    point: document::types::Vector3,
+    fallback_name: &str,
+) {
+    let handle = match cache(doc, insert, id) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => {
+            save_visibility_name(doc, insert, id, point, fallback_name);
+            return;
+        }
+        Err(_) => return,
+    };
+    let Some(ObjectType::XRecord(record)) = doc.objects.get_mut(&handle) else {
+        return;
+    };
+    if let Some(XRecordValue::Point3D(x, y, z)) = record
+        .entries
+        .iter_mut()
+        .find_map(|entry| matches!(entry.value, XRecordValue::Point3D(..)).then_some(&mut entry.value))
+    {
+        *x = point.x;
+        *y = point.y;
+        *z = point.z;
+    } else {
+        record.entries.push(XRecordEntry::new(
+            10,
+            XRecordValue::Point3D(point.x, point.y, point.z),
+        ));
+    }
+    record.raw_data.clear();
+    record.raw_dwg_data = None;
+}
+
 pub fn clear_canonical_inputs(doc: &mut Document, insert: Handle) {
     crate::entities::dispatch::set_entity_xdata(doc, insert, super::flip_graph::INPUTS, None);
 }
@@ -332,6 +370,36 @@ pub fn action_grips(
     grips
 }
 
+/// A state governs the definition, but the displayed value belongs to the INSERT.
+pub fn update_attribute_visibility(doc: &mut Document, insert: Handle, index: usize) {
+    let Some((_, parameter)) = doc.dynamic_visibility_for_insert(insert) else {
+        return;
+    };
+    let Some(state) = parameter.states.get(index) else {
+        return;
+    };
+    let mut flags = parameter
+        .all_blocks
+        .iter()
+        .filter_map(|h| {
+            let EntityType::AttributeDefinition(def) = doc.get_entity(*h)? else {
+                return None;
+            };
+            Some((def.tag.clone(), !state.visible_blocks.contains(h)))
+        })
+        .collect::<Vec<_>>();
+    if let Some(EntityType::Insert(reference)) = doc.get_entity_mut(insert) {
+        for attr in &mut reference.attributes {
+            if let Some(i) = flags
+                .iter()
+                .position(|(tag, _)| tag.eq_ignore_ascii_case(&attr.tag))
+            {
+                attr.common.invisible = flags.remove(i).1;
+            }
+        }
+    }
+}
+
 /// Whether the reference's visibility state shows a parameter. States saved
 /// by other CAD programs list the parameters they show; a definition whose
 /// states list none (as this program's authoring leaves them) shows all.
@@ -529,6 +597,67 @@ pub fn action_base(
     Ok(None)
 }
 
+/// Native `(1071, 1071)` class signature tags stored at the head of
+/// `AppDataCache/ACAD_ENHANCEDBLOCKDATA/<node_id>` XRecords.
+fn object_class_tags(doc: &Document, handle: Handle) -> (i32, i32) {
+    match doc.objects.get(&handle) {
+        Some(ObjectType::BlockVisibilityParameter(_)) => (135_625_452, 184_556_386),
+        Some(ObjectType::DynamicBlock(object)) => match &object.data {
+            DynamicBlockData::LinearParameter(_) => (18_597_260, 25_303_744),
+            DynamicBlockData::FlipParameter(_) => (6_887_019, 9_372_877),
+            DynamicBlockData::ScaleAction(_) => (2_551_693, 3_435_815),
+            DynamicBlockData::AlignmentParameter(_) => (82_446_124, 112_284_408),
+            DynamicBlockData::BasePointParameter(_) => (82_437_801, 112_294_725),
+            DynamicBlockData::VerticalConstraintParameter(_) => (758_938_381, 1_206_874_891),
+            DynamicBlockData::HorizontalConstraintParameter(_) => (105_960_582, 676_247_459),
+            _ => (0, 0),
+        },
+        _ => (0, 0),
+    }
+}
+
+fn object_eval_node_id(doc: &Document, handle: Handle) -> Option<i32> {
+    match doc.objects.get(&handle)? {
+        ObjectType::BlockVisibilityParameter(p) => Some(p.eval_node_id),
+        ObjectType::DynamicBlock(object) => match &object.data {
+            DynamicBlockData::LinearParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::FlipParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::ScaleAction(a) => Some(a.action.action.element.eval.node_id),
+            DynamicBlockData::AlignmentParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::BasePointParameter(p) => Some(p.parameter.parameter.element.eval.node_id),
+            DynamicBlockData::VerticalConstraintParameter(p) => {
+                Some(p.constraint.parameter.parameter.element.eval.node_id)
+            }
+            DynamicBlockData::HorizontalConstraintParameter(p) => {
+                Some(p.constraint.parameter.parameter.element.eval.node_id)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn node_class_tags(doc: &Document, insert: Handle, node_id: i32) -> (i32, i32) {
+    let Some(def) = definition(doc, insert) else {
+        return (0, 0);
+    };
+    let Ok(Some(graph)) = authoring::graph(doc, def) else {
+        return (0, 0);
+    };
+    let Some(ObjectType::DynamicBlock(object)) = doc.objects.get(&graph) else {
+        return (0, 0);
+    };
+    let DynamicBlockData::EvaluationGraph(graph) = &object.data else {
+        return (0, 0);
+    };
+    graph
+        .nodes
+        .iter()
+        .find(|node| object_eval_node_id(doc, node.expression) == Some(node_id))
+        .map(|node| object_class_tags(doc, node.expression))
+        .unwrap_or((0, 0))
+}
+
 pub fn save_action_base(
     doc: &mut Document,
     insert: Handle,
@@ -538,6 +667,7 @@ pub fn save_action_base(
     if !base.is_finite() {
         return Err("The action base point must be finite.");
     }
+    let (tag_a, tag_b) = node_class_tags(doc, insert, node_id);
     let mut owner = doc.ensure_extension_dictionary(insert);
     for key in [
         "AcDbBlockRepresentation",
@@ -573,8 +703,8 @@ pub fn save_action_base(
         r.reactors.push(owner);
         r.cloning_flags = document::objects::DictionaryCloningFlags::KeepExisting;
         r.entries = vec![
-            XRecordEntry::int32(1071, 0),
-            XRecordEntry::int32(1071, 0),
+            XRecordEntry::int32(1071, tag_a),
+            XRecordEntry::int32(1071, tag_b),
             XRecordEntry::int16(70, 25),
             XRecordEntry::int16(70, 104),
             XRecordEntry::new(10, XRecordValue::Point3D(base.x, base.y, base.z)),
@@ -832,10 +962,11 @@ fn ensure_record(
 }
 
 fn ensure_cache(doc: &mut Document, insert: Handle, p: &Parameter) -> Result<Handle, &'static str> {
+    let (tag_a, tag_b) = object_class_tags(doc, p.handle);
     ensure_record(doc, insert, p.id, || {
         let mut entries = vec![
-            XRecordEntry::int32(1071, 0),
-            XRecordEntry::int32(1071, 0),
+            XRecordEntry::int32(1071, tag_a),
+            XRecordEntry::int32(1071, tag_b),
             XRecordEntry::int16(70, 25),
             XRecordEntry::int16(70, 104),
         ];
@@ -1126,12 +1257,82 @@ fn midpoint_frame(
     })
 }
 
+/// Where a reference's representation lies against its definition. A
+/// representation AutoCAD saved after a Stretch carried the base point keeps
+/// that point at its origin: the geometry and the parameter frames it stores
+/// are shifted back by the base point's move. Measured on a member no action
+/// edits (zero for a representation in the definition's own coordinates,
+/// which is how evaluation writes them).
+pub fn representation_offset(doc: &Document, insert: Handle, def: Handle) -> DVec3 {
+    let Some(EntityType::Insert(reference)) = doc.get_entity(insert) else {
+        return DVec3::ZERO;
+    };
+    let Some(representation) = doc
+        .block_records
+        .get(&reference.block_name)
+        .filter(|record| record.handle != def)
+    else {
+        return DVec3::ZERO;
+    };
+    let edited = super::actions(doc, def)
+        .iter()
+        .flat_map(|(_, action, _, _)| action.dependencies.iter().copied())
+        .collect::<std::collections::BTreeSet<_>>();
+    // Only a base point an action carries moves the representation.
+    if !crate::scene::block_basepoint::parameter(doc, def)
+        .is_some_and(|(handle, _)| edited.contains(&handle))
+    {
+        return DVec3::ZERO;
+    }
+    let copies = authoring::members(doc, representation.handle)
+        .into_iter()
+        .filter_map(|handle| Some((authoring::element_id(doc.get_entity(handle)?)?, handle)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for member in authoring::members(doc, def) {
+        if edited.contains(&member) {
+            continue;
+        }
+        let Some(original) = doc.get_entity(member) else {
+            continue;
+        };
+        let Some(copy) = authoring::element_id(original)
+            .and_then(|id| copies.get(&id))
+            .and_then(|handle| doc.get_entity(*handle))
+        else {
+            continue;
+        };
+        let (Ok(from), Ok(to)) = (
+            super::stretch::control_points(original),
+            super::stretch::control_points(copy),
+        ) else {
+            continue;
+        };
+        let Some(shift) = from.first().zip(to.first()).map(|(a, b)| *a - *b) else {
+            continue;
+        };
+        let tolerance = 1e-9 * (1.0 + shift.length());
+        if from.len() == to.len()
+            && from
+                .iter()
+                .zip(&to)
+                .all(|(a, b)| (*a - *b - shift).length() <= tolerance)
+        {
+            return shift;
+        }
+    }
+    DVec3::ZERO
+}
+
 pub fn load_frames(
     doc: &Document,
     evaluated: &mut Document,
     insert: Handle,
     parameters: &[Parameter],
 ) -> Result<std::collections::BTreeMap<Handle, ParameterFrame>, &'static str> {
+    let shift = parameters
+        .first()
+        .and_then(|_| definition(doc, insert))
+        .map_or(DVec3::ZERO, |def| representation_offset(doc, insert, def));
     let mut frames = std::collections::BTreeMap::new();
     for p in parameters {
         let (frame, value) = if p.flip {
@@ -1142,10 +1343,16 @@ pub fn load_frames(
             let v = value(doc, insert, p).unwrap_or(Value::Flip(false));
             (f, v)
         } else {
-            let frame = frame(doc, insert, p).unwrap_or(ParameterFrame {
-                base: p.base,
-                end: p.end,
-            });
+            let frame = match frame(doc, insert, p) {
+                Ok(frame) => ParameterFrame {
+                    base: frame.base + shift,
+                    end: frame.end + shift,
+                },
+                Err(_) => ParameterFrame {
+                    base: p.base,
+                    end: p.end,
+                },
+            };
             (frame, Value::Point(frame.end))
         };
         frames.insert(p.handle, frame);
@@ -1285,7 +1492,10 @@ fn evaluate_input(
     let shown = frames.clone();
     unwind_carried(doc, &carriers, &parameters, &mut evaluated, &mut frames)?;
     let plan = super::flip_frames::Plan::new(doc, def);
-    let unwind = |point| super::carry::unwind_point(doc, &carriers, &shown, parameter, point);
+    let shift = representation_offset(doc, insert, def);
+    let unwind = |point: DVec3| {
+        super::carry::unwind_point(doc, &carriers, &shown, parameter, point + shift)
+    };
     let mut input = match requested {
         Some(frame) => Value::Frame {
             base: unwind(frame.base)?,
@@ -1329,7 +1539,7 @@ fn evaluate_input(
             frame.end = end;
         }
     }
-    let action_bases = update_action_bases(
+    let mut action_bases = update_action_bases(
         doc,
         insert,
         def,
@@ -1371,6 +1581,30 @@ fn evaluate_input(
     }
     let mut result = materialize(doc, insert, def, &evaluated)?;
     save_resolved_frames(&mut result, &parameters, insert, &resolved_frames)?;
+    // Evaluation discounts the previous Move transport from a dependent
+    // scale pivot. Persist the new transport alongside the resolved frame.
+    let actions = super::actions(doc, def);
+    for (handle, pivot) in &mut action_bases {
+        let Some((_, _, _, owner)) = actions.iter().find(|a| a.0 == *handle) else {
+            continue;
+        };
+        let Some(p) = parameters.iter().find(|p| p.id == *owner) else {
+            continue;
+        };
+        let carried = actions.iter().any(|(_, action, kind, _)| {
+            *kind == Kind::Move
+                && action.dependencies.contains(&p.handle)
+                && action.action_ids.contains(owner)
+        });
+        if carried {
+            if let (Some(old), Some(new)) = (
+                previous_frames.get(&p.handle),
+                resolved_frames.get(&p.handle),
+            ) {
+                *pivot += new.base - old.base;
+            }
+        }
+    }
     save_action_bases(&mut result, insert, def, &action_bases)?;
     // Newly generated representation members (array copies) inherit the
     // definition's first-state invisibility; reapply this reference's
@@ -1598,83 +1832,57 @@ pub fn reset(doc: &Document, insert: Handle) -> Result<Option<Document>, &'stati
     let def = doc
         .dynamic_definition_for_insert(insert)
         .ok_or("Select a dynamic block reference.")?;
-    let parameters = all_parameters(doc, def);
-    let default = |parameter: &Parameter| {
-        if parameter.flip {
-            Value::Flip(false)
-        } else {
-            Value::Point(parameter.end)
-        }
+    let def_name = doc
+        .block_records
+        .iter()
+        .find(|record| record.handle == def)
+        .map(|record| record.name.clone())
+        .ok_or("The dynamic block definition is unavailable.")?;
+    let is_anonymous = match doc.get_entity(insert) {
+        Some(EntityType::Insert(ins)) => !ins.block_name.eq_ignore_ascii_case(&def_name),
+        _ => return Err("Select a block reference."),
     };
-    let history = match table_history_owner(doc, insert)? {
-        Some(owner) => entry(doc, owner, "ACAD_ENHANCEDBLOCKHISTORY")?,
-        None => None,
-    };
-    let unchanged = parameters.iter().all(|p| {
-        if p.flip {
-            value(doc, insert, p).ok() == Some(default(p))
-                && frame(doc, insert, p).ok()
-                    == Some(ParameterFrame {
-                        base: p.base,
-                        end: p.end,
-                    })
-        } else {
-            frame(doc, insert, p).ok()
-                == Some(ParameterFrame {
-                    base: p.base,
-                    end: p.end,
-                })
-        }
-    }) && (crate::scene::block_visibility::parameter(doc, def).is_none()
-        || super::representation::visibility_state(doc, doc, def, insert) == Some(0))
-        && history.is_none()
-        && load_action_bases(doc, insert, def)?.is_empty()
-        && doc.get_entity(insert).is_none_or(|entity| {
-            entity
-                .common()
-                .extended_data
-                .get_record(super::flip_graph::INPUTS)
-                .is_none()
-        });
-    if unchanged {
+    let rep_dict = doc
+        .get_entity(insert)
+        .and_then(|e| e.common().xdictionary_handle)
+        .and_then(|xdict| entry(doc, xdict, "AcDbBlockRepresentation").ok().flatten());
+    let has_rep_etag = doc.get_entity(insert).is_some_and(|entity| {
+        entity
+            .common()
+            .extended_data
+            .get_record("AcDbBlockRepETag")
+            .is_some()
+    });
+    let has_canonical_inputs = doc.get_entity(insert).is_some_and(|entity| {
+        entity
+            .common()
+            .extended_data
+            .get_record(super::flip_graph::INPUTS)
+            .is_some()
+    });
+    if !is_anonymous && rep_dict.is_none() && !has_rep_etag && !has_canonical_inputs {
         return Ok(None);
     }
-    let mut evaluated = doc.clone();
-    for p in &parameters {
-        super::set_value(&mut evaluated, p, default(p))?;
+    let mut result = doc.clone();
+    if let Some(EntityType::Insert(ins)) = result.get_entity_mut(insert) {
+        ins.block_name = def_name;
     }
-    super::rebuild(&mut evaluated, doc, def)?;
-    let mut result = materialize(doc, insert, def, &evaluated)?;
-    for p in &parameters {
-        if p.flip {
-            save(&mut result, insert, p, default(p))?;
-            save_frame(
-                &mut result,
-                insert,
-                p,
-                ParameterFrame {
-                    base: p.base,
-                    end: p.end,
-                },
-            )?;
-        } else {
-            save_frame(
-                &mut result,
-                insert,
-                p,
-                ParameterFrame {
-                    base: p.base,
-                    end: p.end,
-                },
-            )?;
+    if let Some(rep_handle) = rep_dict {
+        if let Some(xdict) = result
+            .get_entity(insert)
+            .and_then(|e| e.common().xdictionary_handle)
+        {
+            if let Some(ObjectType::Dictionary(dictionary)) = result.objects.get_mut(&xdict) {
+                dictionary.entries.retain(|(_, h)| *h != rep_handle);
+            }
         }
+        remove_owned_cache(&mut result, rep_handle);
     }
-    if crate::scene::block_visibility::parameter(&result, def).is_some() {
-        super::representation::apply_visibility(&mut result, def, insert, 0)?;
-    }
-    clear_table_history(&mut result, insert, history)?;
+    crate::entities::dispatch::set_entity_xdata(&mut result, insert, "AcDbBlockRepETag", None);
     clear_canonical_inputs(&mut result, insert);
-    clear_action_bases(&mut result, insert, def)?;
+    if crate::scene::block_visibility::parameter(&result, def).is_some() {
+        update_attribute_visibility(&mut result, insert, 0);
+    }
     Ok(Some(result))
 }
 
@@ -2150,7 +2358,8 @@ pub fn materialize(
         let Some(EntityType::Insert(original)) = doc.get_entity(insert) else {
             unreachable!()
         };
-        let old = crate::scene::render_graph::block_base_point(doc, &original.block_name);
+        let old = crate::scene::render_graph::block_base_point(doc, &original.block_name)
+            + native(representation_offset(doc, insert, def));
         let source_name = doc
             .block_records
             .iter()
@@ -2198,7 +2407,89 @@ pub fn materialize(
             }
         }
     }
+    update_attribute_positions(doc, &mut scene.session.document, insert);
     Ok(scene.session.document)
+}
+
+// ATTRIBs live in drawing coordinates and retain their own value and handle.
+// Compare the two evaluated placements so unrelated edits keep manual offsets.
+fn update_attribute_positions(before: &Document, after: &mut Document, insert: Handle) {
+    let Some(EntityType::Insert(old)) = before.get_entity(insert) else {
+        return;
+    };
+    if old.attributes.is_empty() {
+        return;
+    }
+    let Some(EntityType::Insert(new)) = after.get_entity(insert) else {
+        return;
+    };
+    let mut previous = crate::scene::Scene::attributes_from_definitions(before, old, |_| None);
+    let mut current = crate::scene::Scene::attributes_from_definitions(after, new, |_| None);
+    let Some(EntityType::Insert(reference)) = after.get_entity_mut(insert) else {
+        return;
+    };
+    let mut moved = Vec::new();
+    for attribute in &mut reference.attributes {
+        let Some(from) = previous
+            .iter()
+            .position(|a| a.tag.eq_ignore_ascii_case(&attribute.tag))
+        else {
+            continue;
+        };
+        let Some(to) = current
+            .iter()
+            .position(|a| a.tag.eq_ignore_ascii_case(&attribute.tag))
+        else {
+            continue;
+        };
+        let from = previous.remove(from);
+        let to = current.remove(to);
+        moved.push((
+            attribute.clone(),
+            v(to.insertion_point - from.insertion_point),
+            to.rotation - from.rotation,
+        ));
+        attribute.insertion_point =
+            attribute.insertion_point + (to.insertion_point - from.insertion_point);
+        attribute.alignment_point =
+            attribute.alignment_point + (to.alignment_point - from.alignment_point);
+        attribute.rotation += to.rotation - from.rotation;
+    }
+    // The drawing also keeps each ATTRIB as an entity of its own, which is
+    // what gets drawn: give it the moved placement too.
+    let attributes = reference.attributes.clone();
+    for attribute in attributes {
+        if let Some(stored @ EntityType::AttributeEntity(_)) =
+            after.get_entity_mut(attribute.common.handle)
+        {
+            *stored = EntityType::AttributeEntity(attribute);
+        }
+    }
+    // An annotative attribute is drawn at its per-scale placements: they turn
+    // about the attribute and move with it.
+    for (before, shift, turn) in moved {
+        use crate::entities::transform::EntityTransform;
+        let center = v(before.insertion_point);
+        let before = [before];
+        if turn.abs() > 1e-12 {
+            crate::scene::annotative::transform_insert_attribute_contexts(
+                after,
+                &before,
+                &EntityTransform::Rotate {
+                    center,
+                    axis: DVec3::Z,
+                    angle_rad: turn,
+                },
+            );
+        }
+        if shift.length() > 1e-12 {
+            crate::scene::annotative::transform_insert_attribute_contexts(
+                after,
+                &before,
+                &EntityTransform::Translate(shift),
+            );
+        }
+    }
 }
 
 pub(super) fn save_resolved_frames(

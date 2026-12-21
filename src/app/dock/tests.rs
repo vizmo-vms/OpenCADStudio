@@ -4159,3 +4159,201 @@ fn open_in_its_own_window_moves_a_floating_pallet_out() {
         .iter()
         .any(|w| w.content == crate::app::tool_windows::Detached::Panel(id)));
 }
+
+/// A right-click on a drawing's tab opens the tab's own menu (Open File
+/// Location and the like), not the tab bar's menu on top of it; the empty
+/// part of the bar opens the bar's. Both bar places.
+#[test]
+fn a_right_click_on_a_tab_opens_only_the_tabs_own_menu() {
+    use crate::ui::messages::DocTabMsg;
+    use iced_test::core::{mouse, shell, window};
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+    for above in [false, true] {
+        let mut app = dock_app();
+        let i = app.active_tab;
+        app.doc_tabs_ui.file_tabs_above_docks = above;
+        app.tabs[i].current_path = Some("plan-a.dwg".into());
+        let name = app.tabs[i].tab_display_name();
+        let tab = find_tab_in_view(&app, &name);
+        // Every message the opened menu can send, one click per 8 px.
+        let menu_at = |at: iced::Point| {
+            let mut sent = Vec::new();
+            for row in 0..40 {
+                let mut renderer = headless_renderer();
+                let mut cache = Cache::default();
+                let item = iced::Point::new(at.x + 30.0, at.y + 4.0 + 8.0 * row as f32);
+                let press = |button| iced::Event::Mouse(mouse::Event::ButtonPressed(button));
+                let release = |button| iced::Event::Mouse(mouse::Event::ButtonReleased(button));
+                let moved = |position| iced::Event::Mouse(mouse::Event::CursorMoved { position });
+                for (point, event) in [
+                    (at, moved(at)),
+                    (at, press(mouse::Button::Right)),
+                    (at, release(mouse::Button::Right)),
+                    (item, moved(item)),
+                    (item, press(mouse::Button::Left)),
+                    (item, release(mouse::Button::Left)),
+                ] {
+                    let mut ui =
+                        UserInterface::build(app.view_main(), VIEW_SIZE, cache, &mut renderer);
+                    let _ = ui.update(
+                        &window::Headless,
+                        &shell::Waker::noop(),
+                        &[event],
+                        mouse::Cursor::Available(point),
+                        &mut renderer,
+                        &mut sent,
+                    );
+                    cache = ui.into_cache();
+                }
+            }
+            let tabs = sent
+                .iter()
+                .any(|m| matches!(m, Message::DocTab(DocTabMsg::OpenFileLocation(_))));
+            let bars = sent.iter().any(|m| {
+                matches!(
+                    m,
+                    Message::Chrome(crate::ui::messages::ChromeMsg::DocTabsAboveDocks(_))
+                )
+            });
+            (tabs, bars)
+        };
+        assert_eq!(menu_at(tab), (true, false), "on the tab, bar above: {above}");
+        let empty = iced::Point::new(tab.x + 400.0, tab.y);
+        assert_eq!(menu_at(empty), (false, true), "on the empty bar, bar above: {above}");
+    }
+}
+
+/// Wayland `window::Event::Drag*`: dragging a detached pallet window over the
+/// main window's left edge previews a dock target, and dropping docks it back
+/// and closes its separate OS window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wayland_drag_docks_detached_pallet_back_into_main_window() {
+    use crate::app::config::DockSide;
+    use crate::app::dock::window::{encode_panel_drag, PANEL_DRAG_MIME};
+    use crate::ui::dock::{DockDrag, DockMsg, DropTarget, PanelId};
+    let mut app = dock_app();
+    let main = iced::window::Id::unique();
+    app.windows.main_window = Some(main);
+    app.win_size = (1600.0, 900.0);
+    app.dock_ui.dock_workspace_origin = Some(iced::Point::new(0.0, 120.0));
+    app.windows.wayland_toplevel_drag = true;
+
+    let id = PanelId::Properties;
+    let _ = app.dock_set_open(id, true);
+    let _ = app.update_root(Message::Dock(DockMsg::Detach(id)));
+    let _ = app.update_root(Message::Noop);
+    assert!(app.dock_ui.dock.is_separate(id));
+    let win = app
+        .windows
+        .os_windows
+        .iter()
+        .find(|w| w.content == crate::app::tool_windows::Detached::Panel(id))
+        .expect("detached pallet window opened")
+        .id;
+
+    // Simulate active Wayland drag from the detached pallet window.
+    app.dock_ui.dock_drag = Some(DockDrag::moving_window(
+        id,
+        win,
+        iced::Point::new(f32::NAN, f32::NAN),
+        1.0,
+        true,
+    ));
+
+    let _ = app.update_root(Message::Window(WindowMsg::DragEntered {
+        window: main,
+        mime_types: vec![PANEL_DRAG_MIME.to_string()],
+        position: iced::Point::new(12.0, 350.0),
+    }));
+    assert!(matches!(
+        app.dock_ui.dock_drag,
+        Some(DockDrag::Move {
+            target: Some(DropTarget::Edge {
+                side: DockSide::Left,
+                ..
+            }),
+            ..
+        })
+    ));
+
+    let _ = app.update_root(Message::Window(WindowMsg::DragDropped {
+        window: main,
+        mime: PANEL_DRAG_MIME.to_string(),
+        data: encode_panel_drag(id),
+        position: iced::Point::new(12.0, 350.0),
+    }));
+    assert!(!app.dock_ui.dock.is_separate(id));
+    assert_eq!(app.dock_ui.dock.location(id).map(|(s, _)| s), Some(DockSide::Left));
+    assert!(!has_window(&app, win));
+}
+
+/// Wayland `window::Event::Drag*`: dropping a detached pallet over the center
+/// of the workspace (or with Ctrl held) floats it in the main window; leaving
+/// and finishing outside keeps it as a detached window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wayland_drag_floats_or_stays_detached_outside_main_window() {
+    use crate::app::dock::window::{encode_panel_drag, PANEL_DRAG_MIME};
+    use crate::ui::dock::{DockDrag, DockMsg, PanelId};
+    let mut app = dock_app();
+    let main = iced::window::Id::unique();
+    app.windows.main_window = Some(main);
+    app.win_size = (1600.0, 900.0);
+    app.dock_ui.dock_workspace_origin = Some(iced::Point::new(0.0, 120.0));
+    app.windows.wayland_toplevel_drag = true;
+
+    let id = PanelId::QuickCalc;
+    let _ = app.dock_set_open(id, true);
+    let _ = app.update_root(Message::Dock(DockMsg::Detach(id)));
+    let _ = app.update_root(Message::Noop);
+    let win = app
+        .windows
+        .os_windows
+        .iter()
+        .find(|w| w.content == crate::app::tool_windows::Detached::Panel(id))
+        .expect("detached pallet window opened")
+        .id;
+
+    // Enter, leave, and finish outside -> stays detached.
+    app.dock_ui.dock_drag = Some(DockDrag::moving_window(
+        id,
+        win,
+        iced::Point::new(f32::NAN, f32::NAN),
+        1.0,
+        true,
+    ));
+    let _ = app.update_root(Message::Window(WindowMsg::DragEntered {
+        window: main,
+        mime_types: vec![PANEL_DRAG_MIME.to_string()],
+        position: iced::Point::new(600.0, 400.0),
+    }));
+    let _ = app.update_root(Message::Window(WindowMsg::DragLeft(main)));
+    assert!(matches!(
+        app.dock_ui.dock_drag,
+        Some(DockDrag::Move { target: None, .. })
+    ));
+    let _ = app.update_root(Message::Window(WindowMsg::DragFinished(
+        iced::window::DragOutcome::Cancelled,
+    )));
+    assert!(app.dock_ui.dock_drag.is_none());
+    assert!(app.dock_ui.dock.is_separate(id) && has_window(&app, win));
+
+    // Drop over workspace center -> floats in main window and closes OS window.
+    app.dock_ui.dock_drag = Some(DockDrag::moving_window(
+        id,
+        win,
+        iced::Point::new(f32::NAN, f32::NAN),
+        1.0,
+        true,
+    ));
+    let _ = app.update_root(Message::Window(WindowMsg::DragDropped {
+        window: main,
+        mime: PANEL_DRAG_MIME.to_string(),
+        data: encode_panel_drag(id),
+        position: iced::Point::new(700.0, 420.0),
+    }));
+    assert!(!app.dock_ui.dock.is_separate(id));
+    assert!(app.dock_ui.dock.float_rect(id).is_some());
+    assert!(!has_window(&app, win));
+}

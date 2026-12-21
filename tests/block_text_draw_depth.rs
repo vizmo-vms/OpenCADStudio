@@ -111,6 +111,7 @@ fn block_text_depth_composes_through_the_instance_path() {
             pat_len: 0.0,
             pat: [0.0; 8],
             lw_px: 1.0,
+            off: false,
         },
         0,
         false,
@@ -143,7 +144,7 @@ fn block_text_depth_composes_through_the_instance_path() {
             "glyph vertices must stay at neutral depth; the instance path owns it"
         );
         assert_eq!(
-            w.depth_override,
+            w.depth_override(),
             Some(text_label),
             "the wire must carry the text's child rank as its depth override"
         );
@@ -152,7 +153,7 @@ fn block_text_depth_composes_through_the_instance_path() {
             .parse::<u64>()
             .ok()
             .and_then(|h| depths.get(&h).copied());
-        let instance = match (resolved, w.depth_override) {
+        let instance = match (resolved, w.depth_override()) {
             (Some([d, half]), Some(local)) => d + local * half,
             (Some([d, _]), None) => d,
             _ => 0.0,

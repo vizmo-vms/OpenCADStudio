@@ -163,6 +163,7 @@ fn copy_with_dependencies(
             )
         })
         .collect();
+    let handles = in_draw_order(src, &handles);
     let (entities, deps) = crate::scene::clipboard::kernel::copy_to_clipboard_kernel(src, &handles);
     // As a paste into another drawing: objects that keep annotation scales by
     // name give the new drawing those scales, and a drawing that owns none
@@ -177,6 +178,49 @@ fn copy_with_dependencies(
         translate,
         crate::scene::clipboard::kernel::PasteSpace::Model,
     );
+}
+
+/// `handles` in the order the source draws them: by its draw-order table
+/// for their block (when SORTENTS orders drawing), then as their block
+/// lists them. The copy has no table of its own and draws in the order its
+/// entities arrive, so a wipeout sent to the back stays at the back (#4891).
+fn in_draw_order(src: &Document, handles: &[document::Handle]) -> Vec<document::Handle> {
+    use document::objects::ObjectType;
+    use std::collections::HashMap;
+    let sorted = src.header.sort_entities & (4 | 16) != 0;
+    let mut positions: HashMap<document::Handle, HashMap<document::Handle, usize>> = HashMap::new();
+    let mut keyed: Vec<(u64, usize, document::Handle)> = handles
+        .iter()
+        .map(|&handle| {
+            let Some(owner) = src.get_entity(handle).map(|e| e.common().owner_handle) else {
+                return (u64::MAX, usize::MAX, handle);
+            };
+            let table = sorted
+                .then(|| {
+                    src.objects.values().find_map(|object| match object {
+                        ObjectType::SortEntitiesTable(t) if t.block_owner_handle == owner => Some(t),
+                        _ => None,
+                    })
+                })
+                .flatten();
+            let key = table.map_or(0, |t| t.effective_sort_handle(handle).value());
+            let index = positions
+                .entry(owner)
+                .or_insert_with(|| {
+                    src.block_records
+                        .iter()
+                        .find(|record| record.handle == owner)
+                        .map(|record| record.entity_handles.iter().enumerate().map(|(i, h)| (*h, i)).collect())
+                        .unwrap_or_default()
+                })
+                .get(&handle)
+                .copied()
+                .unwrap_or(usize::MAX);
+            (key, index, handle)
+        })
+        .collect();
+    keyed.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    keyed.into_iter().map(|(_, _, handle)| handle).collect()
 }
 
 /// The standard scale set of a drawing in `units`, given to `out` when it
@@ -325,6 +369,34 @@ mod tests {
         } else {
             panic!("Expected Line entity");
         }
+    }
+
+    #[test]
+    fn wblock_keeps_a_wipeout_sent_behind_a_line() {
+        use document::objects::{ObjectType, SortEntitiesTable};
+        let mut doc = Document::new();
+        let mut block = document::tables::BlockRecord::new("MASK");
+        block.handle = doc.allocate_handle();
+        let owner = block.handle;
+        doc.block_records.add(block).unwrap();
+        let mut line = Line::new();
+        line.common.owner_handle = owner;
+        let line = doc.add_entity(EntityType::Line(line)).unwrap();
+        let mut mask = document::entities::Wipeout::new();
+        mask.common.owner_handle = owner;
+        let mask = doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+        doc.header.sort_entities |= 4 | 16;
+        let mut order = SortEntitiesTable::for_block(owner);
+        order.handle = doc.allocate_handle();
+        order.add_entry(mask, line);
+        order.add_entry(line, mask);
+        doc.objects.insert(order.handle, ObjectType::SortEntitiesTable(order));
+
+        let out = extract_block_to_doc(&doc, "MASK", doc.header.insertion_units).unwrap();
+        let mut entities = out.entities();
+        let mask = entities.find(|e| matches!(e, EntityType::Wipeout(_))).unwrap();
+        let line = out.entities().find(|e| matches!(e, EntityType::Line(_))).unwrap();
+        assert!(mask.common().handle < line.common().handle);
     }
 
     #[test]

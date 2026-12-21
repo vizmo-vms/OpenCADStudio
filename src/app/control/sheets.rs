@@ -1093,7 +1093,7 @@ impl OpenCADStudio {
             scene.rebuild_derived_caches();
         }
         crate::app::style_ops::ensure_standard_styles(&mut self.tabs[i].scene.session.document);
-        self.tabs[i].adopt_active_ucs_from_header();
+        self.tabs[i].adopt_saved_ucs_on_open();
         // The template's saved view and its grid/snap state, as an opened
         // drawing gets them (#2198).
         self.tabs[i].scene.restore_saved_camera();
@@ -1101,6 +1101,7 @@ impl OpenCADStudio {
         self.tabs[i].current_path = None;
         self.tabs[i].is_start = false;
         self.tabs[i].dirty = true;
+        self.tabs[i].reset_automated_drawing_references();
         // A whole document just became resident in the tab (API v9): the
         // boundary announces `DocumentOpened` once.
         self.tabs[i].note_document_loaded(None);

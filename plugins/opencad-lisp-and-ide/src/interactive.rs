@@ -18,9 +18,20 @@ pub enum InteractiveResponse {
     Cancelled,
 }
 
+#[derive(Debug, Clone)]
+pub enum PointOrTextResult {
+    Point([f64; 3]),
+    Text(String),
+    Enter,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractionMode {
     Point,
+    /// Point picking that also forwards non-coordinate typed text and Enter
+    /// (used for `getpoint`, `getcorner`, `getdist`, `getangle`, `getorient` with `initget`).
+    PointWithText,
     /// `grread`: a point, or Enter as a key.
     GrRead,
     EntityPick,
@@ -29,6 +40,17 @@ pub enum InteractionMode {
     /// A number step: the host reads the typed text as a number of this
     /// kind (`getreal`, `getint`) and hands it on as plain text.
     Number(ocs_plugin_api::host::NumberKind),
+    /// `getdist`: a point, or a typed number the host reads as a real
+    /// (other typed text, such as coordinates, reaches the plugin as typed).
+    PointOrNumber,
+}
+
+/// What a [`InteractionMode::PointOrNumber`] step got.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PointOrText {
+    Point([f64; 3]),
+    /// Typed text; empty for Enter.
+    Text(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +233,7 @@ pub fn entity_preview_wires(
     }
 }
 
-fn distance_to_entity(entity: &EntityType, pt: [f64; 3]) -> f64 {
+pub(crate) fn distance_to_entity(entity: &EntityType, pt: [f64; 3]) -> f64 {
     let px = pt[0];
     let py = pt[1];
     match entity {
@@ -949,7 +971,13 @@ impl InteractiveCoordinator {
             }
         };
 
-        if matches!(mode, InteractionMode::Point | InteractionMode::GrRead) {
+        if matches!(
+            mode,
+            InteractionMode::Point
+                | InteractionMode::PointWithText
+                | InteractionMode::GrRead
+                | InteractionMode::PointOrNumber
+        ) {
             if let Some(step) = self.drain_stale_status() {
                 return step;
             }
@@ -1088,7 +1116,10 @@ impl InteractiveCoordinator {
                 }
                 CommandStep::NeedPoint
             }
-            InteractionMode::Point | InteractionMode::GrRead => {
+            InteractionMode::Point
+            | InteractionMode::PointWithText
+            | InteractionMode::GrRead
+            | InteractionMode::PointOrNumber => {
                 if let Some(step) = self.drain_stale_status() {
                     return step;
                 }
@@ -1170,7 +1201,11 @@ impl InteractiveCoordinator {
                 dbg_trace(&format!("handle_enter: sending Selection with {} items to worker", list.len()));
                 let _ = self.send_response(InteractiveResponse::Selection(list));
             }
-            InteractionMode::Text { .. } | InteractionMode::Number(_) | InteractionMode::GrRead => {
+            InteractionMode::Text { .. }
+            | InteractionMode::Number(_)
+            | InteractionMode::GrRead
+            | InteractionMode::PointOrNumber
+            | InteractionMode::PointWithText => {
                 dbg_trace("handle_enter: sending Enter to worker");
                 let _ = self.send_response(InteractiveResponse::Enter);
             }
@@ -1193,6 +1228,9 @@ impl InteractiveCoordinator {
             Some(InteractionMode::Number(kind)) => {
                 ocs_plugin_api::host::InteractiveInputKind::Number(kind)
             }
+            Some(InteractionMode::PointOrNumber) => {
+                ocs_plugin_api::host::InteractiveInputKind::Number(ocs_plugin_api::host::NumberKind::Real)
+            }
             _ => ocs_plugin_api::host::InteractiveInputKind::Point,
         }
     }
@@ -1208,7 +1246,12 @@ impl InteractiveCoordinator {
         }
         let is_text = matches!(
             self.mode.lock().ok().map(|m| *m),
-            Some(InteractionMode::Text { .. } | InteractionMode::Number(_))
+            Some(
+                InteractionMode::Text { .. }
+                    | InteractionMode::Number(_)
+                    | InteractionMode::PointOrNumber
+                    | InteractionMode::PointWithText
+            )
         );
         if !is_text {
             return CommandStep::NeedPoint;
@@ -1388,7 +1431,17 @@ impl LispInteractiveBridge {
 
     pub fn query_entity<R>(&self, handle: u64, f: impl FnOnce(&EntityType) -> R) -> Option<R> {
         if let Ok(list) = self.coordinator.pending_entities.lock() {
-            if let Some(ent) = list.iter().find(|e| e.common().handle.value() == handle) {
+            if let Ok(mut idx_map) = self.coordinator.pending_index.lock() {
+                if let Some(idx) = InteractiveCoordinator::lookup_pending_slot(
+                    &list,
+                    &mut idx_map,
+                    Handle::new(handle),
+                ) {
+                    if let Some(ent) = list.get(idx) {
+                        return Some(f(ent));
+                    }
+                }
+            } else if let Some(ent) = list.iter().find(|e| e.common().handle.value() == handle) {
                 return Some(f(ent));
             }
         }
@@ -1565,6 +1618,60 @@ impl LispInteractiveBridge {
         res
     }
 
+    /// A point, or typed text such as a number (see
+    /// [`InteractionMode::PointOrNumber`]); `None` when cancelled.
+    pub fn get_point_or_text(&self, prompt: &str, rubber_band: Option<RubberBandSpec>) -> Option<PointOrText> {
+        if !prompt.is_empty() {
+            self.coordinator.set_prompt(prompt.to_string());
+        }
+        self.coordinator.set_mode(InteractionMode::PointOrNumber);
+        if let Some(rb) = rubber_band {
+            self.coordinator.set_rubber_band(rb);
+        }
+        self.check_advance_step();
+        let debug_active = self.switch_focus_to_cad_for_input();
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let res = match self.receive(&rx) {
+            Ok(InteractiveResponse::Point(pt)) => Some(PointOrText::Point(pt)),
+            Ok(InteractiveResponse::Text(text)) => Some(PointOrText::Text(text)),
+            Ok(InteractiveResponse::Enter) => Some(PointOrText::Text(String::new())),
+            _ => None,
+        };
+        drop(rx);
+        self.coordinator.set_rubber_band(RubberBandSpec::None);
+        self.restore_focus_to_ide_after_input(debug_active);
+        res
+    }
+
+    pub fn get_point_or_text_with_rubber_band(
+        &self,
+        prompt: Option<&str>,
+        rubber_band: Option<RubberBandSpec>,
+    ) -> PointOrTextResult {
+        if let Some(p) = prompt {
+            self.coordinator.set_prompt(p.to_string());
+        }
+        self.coordinator.set_mode(InteractionMode::PointWithText);
+        if let Some(rb) = rubber_band {
+            self.coordinator.set_rubber_band(rb);
+        }
+        self.check_advance_step();
+
+        dbg_trace(&format!("get_point_or_text_with_rubber_band: prompt={:?}, waiting...", prompt));
+        let debug_active = self.switch_focus_to_cad_for_input();
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let res = match self.receive(&rx) {
+            Ok(InteractiveResponse::Point(pt)) => PointOrTextResult::Point(pt),
+            Ok(InteractiveResponse::Text(s)) => PointOrTextResult::Text(s),
+            Ok(InteractiveResponse::Enter) => PointOrTextResult::Enter,
+            _ => PointOrTextResult::Cancelled,
+        };
+        drop(rx);
+        self.coordinator.set_rubber_band(RubberBandSpec::None);
+        self.restore_focus_to_ide_after_input(debug_active);
+        res
+    }
+
     pub fn get_entity(&self, prompt: Option<&str>) -> Option<(u64, [f64; 3])> {
         if let Some(p) = prompt {
             self.coordinator.set_prompt(p.to_string());
@@ -1610,6 +1717,11 @@ impl LispInteractiveBridge {
         drop(rx);
         self.restore_focus_to_ide_after_input(debug_active);
         res
+    }
+
+    /// A dialog event's handler runs now: the host waits for its answer.
+    pub fn in_dialog_event(&self) -> bool {
+        self.dialog_reply().is_some()
     }
 
     fn dialog_reply(&self) -> std::sync::MutexGuard<'_, Option<Sender<ocs_plugin_api::dialog::DialogActionResponse>>> {
@@ -1927,6 +2039,34 @@ mod tests {
         let (first, second) = handle.join().unwrap();
         assert_eq!(first, Some([1.0, 2.0, 0.0]));
         assert_eq!(second, Some([3.0, 4.0, 0.0]));
+    }
+
+    /// `getdist`'s step takes a click or typed text: the host offers the
+    /// typed number to the plugin (a Number step) instead of turning it into
+    /// a point, so one typed distance answers the prompt.
+    #[test]
+    fn test_point_or_number_step_takes_a_point_or_typed_text() {
+        let (bridge, _cmd_box) = LispInteractiveBridge::new(String::new(), InteractionMode::Point, 100, None);
+        bridge.coordinator.set_step_timeout(Duration::from_millis(300));
+        let worker = Arc::clone(&bridge);
+        let handle = std::thread::spawn(move || {
+            let typed = worker.get_point_or_text("Distance: ", None);
+            let clicked = worker.get_point_or_text("Distance: ", None);
+            let entered = worker.get_point_or_text("Distance: ", None);
+            (typed, clicked, entered)
+        });
+        assert!(matches!(bridge.coordinator.wait_for_step(), CommandStep::NeedPoint));
+        assert_eq!(
+            bridge.coordinator.input_kind(),
+            ocs_plugin_api::host::InteractiveInputKind::Number(ocs_plugin_api::host::NumberKind::Real)
+        );
+        bridge.coordinator.handle_text_input("1000");
+        bridge.coordinator.handle_point([3.0, 4.0, 0.0]);
+        bridge.coordinator.handle_enter();
+        let (typed, clicked, entered) = handle.join().unwrap();
+        assert_eq!(typed, Some(PointOrText::Text("1000".into())));
+        assert_eq!(clicked, Some(PointOrText::Point([3.0, 4.0, 0.0])));
+        assert_eq!(entered, Some(PointOrText::Text(String::new())));
     }
 
     #[test]

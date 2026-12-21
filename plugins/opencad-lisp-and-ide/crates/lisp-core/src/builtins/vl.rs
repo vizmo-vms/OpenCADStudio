@@ -1239,6 +1239,43 @@ pub fn register(env: &mut Env) {
         Ok(Value::T)
     });
 
+    // `(gc)`: memory is freed as values go out of use, so there is nothing to collect.
+    env.def_subr("GC", |args, _| {
+        if !args.is_empty() {
+            return Err(LispError::WrongArgCount { expected: "0", actual: args.len() });
+        }
+        Ok(Value::Nil)
+    });
+
+    // `(acet-str-format "text %1 %2" arg1 arg2)`: each `%n` takes the n-th argument as `princ` shows it.
+    env.def_subr("ACET-STR-FORMAT", |args, _| {
+        let [Value::Str(format), rest @ ..] = args else {
+            return match args.first() {
+                Some(other) => Err(LispError::TypeError { expected: "string", actual: other.to_string() }),
+                None => Err(LispError::WrongArgCount { expected: "1 or more", actual: 0 }),
+            };
+        };
+        let mut out = String::new();
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            let arg = match chars.peek().and_then(|d| d.to_digit(10)) {
+                Some(n) if c == '%' && n >= 1 => rest.get(n as usize - 1),
+                _ => None,
+            };
+            match arg {
+                Some(value) => {
+                    chars.next();
+                    match value {
+                        Value::Str(s) => out.push_str(s),
+                        other => out.push_str(&other.to_string()),
+                    }
+                }
+                None => out.push(c),
+            }
+        }
+        Ok(Value::Str(out.into()))
+    });
+
     // `(defun-q-list-ref 'name)`: the list a `defun-q` function is kept as.
     env.def_subr("DEFUN-Q-LIST-REF", |args, env_rc| {
         let [Value::Sym(sym)] = args else {
@@ -1664,7 +1701,7 @@ fn cvunit_scalar(val: f64, from_unit: &str, to_unit: &str) -> Option<f64> {
 
 /// A stable merge sort: an element only moves before an earlier one when `less(later, earlier)`
 /// says so, so elements the comparator does not order keep their order.
-pub(crate) fn stable_sort<T: Clone>(
+pub(crate) fn stable_sort<T>(
     items: Vec<T>,
     less: &mut dyn FnMut(&T, &T) -> Result<bool, LispError>,
 ) -> Result<Vec<T>, LispError> {
@@ -1676,18 +1713,17 @@ pub(crate) fn stable_sort<T: Clone>(
     let left = stable_sort(left, less)?;
     let right = stable_sort(right, less)?;
     let mut out = Vec::with_capacity(left.len() + right.len());
-    let (mut i, mut j) = (0, 0);
-    while i < left.len() && j < right.len() {
-        if less(&right[j], &left[i])? {
-            out.push(right[j].clone());
-            j += 1;
+    let mut li = left.into_iter().peekable();
+    let mut ri = right.into_iter().peekable();
+    while let (Some(l), Some(r)) = (li.peek(), ri.peek()) {
+        if less(r, l)? {
+            out.push(ri.next().unwrap());
         } else {
-            out.push(left[i].clone());
-            i += 1;
+            out.push(li.next().unwrap());
         }
     }
-    out.extend_from_slice(&left[i..]);
-    out.extend_from_slice(&right[j..]);
+    out.extend(li);
+    out.extend(ri);
     Ok(out)
 }
 

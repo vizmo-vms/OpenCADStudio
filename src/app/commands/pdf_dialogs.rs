@@ -99,6 +99,7 @@ impl OpenCADStudio {
         fresh: bool,
         reader: fn(document::entities::UnderlayType, &str, bool) -> UnderlayAttachRead,
     ) -> Task<Message> {
+        crate::servers::allow_chosen(std::path::Path::new(path));
         self.command_line.push_info(&format!(
             "Reading {}…",
             crate::entities::underlay::display_path(path)
@@ -354,6 +355,7 @@ impl OpenCADStudio {
         )
             -> Option<std::sync::Arc<crate::scene::model::point_cloud::CloudPoints>>,
     ) -> Task<Message> {
+        crate::servers::allow_chosen(&path);
         self.command_line.push_info(&format!(
             "Reading {}…",
             crate::entities::underlay::display_path(&path.to_string_lossy())
@@ -803,6 +805,7 @@ impl OpenCADStudio {
         path: &str,
         reader: fn(&str) -> PdfImportFileRead,
     ) -> Task<Message> {
+        crate::servers::allow_chosen(std::path::Path::new(path));
         self.command_line.push_info(&format!("Reading {path}…"));
         let ticket = self.start_window_read(crate::app::ModalKind::PdfImportFile);
         let path = path.to_string();
@@ -1653,6 +1656,12 @@ impl OpenCADStudio {
 /// The Import PDF window's read of a file, on a worker: the password the
 /// file needs, or its pages and their sizes.
 fn read_pdf_for_import_window(path: &str) -> PdfImportFileRead {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::scene::model::pdf_raster::registered_source_bytes(path).is_none() {
+        if let Ok(bytes) = std::fs::read(path) {
+            crate::scene::model::pdf_raster::register_source(path, std::sync::Arc::new(bytes));
+        }
+    }
     use crate::scene::model::pdf_password::{gate, Gate};
     let remembered = match gate(path, true) {
         Gate::Open => false,

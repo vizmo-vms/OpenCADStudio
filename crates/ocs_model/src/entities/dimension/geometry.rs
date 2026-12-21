@@ -2,6 +2,41 @@
 
 use super::*;
 
+/// The visible leader of an ordinate dimension: from the feature (less the
+/// extension offset, or a fixed length back from the elbow) along the axis
+/// the ordinate reads across, a jog that starts two doglegs short of the end,
+/// and a last dogleg back on that axis into the end, so the text past the end
+/// stands on a straight leg. An end in line with the feature gives a straight
+/// leader; with no dogleg the leader turns square at the end.
+pub fn ordinate_leader_points(
+    dimension: &DimensionOrdinate,
+    dogleg_length: f64,
+    extension_offset: f64,
+    fixed_extension_length: Option<f64>,
+) -> [Vector3; 4] {
+    let (x_axis, y_axis) = dimension.local_axes();
+    let axis = if dimension.is_ordinate_type_x {
+        y_axis
+    } else {
+        x_axis
+    };
+    let delta = dimension.leader_endpoint - dimension.feature_location;
+    let along = if delta.dot(&axis) < 0.0 { -axis } else { axis };
+    let distance = delta.dot(&along).abs();
+    let dogleg = dogleg_length.max(0.0);
+    let first_leg = (distance - 2.0 * dogleg).max(dogleg);
+    let elbow = dimension.feature_location + along * first_leg;
+    // A leader too short for both doglegs keeps what is left after the first
+    // leg for the last one, so it never runs back on itself.
+    let last_leg = dogleg.min(distance - first_leg).max(0.0);
+    let landing = dimension.leader_endpoint - along * last_leg;
+    let extension_start = match fixed_extension_length {
+        Some(length) => elbow - along * length.max(0.0),
+        None => dimension.feature_location + along * extension_offset.max(0.0),
+    };
+    [extension_start, elbow, landing, dimension.leader_endpoint]
+}
+
 pub fn apply_dimension_breaks(
     document: &Document,
     dimension: Handle,
@@ -582,7 +617,8 @@ pub fn dimension_geometry(
         Dimension::Ordinate(d) => {
             if !suppress.ext1 {
                 let fixed_length = params.dimfxlon.then_some(params.dimfxl.max(0.0) as f64);
-                let points = d.leader_polyline(
+                let points = ordinate_leader_points(
+                    d,
                     (params.arrow_len * 2.0) as f64,
                     params.dimexo as f64,
                     fixed_length,
@@ -592,6 +628,28 @@ pub fn dimension_geometry(
                     let end = lv(pair[1]);
                     if (end - start).length_squared() > 1e-12 {
                         add_segment(&mut g.ext_lines, start, end);
+                    }
+                }
+                // Text above or below the leader (DIMTAD) stands beside its
+                // last leg past the end: the leg carries on under the text to
+                // its far edge. Text centred on the leader leaves it at the end.
+                if params.text_lifted {
+                    let (x_axis, y_axis) = d.local_axes();
+                    let axis = if d.is_ordinate_type_x { y_axis } else { x_axis };
+                    let delta = d.leader_endpoint - d.feature_location;
+                    let along = if delta.dot(&axis) < 0.0 { -axis } else { axis };
+                    let along = normalized_or(
+                        Vec3::new(along.x as f32, along.y as f32, along.z as f32),
+                        Vec3::X,
+                    );
+                    let end = lv(d.leader_endpoint);
+                    let half_text = params
+                        .text_break
+                        .map(|text| text.half_width)
+                        .unwrap_or(params.text_width * 0.5);
+                    let reach = (params.text_position - end).dot(along) + half_text;
+                    if reach > 1e-6 {
+                        add_segment(&mut g.ext_lines, end, end + along * reach);
                     }
                 }
             }
@@ -1563,6 +1621,66 @@ pub fn map_wire_ocs_to_wcs(wire: &mut WireModel, normal: Vector3) {
         if !extras.text_verts.is_empty() {
             extras.text_verts = crate::display::wire_model::map_text_verts(&extras.text_verts, map);
         }
+        for (point, _) in &mut extras.snap_pts {
+            let mapped = map(point.x, point.y, point.z);
+            *point = DVec3::new(mapped.0, mapped.1, mapped.2);
+        }
+        for tangent in &mut extras.tangent_geoms {
+            match tangent {
+                TangentGeom::Line { p1, p2 } => {
+                    let first = map(p1[0] as f64, p1[1] as f64, p1[2] as f64);
+                    let second = map(p2[0] as f64, p2[1] as f64, p2[2] as f64);
+                    *p1 = [first.0 as f32, first.1 as f32, first.2 as f32];
+                    *p2 = [second.0 as f32, second.1 as f32, second.2 as f32];
+                }
+                TangentGeom::Circle { center, radius } => {
+                    let center = map(center[0] as f64, center[1] as f64, center[2] as f64);
+                    let (x_axis, y_axis) = crate::entities::transform::ocs_axes(normal_tuple);
+                    *tangent = TangentGeom::PlanarCircle {
+                        center: [center.0, center.1, center.2],
+                        axis_x: [x_axis.0, x_axis.1, x_axis.2],
+                        axis_y: [y_axis.0, y_axis.1, y_axis.2],
+                        radius: *radius as f64,
+                    };
+                }
+                TangentGeom::PlanarCircle {
+                    center,
+                    axis_x,
+                    axis_y,
+                    ..
+                }
+                | TangentGeom::Arc {
+                    center,
+                    axis_x,
+                    axis_y,
+                    ..
+                } => {
+                    let mapped = map(center[0], center[1], center[2]);
+                    let map_vector = |axis: [f64; 3]| {
+                        let mapped = map(axis[0], axis[1], axis[2]);
+                        [mapped.0, mapped.1, mapped.2]
+                    };
+                    *center = [mapped.0, mapped.1, mapped.2];
+                    *axis_x = map_vector(*axis_x);
+                    *axis_y = map_vector(*axis_y);
+                }
+                TangentGeom::PlanarEllipse {
+                    center,
+                    major_axis,
+                    normal,
+                    ..
+                } => {
+                    let mapped = map(center[0], center[1], center[2]);
+                    let map_vector = |axis: [f64; 3]| {
+                        let mapped = map(axis[0], axis[1], axis[2]);
+                        [mapped.0, mapped.1, mapped.2]
+                    };
+                    *center = [mapped.0, mapped.1, mapped.2];
+                    *major_axis = map_vector(*major_axis);
+                    *normal = map_vector(*normal);
+                }
+            }
+        }
     }
     // OCS→WCS is rigid: unit height scale, no in-plane rotation change.
     wire.map_searchable_runs(
@@ -1573,10 +1691,6 @@ pub fn map_wire_ocs_to_wcs(wire: &mut WireModel, normal: Vector3) {
         1.0,
         0.0,
     );
-    for (point, _) in &mut wire.snap_pts {
-        let mapped = map(point.x, point.y, point.z);
-        *point = DVec3::new(mapped.0, mapped.1, mapped.2);
-    }
     for point in &mut wire.key_vertices {
         let mapped = map(point[0], point[1], point[2]);
         *point = [mapped.0, mapped.1, mapped.2];
@@ -1591,62 +1705,6 @@ pub fn map_wire_ocs_to_wcs(wire: &mut WireModel, normal: Vector3) {
         marker.normal = vector(marker.normal).normalize_or(DVec3::Z);
         marker.axis_x = vector(marker.axis_x).normalize_or(DVec3::X);
         marker.axis_y = vector(marker.axis_y).normalize_or(DVec3::Y);
-    }
-    for tangent in &mut wire.tangent_geoms {
-        match tangent {
-            TangentGeom::Line { p1, p2 } => {
-                let first = map(p1[0] as f64, p1[1] as f64, p1[2] as f64);
-                let second = map(p2[0] as f64, p2[1] as f64, p2[2] as f64);
-                *p1 = [first.0 as f32, first.1 as f32, first.2 as f32];
-                *p2 = [second.0 as f32, second.1 as f32, second.2 as f32];
-            }
-            TangentGeom::Circle { center, radius } => {
-                let center = map(center[0] as f64, center[1] as f64, center[2] as f64);
-                let (x_axis, y_axis) = crate::entities::transform::ocs_axes(normal_tuple);
-                *tangent = TangentGeom::PlanarCircle {
-                    center: [center.0, center.1, center.2],
-                    axis_x: [x_axis.0, x_axis.1, x_axis.2],
-                    axis_y: [y_axis.0, y_axis.1, y_axis.2],
-                    radius: *radius as f64,
-                };
-            }
-            TangentGeom::PlanarCircle {
-                center,
-                axis_x,
-                axis_y,
-                ..
-            }
-            | TangentGeom::Arc {
-                center,
-                axis_x,
-                axis_y,
-                ..
-            } => {
-                let mapped = map(center[0], center[1], center[2]);
-                let map_vector = |axis: [f64; 3]| {
-                    let mapped = map(axis[0], axis[1], axis[2]);
-                    [mapped.0, mapped.1, mapped.2]
-                };
-                *center = [mapped.0, mapped.1, mapped.2];
-                *axis_x = map_vector(*axis_x);
-                *axis_y = map_vector(*axis_y);
-            }
-            TangentGeom::PlanarEllipse {
-                center,
-                major_axis,
-                normal,
-                ..
-            } => {
-                let mapped = map(center[0], center[1], center[2]);
-                let map_vector = |axis: [f64; 3]| {
-                    let mapped = map(axis[0], axis[1], axis[2]);
-                    [mapped.0, mapped.1, mapped.2]
-                };
-                *center = [mapped.0, mapped.1, mapped.2];
-                *major_axis = map_vector(*major_axis);
-                *normal = map_vector(*normal);
-            }
-        }
     }
     wire.aabb = WireModel::UNBOUNDED_AABB;
 }

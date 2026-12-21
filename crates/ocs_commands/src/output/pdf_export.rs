@@ -2097,7 +2097,9 @@ fn append_pdf_page(
                 ops.push(Op::EndMarkedContent);
                 item_tag_open = false;
             }
+            // A flat PDF (no layer information) has no layer runs at all.
             let layer = match &item {
+                _ if !options.pdf_layers => None,
                 DrawItem::WireFill(wire) | DrawItem::Wire(wire) | DrawItem::Text(wire) => {
                     crate::output::plot::wire_layer(&wire.wire, entity_layers)
                 }
@@ -2349,7 +2351,7 @@ fn append_pdf_page(
             // `aci == 0` is an explicit true colour and plots as drawn, like the
             // hatch pass (#1621); only a pure white there is an unresolved colour 7.
             if !color_overridden && (wire.aci != 0 || [r, g, b] == [1.0; 3]) {
-                [r, g, b] = adapt_to_paper([r, g, b]);
+                [r, g, b] = index_to_paper(wire.aci, [r, g, b]);
             }
             [r, g, b] = plotted_color([r, g, b], a, screening, options);
 
@@ -2425,11 +2427,13 @@ fn append_pdf_page(
             // A pattern shorter on paper than a pen can resolve plots as a
             // solid line: cutting it into dashes wrote millions of invisible
             // pieces, a 70 MB page for a layout of inch-scale sheets (#3334).
+            let pattern_len = wire.pattern_length();
+            let pattern = wire.pattern();
             // (A SecurePlan page measures the pattern in its drawing units.)
-            let dash_arr = if wire.pattern_length * scale * drawing_unit_pt() / MM_TO_PT < MIN_PLOT_PATTERN_MM {
+            let dash_arr = if pattern_len * scale * drawing_unit_pt() / MM_TO_PT < MIN_PLOT_PATTERN_MM {
                 Vec::new()
             } else {
-                dash_array_from_pattern(wire.pattern_length, &wire.pattern, drawing_unit_pt())
+                dash_array_from_pattern(pattern_len, &pattern, drawing_unit_pt())
             };
             let page_h = paper_h as f64 / scale.max(1e-6) as f64;
             // A dashed wire is cut into its dashes here, as the screen lays them
@@ -2465,8 +2469,8 @@ fn append_pdf_page(
                         dashes.dists[index],
                         dashes.dists[index + 1],
                         dashes.run_totals[index],
-                        wire.pattern_length,
-                        &wire.pattern,
+                        pattern_len,
+                        &pattern,
                     );
                     if ranges.is_empty() {
                         flush_line(&mut ops, &stroke, None, line_step);
@@ -3088,7 +3092,7 @@ fn emit_wire_fills(
                 boundary.push(boundary[0]);
                 let hatch = HatchModel {
                     entity: None,
-                    effective_layer: wire.effective_layer.clone(),
+                    effective_layer: wire.effective_layer().cloned(),
                     pattern_origin: None,
                     render_instance: wire.render_instance.as_deref().copied(),
                     world_origin: [0.0, 0.0],
@@ -3151,7 +3155,7 @@ fn emit_wire_fills(
                 }
             }
             if !color_overridden && (wire.aci != 0 || [r, g, b] == [1.0; 3]) {
-                [r, g, b] = adapt_to_paper([r, g, b]);
+                [r, g, b] = index_to_paper(wire.aci, [r, g, b]);
             }
             [r, g, b] = plotted_color([r, g, b], a, screening, options);
         }
@@ -3477,7 +3481,7 @@ fn emit_hatch(
         // A gradient's stops are true colours: its white plots white.
         && !matches!(hatch.pattern, HatchPattern::Gradient { .. })
     {
-        [r, g, b] = adapt_to_paper([r, g, b]);
+        [r, g, b] = index_to_paper(hatch.aci, [r, g, b]);
     }
     [r, g, b] = plotted_color([r, g, b], a, screening, options);
     // `boundary` holds f32 offsets from the f64 `world_origin`, so resolve the
@@ -3718,6 +3722,12 @@ pub fn adapt_to_paper([r, g, b]: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// [`adapt_to_paper`] for a colour drawn by index `aci`: the sheet takes the
+/// index's own RGB, not the colour the screen draws it in.
+pub fn index_to_paper(aci: u8, rgb: [f32; 3]) -> [f32; 3] {
+    adapt_to_paper(crate::display::screen_palette::plot_rgb(aci, rgb))
+}
+
 /// Invisible searchable text layer for laid-out runs (`Tr 3`).
 ///
 /// Each `SearchableTextRun` carries the visible string plus its final
@@ -3826,7 +3836,7 @@ fn emit_searchable_text(
             let rgb = ctb_color.unwrap_or_else(|| {
                 let raw = [run.color[0], run.color[1], run.color[2]];
                 if wire.aci != 0 || raw == [1.0; 3] {
-                    adapt_to_paper(raw)
+                    index_to_paper(wire.aci, raw)
                 } else {
                     raw
                 }
@@ -4203,7 +4213,7 @@ fn emit_text(
             let rgb = ctb_color.unwrap_or_else(|| {
                 let raw = [quad[0].color[0], quad[0].color[1], quad[0].color[2]];
                 if wire.aci != 0 || raw == [1.0; 3] {
-                    adapt_to_paper(raw)
+                    index_to_paper(wire.aci, raw)
                 } else {
                     raw
                 }
@@ -5075,7 +5085,7 @@ mod tests {
                 WireModel::WHITE,
                 false,
             );
-            wire.effective_layer = Some(std::sync::Arc::from(layer));
+            wire.set_effective_layer(Some(std::sync::Arc::from(layer)));
             PlotWire {
                 wire,
                 draw_depth: depth,
@@ -5093,6 +5103,26 @@ mod tests {
     }
 
     #[test]
+    fn a_flat_pdf_has_no_optional_content() {
+        let mut wire = WireModel::solid(
+            "126".into(),
+            vec![[10.0, 20.0, 0.0], [30.0, 40.0, 0.0]],
+            WireModel::WHITE,
+            false,
+        );
+        wire.set_effective_layer(Some(std::sync::Arc::from("FIRST_LAYER")));
+        let mut page = test_page(vec![PlotWire {
+            wire,
+            draw_depth: 0.0,
+        }]);
+        page.options.pdf_layers = false;
+        let bytes = render_pdf_bytes(&[page], None).unwrap();
+        let text = pdf_stream_text(&bytes);
+        assert!(!text.contains("FIRST_LAYER"), "{text}");
+        assert!(!String::from_utf8_lossy(&bytes).contains("OCProperties"));
+    }
+
+    #[test]
     fn short_aligned_dashes_plot_the_complete_run() {
         let mut missing = Vec::new();
         for stationed in [false, true] {
@@ -5102,8 +5132,7 @@ mod tests {
                 WireModel::WHITE,
                 false,
             );
-            wire.pattern_length = 4.0;
-            wire.pattern = [0.25, -3.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            wire.set_dash_pattern(4.0, [0.25, -3.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
             if stationed {
                 // A clipped, independently patterned run can start in a gap.
                 wire.plinegen = false;
@@ -5218,8 +5247,7 @@ mod tests {
             WireModel::WHITE,
             false,
         );
-        wire.pattern_length = 4.0;
-        wire.pattern = [0.25, -3.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        wire.set_dash_pattern(4.0, [0.25, -3.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         wire.dash_from_start = true;
         let page = test_page(vec![PlotWire {
             wire,
@@ -5244,8 +5272,7 @@ mod tests {
             WireModel::WHITE,
             false,
         );
-        wire.pattern_length = 4.0;
-        wire.pattern = [0.25, -3.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        wire.set_dash_pattern(4.0, [0.25, -3.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         wire.pattern_stations = vec![1.0, 3.0, 8.0];
         let page = test_page(vec![PlotWire {
             wire,

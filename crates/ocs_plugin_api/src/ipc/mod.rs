@@ -685,6 +685,65 @@ mod tests {
         ));
     }
 
+    /// The v70 grip batch with drafting bases is the request tail: tag 79,
+    /// one past the v67 plot-media request. It round-trips with its base
+    /// and leaves the v11 grip payload inside it untouched.
+    #[test]
+    fn grip_batch_with_drafting_bases_request_tag_is_seventy_nine() {
+        let grip = crate::host::PluginGrip {
+            grip_id: 7,
+            anchor: None,
+            point: [4.0, 3.0, 0.0],
+            xy_plane: true,
+            axis: None,
+            shape: crate::host::PluginGripShape::Square,
+        };
+        let request = crate::ipc::protocol::PluginRequest::SetPluginGripsBased {
+            grips: vec![crate::host::PluginGripBased {
+                grip: grip.clone(),
+                drafting_base: Some([1.0, 2.0, 0.0]),
+            }],
+        };
+        let bytes = bincode::serialize(&request).unwrap();
+        assert_eq!(bytes[0], 79);
+        match bincode::deserialize::<crate::ipc::protocol::PluginRequest>(&bytes).unwrap() {
+            crate::ipc::protocol::PluginRequest::SetPluginGripsBased { grips } => {
+                assert_eq!(grips.len(), 1);
+                assert_eq!(grips[0].grip, grip);
+                assert_eq!(grips[0].drafting_base, Some([1.0, 2.0, 0.0]));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// API v81: the draw order request is appended at the request tail, one
+    /// past the v70 grip batch, its verdict at the response tail, and both
+    /// round-trip.
+    #[test]
+    fn draw_order_request_tag_is_eighty() {
+        use crate::host::{DrawOrderPlacement, Handle};
+        use crate::ipc::protocol::{PluginRequest, PluginResponse};
+        let request = PluginRequest::SetDrawOrder {
+            handles: vec![Handle::new(0x2A)],
+            placement: DrawOrderPlacement::Above(vec![Handle::new(0x2B)]),
+        };
+        let bytes = bincode::serialize(&request).unwrap();
+        assert_eq!(bytes[0], 80);
+        match bincode::deserialize::<PluginRequest>(&bytes).unwrap() {
+            PluginRequest::SetDrawOrder { handles, placement } => {
+                assert_eq!(handles, vec![Handle::new(0x2A)]);
+                assert_eq!(
+                    placement,
+                    DrawOrderPlacement::Above(vec![Handle::new(0x2B)])
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let verdict = bincode::serialize(&PluginResponse::SetDrawOrderResult(Ok(()))).unwrap();
+        let media = bincode::serialize(&PluginResponse::PlotMediaNames(Ok(Vec::new()))).unwrap();
+        assert_eq!(verdict[0], media[0] + 1);
+    }
+
     #[test]
     fn panel_surface_event_notification_tag_is_sixteen() {
         let notification = crate::host::HostNotification::PanelSurfaceEvent {

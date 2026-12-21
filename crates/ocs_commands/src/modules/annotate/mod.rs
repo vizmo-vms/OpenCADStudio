@@ -33,12 +33,16 @@ pub mod ordinate_dim;
 pub mod point_table_cmd;
 pub mod qdim;
 pub mod radius_dim;
+pub mod review_note;
 pub mod table_cmd;
 pub mod text;
 pub mod text_edit;
 pub mod textedit;
 pub mod tolerance_cmd;
 pub mod txt2mtxt;
+
+#[cfg(test)]
+mod dim_angle_prompt_tests;
 
 use crate::modules::{CadModule, IconKind, RibbonGroup, RibbonItem, StyleKey};
 
@@ -135,10 +139,14 @@ fn dim_tool(
     }
 }
 
-/// A text height the way the Text panel shows it (no trailing zeros).
-pub fn text_height_label(height: f64) -> String {
-    let text = format!("{height:.6}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
+/// TEXTSIZE the way the Text panel shows it: a length in the units of the
+/// drawing of `header` (LUNITS, LUPREC). The drawing on show can be another
+/// one than this thread's unit context came from, after a change of tab.
+pub fn text_height_label(header: &document::document::HeaderVariables) -> String {
+    use crate::entities::common::UnitContext;
+    use crate::entities::length_text::{length_text, LengthStyle};
+    let units = UnitContext::from_header(header);
+    length_text(header.text_height, &LengthStyle::drawing(&units))
 }
 
 fn text_tool(
@@ -393,6 +401,7 @@ impl CadModule for AnnotateModule {
                             ],
                             default: "REVCLOUD_RECTANGULAR",
                         },
+                        RibbonItem::LargeTool(review_note::tool()),
                     ],
                 },
                 // ── Annotation Scaling ───────────────────────────────────────

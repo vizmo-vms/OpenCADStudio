@@ -2,6 +2,7 @@
 //! SSM* / SS* system variables, the Sheet Set Manager palette and its
 //! dialogs, the drawing's sheet link written on save and located on open.
 
+use crate::app::server_prompt::Subject;
 use crate::app::{Message, OpenCADStudio};
 use crate::command::{CadCommand, CmdOption, CmdResult};
 use crate::scene::model::wire_model::WireModel;
@@ -94,6 +95,31 @@ pub(crate) fn read_set(path: &str) -> Result<SheetSetDatabase, String> {
     SheetSetDatabase::read(path).map_err(|e| e.to_string())
 }
 
+/// The servers that the files of a sheet set are on and that are not allowed.
+fn servers_of_set(set: &SheetSetDatabase) -> Vec<String> {
+    fn look(element: &ss::Element, found: &mut Vec<String>) {
+        let names_a_file = element
+            .attr("propname")
+            .is_some_and(|name| name.ends_with("FileName"));
+        if names_a_file && !crate::servers::allowed(&element.text) {
+            found.extend(crate::servers::server_of(&element.text));
+        }
+        for child in &element.children {
+            look(child, found);
+        }
+    }
+    let mut found = Vec::new();
+    look(&set.root, &mut found);
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// [`servers_of_set`] for the set in the file at `path`.
+pub(in crate::app) fn servers_of_set_file(path: &Path) -> Vec<String> {
+    read_set(&path.to_string_lossy()).map_or_else(|_| Vec::new(), |set| servers_of_set(&set))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn read_set(_path: &str) -> Result<SheetSetDatabase, String> {
     Err(crate::t!("Not available").into_owned())
@@ -101,7 +127,30 @@ pub(crate) fn read_set(_path: &str) -> Result<SheetSetDatabase, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_set(db: &mut SheetSetDatabase, path: &str) -> Result<(), String> {
-    db.write(path).map_err(|e| e.to_string())
+    // Another session may have saved the set since this copy was read
+    // (a shared folder): refuse rather than overwrite its change (#4913).
+    if db.path.as_deref() == Some(path) {
+        if let Ok(on_disk) = SheetSetDatabase::read(path) {
+            if on_disk.root.prop("DbFingerPrint") != db.root.prop("DbFingerPrint") {
+                return Err(crate::t!(
+                    "The sheet set was changed by another session, so this change was not written. The set shows that session's change now; make yours again."
+                )
+                .into_owned());
+            }
+        }
+    }
+    // Write beside it and rename over it, so a reader sees the old file or
+    // the new one, never half of one.
+    let temp = format!("{path}.{}.tmp", std::process::id());
+    let written = db
+        .write(&temp)
+        .and_then(|()| std::fs::rename(&temp, path).map_err(Into::into))
+        .map_err(|e| e.to_string());
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    db.path = Some(path.to_string());
+    written
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -781,18 +830,52 @@ impl OpenCADStudio {
         }
     }
 
+    /// Reads the set in the file at `path`. `None` when it names a server that
+    /// is not allowed: then a question follows, and the caller keeps what it
+    /// has. An open set stays in the list, because dialogs hold its index.
+    fn read_set_or_ask(&mut self, path: &str) -> Result<Option<SheetSetDatabase>, String> {
+        let set = read_set(path)?;
+        let names = servers_of_set(&set).join(", ");
+        if names.is_empty() {
+            return Ok(Some(set));
+        }
+        if self.nobody_answers() {
+            return Err(
+                crate::tf!("Files on {names} were not loaded: the server is not allowed.")
+                    .into_owned(),
+            );
+        }
+        self.check_servers_of(Subject::SheetSet(PathBuf::from(path)));
+        Ok(None)
+    }
+
+    /// After Allow: opens the set, or reads it again when it is open.
+    pub(in crate::app) fn use_allowed_sheet_set(&mut self, path: &Path) -> Result<(), String> {
+        let Some(k) = self.open_set_index(path) else {
+            return self.open_sheet_set(path, true);
+        };
+        if let Some(fresh) = self.read_set_or_ask(&path.to_string_lossy())? {
+            self.sheet_sets.sheet_set.sets[k] = fresh;
+            self.sheet_sets_changed();
+        }
+        Ok(())
+    }
+
+    fn open_set_index(&self, path: &Path) -> Option<usize> {
+        let key = ss::path_key(&path.to_string_lossy());
+        let sets = &self.sheet_sets.sheet_set.sets;
+        sets.iter()
+            .position(|db| db.path.as_deref().is_some_and(|p| ss::path_key(p) == key))
+    }
+
     /// Open (or bring forward) the sheet set in `path`.
     pub(in crate::app) fn open_sheet_set(&mut self, path: &Path, show: bool) -> Result<(), String> {
-        let key = ss::path_key(&path.to_string_lossy());
-        if let Some(k) = self
-            .sheet_sets.sheet_set
-            .sets
-            .iter()
-            .position(|db| db.path.as_deref().is_some_and(|p| ss::path_key(p) == key))
-        {
+        if let Some(k) = self.open_set_index(path) {
             self.sheet_sets.sheet_set.current = Some(k);
         } else {
-            let db = read_set(&path.to_string_lossy())?;
+            let Some(db) = self.read_set_or_ask(&path.to_string_lossy())? else {
+                return Ok(());
+            };
             self.sheet_sets.sheet_set.sets.push(db);
             self.sheet_sets.sheet_set.current = Some(self.sheet_sets.sheet_set.sets.len() - 1);
         }
@@ -844,25 +927,30 @@ impl OpenCADStudio {
     /// Reload every open set whose `.dst` was changed by someone else.
     fn poll_sheet_sets(&mut self) {
         let mut changed = false;
-        for db in &mut self.sheet_sets.sheet_set.sets {
-            let Some(path) = db.path.clone() else {
+        for k in 0..self.sheet_sets.sheet_set.sets.len() {
+            let Some(path) = self.sheet_sets.sheet_set.sets[k].path.clone() else {
                 continue;
             };
             let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
                 continue;
             };
             let key = ss::path_key(&path);
-            if self
-                .sheet_sets.sheet_set
-                .seen
-                .insert(key, modified)
-                .is_none_or(|t| t == modified)
-            {
-                continue;
+            let seen = &mut self.sheet_sets.sheet_set.seen;
+            match seen.get(&key) {
+                Some(&t) if t == modified => continue,
+                None => {
+                    seen.insert(key, modified);
+                    continue;
+                }
+                Some(_) => {}
             }
-            if let Ok(fresh) = read_set(&path) {
-                if fresh.root != db.root {
-                    *db = fresh;
+            // Only a read that succeeds counts the change as seen: a file
+            // caught mid-write is read again on the next poll (#4913).
+            if let Ok(fresh) = self.read_set_or_ask(&path) {
+                let manager = &mut self.sheet_sets.sheet_set;
+                manager.seen.insert(key, modified);
+                if let Some(fresh) = fresh.filter(|fresh| fresh.root != manager.sets[k].root) {
+                    manager.sets[k] = fresh;
                     changed = true;
                 }
             }
@@ -882,6 +970,12 @@ impl OpenCADStudio {
         };
         if let Err(e) = write_set(db, &path) {
             self.command_line.push_error(&format!("{path}: {e}"));
+            // What is on disk is the set now; show it, not the refused copy.
+            if let Ok(Some(fresh)) = self.read_set_or_ask(&path) {
+                if let Some(db) = self.sheet_sets.sheet_set.db_mut() {
+                    *db = fresh;
+                }
+            }
         }
         self.sheet_sets_changed();
     }
@@ -953,6 +1047,14 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn on_sheet_set(&mut self, m: SheetSetMsg) -> Task<Message> {
+        // The user picked or typed these paths.
+        if let SheetSetMsg::OpenPicked(Some(path))
+        | SheetSetMsg::ImportPicked(Some(path))
+        | SheetSetMsg::TemplatePicked(Some(path))
+        | SheetSetMsg::FolderPicked(_, Some(path)) = &m
+        {
+            crate::servers::allow_chosen(path);
+        }
         match m {
             SheetSetMsg::PickSet(Some(k)) => {
                 if k < self.sheet_sets.sheet_set.sets.len() {
@@ -967,7 +1069,11 @@ impl OpenCADStudio {
                     self.sheet_sets.sheet_set.collapsed.insert(id);
                 }
             }
-            SheetSetMsg::Select(id) => self.sheet_sets.sheet_set.selected = Some(id),
+            SheetSetMsg::Select(id) => {
+                self.sheet_sets.sheet_set.selected = Some(id);
+                self.sheet_sets.sheet_set.list_keys.active = true;
+            }
+            SheetSetMsg::ListScrolled(view) => self.sheet_sets.sheet_set.list_keys.view = Some(view),
             SheetSetMsg::Activate(id) => {
                 self.sheet_sets.sheet_set.selected = Some(id.clone());
                 if self.component_kind(&id) == Some(ComponentKind::Sheet) {
@@ -1168,8 +1274,9 @@ impl OpenCADStudio {
             SheetSetMsg::OpenDrawing(path) => return self.update(Message::FileOpen(FileOpenMsg::OpenRecent(PathBuf::from(path)))),
             SheetSetMsg::Refresh => {
                 if let Some(path) = self.sheet_sets.sheet_set.db().and_then(|db| db.path.clone()) {
-                    match read_set(&path) {
-                        Ok(db) => {
+                    match self.read_set_or_ask(&path) {
+                        Ok(None) => {}
+                        Ok(Some(db)) => {
                             if let Some(slot) = self.sheet_sets.sheet_set.db_mut() {
                                 *slot = db;
                             }
@@ -1518,6 +1625,7 @@ impl OpenCADStudio {
         };
         let path = PathBuf::from(&reference.file_name);
         if let Some(k) = self.tab_showing(&path) {
+            self.refresh_open_sheet_fields(k);
             return Task::batch([
                 self.update(Message::Tab(TabMsg::Switch(k))),
                 Task::done(Message::Layout(LayoutMsg::Switch(reference.name))),
@@ -1532,14 +1640,19 @@ impl OpenCADStudio {
         self.update(Message::FileOpen(FileOpenMsg::OpenRecent(path)))
     }
 
+    /// A sheet's fields show the open sets' current values: every way a
+    /// drawing is opened or brought forward runs this (#5026).
+    pub(in crate::app) fn refresh_open_sheet_fields(&mut self, i: usize) {
+        if !self.sheet_sets.sheet_set.sets.is_empty() && refresh_sheet_fields(&mut self.tabs[i].scene) {
+            self.tabs[i].dirty = true;
+        }
+    }
+
     /// After a drawing opened: switch to the sheet layout that was asked for,
     /// and locate the sheet set the drawing names (SSLOCATE / SSMAUTOOPEN).
     pub(in crate::app) fn sheet_set_after_open(&mut self, i: usize) -> Task<Message> {
         let mut task = Task::none();
-        // A sheet's fields show its current values once it is open.
-        if !self.sheet_sets.sheet_set.sets.is_empty() && refresh_sheet_fields(&mut self.tabs[i].scene) {
-            self.tabs[i].dirty = true;
-        }
+        self.refresh_open_sheet_fields(i);
         let path = self.tabs[i]
             .current_path
             .as_ref()
@@ -1555,32 +1668,77 @@ impl OpenCADStudio {
                 }
             }
         }
-        if self.sheet_sets.sheet_set.settings.locate == 1 {
-            if let Some(data) = self.tabs[i].scene.session.document.sheet_set_data() {
-                let named = PathBuf::from(&data.sheet_set_file_name);
-                // A moved set is looked for next to the drawing.
-                let found = if named.exists() {
-                    Some(named)
-                } else {
-                    path.as_deref().and_then(|p| {
-                        let beside = Path::new(p).parent()?.join(named.file_name()?);
-                        beside.exists().then_some(beside)
-                    })
-                };
-                self.sheet_sets.sheet_set.found = found
-                    .as_ref()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if let Some(found) = found {
-                    let show = self.sheet_sets.sheet_set.settings.auto_open == 1;
-                    if let Err(e) = self.open_sheet_set(&found, show) {
-                        self.command_line
-                            .push_error(&format!("{}: {e}", found.display()));
-                    }
-                }
+        self.locate_sheet_set(i);
+        task
+    }
+
+    /// Opens the sheet set that the drawing names (SSLOCATE / SSMAUTOOPEN). It
+    /// waits while the set or its files are on a server that is not allowed.
+    pub(in crate::app) fn locate_sheet_set(&mut self, i: usize) {
+        if self.sheet_sets.sheet_set.settings.locate != 1
+            || self.tabs[i]
+                .scene
+                .session
+                .document
+                .sheet_set_data()
+                .is_none()
+        {
+            return;
+        }
+        let found = self.named_sheet_set(i);
+        self.sheet_sets.sheet_set.found = found
+            .as_ref()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !self.sheet_set_servers(i).is_empty() {
+            return;
+        }
+        if let Some(found) = found {
+            let show = self.sheet_sets.sheet_set.settings.auto_open == 1;
+            if let Err(e) = self.open_sheet_set(&found, show) {
+                self.command_line
+                    .push_error(&format!("{}: {e}", found.display()));
             }
         }
-        task
+    }
+
+    /// The sheet set file that the drawing names. A moved set is looked for
+    /// next to the drawing.
+    fn named_sheet_set(&self, i: usize) -> Option<PathBuf> {
+        let data = self.tabs[i].scene.session.document.sheet_set_data()?;
+        let named = PathBuf::from(&data.sheet_set_file_name);
+        if crate::servers::allowed(&data.sheet_set_file_name) && named.exists() {
+            return Some(named);
+        }
+        let beside = self.tabs[i]
+            .current_path
+            .as_deref()?
+            .parent()?
+            .join(named.file_name()?);
+        beside.exists().then_some(beside)
+    }
+
+    /// The servers that opening the drawing's sheet set needs and that are not
+    /// allowed: that of the set, and those of its sheets and folders.
+    pub(in crate::app) fn sheet_set_servers(&self, i: usize) -> Vec<String> {
+        if self.sheet_sets.sheet_set.settings.locate != 1 {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        if let Some(data) = self.tabs[i].scene.session.document.sheet_set_data() {
+            if !crate::servers::allowed(&data.sheet_set_file_name) {
+                found.extend(crate::servers::server_of(&data.sheet_set_file_name));
+            }
+        }
+        let set = self
+            .named_sheet_set(i)
+            .and_then(|path| read_set(&path.to_string_lossy()).ok());
+        if let Some(set) = set {
+            found.extend(servers_of_set(&set));
+        }
+        found.sort();
+        found.dedup();
+        found
     }
 
     /// Before a native save: a drawing that is a sheet of an open set records
@@ -2743,6 +2901,7 @@ impl OpenCADStudio {
     fn finish_wizard(&mut self, mut w: Wizard) -> Task<Message> {
         crate::ui::window::sheet_set::sync_wizard_draft(&mut w);
         let path = crate::ui::window::sheet_set::wizard_dst_path(&w);
+        crate::servers::allow_chosen(Path::new(&w.folder));
         if w.name.trim().is_empty() || !Path::new(&w.folder).is_dir() {
             w.error = Some(
                 crate::t!("The folder for the sheet set data file does not exist.").into_owned(),
@@ -2859,7 +3018,11 @@ impl OpenCADStudio {
                         let _ = std::fs::create_dir_all(&folder);
                         folder.to_string_lossy().to_string()
                     } else {
-                        f.folder.trim().to_string()
+                        let typed = f.folder.trim();
+                        if typed != parent_folder {
+                            crate::servers::allow_chosen(Path::new(typed));
+                        }
+                        typed.to_string()
                     };
                     if !folder.is_empty() {
                         db.set_file_reference(&sub, "NewSheetLocation", &folder);
@@ -3035,6 +3198,11 @@ impl OpenCADStudio {
         );
         if let Err(e) = write_set(db, &write.dst) {
             self.command_line.push_error(&format!("{}: {e}", write.dst));
+            if let Ok(Some(fresh)) = self.read_set_or_ask(&write.dst) {
+                if let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(f.set) {
+                    *db = fresh;
+                }
+            }
         }
         // "Open in drawing editor" (off by default) opens the new sheet.
         self.close_active_modal();
@@ -3378,7 +3546,13 @@ fn write_properties(db: &mut SheetSetDatabase, p: &Properties) {
                 }
             }
             RowKey::Folder(name) | RowKey::File(name) => {
-                db.set_file_reference(&p.component, name, r.value.trim());
+                let typed = r.value.trim();
+                // Only a changed value is the user's own choice: the others
+                // come from the file of the set.
+                if db.file_reference(&p.component, name).unwrap_or_default() != typed {
+                    crate::servers::allow_chosen(Path::new(typed));
+                }
+                db.set_file_reference(&p.component, name, typed);
             }
             RowKey::PromptTemplate => {
                 // The set keeps it as an int (1), a subset as a short (-1).

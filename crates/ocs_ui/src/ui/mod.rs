@@ -20,6 +20,7 @@ pub mod modal;
 pub mod node_graph;
 pub mod overlay;
 pub mod panel_events;
+pub mod panel_focus;
 pub mod points_menu;
 pub mod traverse_editor;
 pub mod prefs;
@@ -39,6 +40,7 @@ pub mod user_icons;
 pub mod wide_menu;
 pub mod window;
 pub mod wrap_bar;
+pub mod zoom_image;
 
 pub use command_line::CommandLine;
 pub use properties::PropertiesPanel;

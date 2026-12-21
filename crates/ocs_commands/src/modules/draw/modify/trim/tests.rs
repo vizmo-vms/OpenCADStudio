@@ -3022,6 +3022,16 @@ fn trim_preview_marks_only_the_removed_part() {
     // Everything covered: nothing to mark; no cover: all of it.
     assert!(uncovered_runs(&whole, &[&whole]).is_empty());
     assert_eq!(uncovered_runs(&whole, &[]), vec![whole.clone()]);
+    // #5217: long kept pieces do not stretch over the removed part: on a
+    // rectangle's three sides the mark runs from one cut to the other.
+    let sides = [[0.0, 0.0, 0.0], [0.0, 10.0, 0.0], [10.0, 10.0, 0.0], [10.0, 0.0, 0.0]];
+    let runs = uncovered_runs(
+        &sides,
+        &[&[[0.0, 0.0, 0.0], [0.0, 4.0, 0.0]], &[[10.0, 6.0, 0.0], [10.0, 0.0, 0.0]]],
+    );
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(runs[0][0][1] <= 4.0 + 0.8, "{:?}", runs[0]);
+    assert!((runs[0].last().unwrap()[1] - 6.0).abs() < 0.8, "{:?}", runs[0]);
     // #4725: a line trimmed in the middle has no sample there of its own.
     let line = [[0.0, 0.0, 0.0], [9.0, 0.0, 0.0]];
     let runs = uncovered_runs(&line, &[&[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], &[[6.0, 0.0, 0.0], [9.0, 0.0, 0.0]]]);
@@ -3075,6 +3085,10 @@ fn trim_and_extend_move_a_linear_dimensions_extension_line() {
     assert!((d.second_point.x - 7.0).abs() < 1e-9, "{:?}", d.second_point);
     assert!((d.definition_point.x - 7.0).abs() < 1e-9);
     assert!((d.base.actual_measurement - 7.0).abs() < 1e-9);
+    // The base point follows and default text is placed again, not dragged
+    // off the dimension line.
+    assert_eq!(d.base.definition_point, d.definition_point);
+    assert_eq!(d.base.text_middle_point, Vector3::ZERO);
 }
 
 #[test]
