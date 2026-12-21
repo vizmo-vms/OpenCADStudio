@@ -44,7 +44,13 @@ impl AppHost<'_> {
                     separator => separator,
                 };
                 let csv = data::csv_text(&list(&a[0]), &separator);
-                let written = self
+                // A SecurePlan drawing's content leaves only through Apply (DSK-03).
+                #[cfg(feature = "secureplan")]
+                let refused = self.app.secureplan_refuse_save(self.i);
+                #[cfg(not(feature = "secureplan"))]
+                let refused = false;
+                let written = !refused
+                    && self
                     .file_path(&text(&a[1]))
                     .filter(|path| self.app.graph_path_allowed(self.i, path))
                     .is_some_and(|path| write_text(&path, &csv));

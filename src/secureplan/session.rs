@@ -2311,6 +2311,12 @@ pub(crate) mod tests {
         assert!(last_error(&h.app).contains("Use Apply"), "BSAVEFILE from another tab was not refused");
         assert!(!h.dir().join("block.dwg").exists());
         h.app.active_tab = index;
+        // LAYERSTATE EXPORT writes no .las file for it.
+        let las = h.dir().join("state.las");
+        h.app.command_line.last_error = None;
+        let _ = h.app.run_command_line(&format!("-LAYERSTATE EXPORT S {}", las.display()));
+        assert!(!las.exists());
+        assert!(last_error(&h.app).contains("Use Apply"), "LAYERSTATE EXPORT: {}", last_error(&h.app));
         for command in [
             "PLOT", "WBLOCK", "WB", "_saveas", "QSAVE", "XATTACH", "XRELOAD", "EXPORTPDF", "DXFOUT", "XREFSHOW",
             "XREFATTACHFILE inner.dwg", "-POINTCLOUDATTACH", "PDFIMPORT", "_PDFIMPORTFILE plan.pdf", "BSAVEFILE",

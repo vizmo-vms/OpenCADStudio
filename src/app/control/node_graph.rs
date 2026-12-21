@@ -1129,6 +1129,18 @@ mod data_node_tests {
         assert!(underlays(&app) > 0);
     }
 
+    /// The Write CSV node writes nothing for a SecurePlan drawing (DSK-03).
+    #[cfg(feature = "secureplan")]
+    #[test]
+    fn write_csv_writes_nothing_for_a_secureplan_drawing() {
+        let mut h = crate::app::secureplan::session::tests::Harness::new("graph_csv");
+        h.open_dxf();
+        let out = h.dir().join("out.csv");
+        let writer = add(&mut h.app, "Write CSV", json!({"rows": [["a"]], "path": out.to_string_lossy()}));
+        assert_eq!(output(&h.app, writer, "written"), json!(false));
+        assert!(!out.exists());
+    }
+
     /// A list on a scalar input runs the node once per item.
     #[test]
     fn data_nodes_lace_over_lists() {

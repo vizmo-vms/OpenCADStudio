@@ -63,6 +63,9 @@
 //!   `crates/ocs_ui/src/ui/window/options.rs`: no file on another machine
 //!   even on a server the user allowed, no question about servers and no
 //!   servers setting (DSK-02);
+//! - `src/app/update/file/save.rs` (`wblock_write`), `src/app/node_graph/ops.rs`
+//!   (Write CSV), `src/app/commands/layers.rs` (LAYERSTATE EXPORT): no write
+//!   of a bound document's content (DSK-03);
 //! - `src/app/tool_windows.rs`, `src/app/view/mod.rs`,
 //!   `crates/ocs_ui/src/ui/wrap_bar.rs`: no drawing tab detached into a
 //!   window of its own (DSK-04).

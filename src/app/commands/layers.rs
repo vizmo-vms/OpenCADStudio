@@ -3098,7 +3098,13 @@ fn start_layerstate_any_case(app: &mut OpenCADStudio, command_text: &str, i: usi
         }
         "EXPORT" | "E" => {
             let path_text = tail.trim().trim_matches('"');
-            if arg.is_empty() || path_text.is_empty() {
+            // A SecurePlan drawing's content leaves only through Apply (DSK-03).
+            #[cfg(feature = "secureplan")]
+            let refused = app.secureplan_refuse_save(i);
+            #[cfg(not(feature = "secureplan"))]
+            let refused = false;
+            if refused {
+            } else if arg.is_empty() || path_text.is_empty() {
                 app.command_line.push_info(
                     crate::t!("Usage: LAYERSTATE EXPORT <name> <file.las>").as_ref(),
                 );
