@@ -412,6 +412,7 @@ pub(crate) mod tests {
     }
 
     /// SecurePlan CAD keeps its drawings in its one window (DSK-04).
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_drawing_tab_is_never_detached() {
         let mut app = crate::app::OpenCADStudio::new_for_test();

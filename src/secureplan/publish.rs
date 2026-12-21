@@ -1226,8 +1226,7 @@ fn viewport_content(scene: &crate::scene::Scene, view: &ViewLayer, all_visible: 
     if scene.session.document.header.paper_space_linetype_scaling {
         let k = view.model_per_paper as f32;
         for wire in &mut wires {
-            wire.pattern_length *= k;
-            wire.pattern = wire.pattern.map(|value| value * k);
+            wire.scale_dash_pattern(k);
         }
     }
     let (mut hatches, wipeouts) = scene.secureplan_viewport_fills(view.viewport, all_visible);

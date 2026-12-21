@@ -19,6 +19,11 @@ impl OpenCADStudio {
         path: std::path::PathBuf,
         unit: i16,
     ) -> Task<Message> {
+        // No write of a bound drawing's content, from any entry point (DSK-03).
+        #[cfg(feature = "secureplan")]
+        if self.secureplan_refuse_save(i) {
+            return Task::none();
+        }
         if self.lifecycle.read_only {
             self.command_line.push_error(
                 crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),

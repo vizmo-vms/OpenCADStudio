@@ -458,6 +458,7 @@ mod tests {
     /// Only an Allow for a server that the graph needs makes it run again, and
     /// each run counts as that run.
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn a_graph_runs_again_only_for_its_own_server() {
         let mut files = GraphFiles::default();
         files.refused.insert("own-graph.invalid".into());
@@ -487,6 +488,7 @@ mod tests {
 
     /// A path that the user types in a node is the user's own choice.
     #[test]
+    #[cfg(not(feature = "secureplan"))] // SecurePlan CAD opens no file on a server
     fn a_typed_path_in_a_node_needs_no_question() {
         let mut app = new_app();
         let i = app.active_tab;

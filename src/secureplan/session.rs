@@ -39,6 +39,8 @@ pub const REFUSED_COMMANDS: &[&str] = &[
     // Open CAD Studio 2026.52: the block open in the Block Editor to a file,
     // and DXFOUT's internal steps, which take their path in the command.
     "BSAVEFILE", "DXFOUTOBJECTS", "DXFOUTWRITE",
+    // WBLOCK's internal steps, which also take their path in the command.
+    "WBLOCKWRITE", "WBLOCKFILE",
 ];
 
 /// The mode the web grants (BRG-08). Only `Edit` may Apply.
@@ -2296,10 +2298,24 @@ pub(crate) mod tests {
             let _ = h.app.update(message);
             assert!(last_error(&h.app).contains("Use Apply"), "{label} was not refused");
         }
+        // BSAVEFILE's file is refused for the Block Editor's drawing even
+        // when another tab is active.
+        let other = (0..h.app.tabs.len()).find(|&j| j != index).expect("a second tab");
+        h.app.active_tab = other;
+        h.app.command_line.last_error = None;
+        let _ = h.app.update(Message::Wblock(crate::ui::window::wblock::WblockMsg::EditedBlockFile(
+            h.app.tabs[index].id,
+            "B".into(),
+            Some(h.dir().join("block.dwg")),
+        )));
+        assert!(last_error(&h.app).contains("Use Apply"), "BSAVEFILE from another tab was not refused");
+        assert!(!h.dir().join("block.dwg").exists());
+        h.app.active_tab = index;
         for command in [
             "PLOT", "WBLOCK", "WB", "_saveas", "QSAVE", "XATTACH", "XRELOAD", "EXPORTPDF", "DXFOUT", "XREFSHOW",
             "XREFATTACHFILE inner.dwg", "-POINTCLOUDATTACH", "PDFIMPORT", "_PDFIMPORTFILE plan.pdf", "BSAVEFILE",
             "_DXFOUTOBJECTS {\"path\":\"out.dxf\"}", "_DXFOUTWRITE {\"path\":\"out.dxf\"}",
+            "_WBLOCKWRITE {\"path\":\"out.dwg\",\"source\":{\"drawing\":true}}", "_-WBLOCKFILE out.dwg",
         ] {
             h.app.command_line.last_error = None;
             let _ = h.app.dispatch_command(command);
