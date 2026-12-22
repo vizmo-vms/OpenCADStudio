@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use sha2_011::{Digest, Sha256};
+use sha2::{Digest, Sha256};
 
 use super::protocol::{TransferStart, JSON_PAYLOAD_MEDIA_TYPES, MAX_JSON_PAYLOAD_BYTES, MAX_TRANSFER_BYTES};
 use super::redact::Redacted;

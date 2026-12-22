@@ -32,7 +32,9 @@ for worker-thread access. A panic in the callback fails plugin loading.
 `HostApi::document_path(tab_id)` returns the saved path for a document tab.
 
 V6 adds a typed system-variable interface. This fork currently implements
-`CLAYER` (current drawing layer) and `SNAPANG` (snap-angle degrees). Unknown
+`CLAYER` (current drawing layer), `SNAPANG` (snap-angle degrees) and the
+pattern, scale and angle the next `HATCH` starts with (`HPNAME`, `HPSCALE`,
+`HPANG` in degrees). Unknown
 variables return an error rather than silently accepting a value.
 
 ### High-level layout
@@ -132,7 +134,9 @@ The frame format supports:
 
 Because the socket is full-duplex, the host can push
 `HostNotification::DocumentChangedV4`, `SelectionChangedV4`, or
-`DocumentTabClosed` to a plugin at any time, and the plugin can stream
+`DocumentTabClosed` to a plugin at any time (API 27+ plugins receive
+`DocumentChangedDelta` instead of the legacy `DocumentChangedRegions`
+boundary notification), and the plugin can stream
 `PluginNotification::Output`/`Progress`/`Log` back while a long command is still
 running.
 
@@ -166,6 +170,9 @@ useful when the plugin spawns a background worker (for example, the Python REPL'
 mutation thread) that needs to read the document snapshot or apply mutations
 without blocking the runner loop. Obtain it from `HostApi::plugin_request_sender()`;
 it is only available when the plugin is hosted out-of-process by a V4 runner.
+A sender acts on the tab it was taken on; after a successful
+`TableOperation::DrawingOpen` sent through it, it acts on the opened drawing, so a
+worker that opens a drawing and then runs a command (`PAGESETUP`) runs it there.
 
 ```rust
 use ocs_plugin_api::host::{
@@ -359,8 +366,8 @@ struct SnapshotWorker {
 
 impl SnapshotWorker {
     fn add_point(&self, x: f64, y: f64, z: f64) -> anyhow::Result<u64> {
-        use opencadcodec::entities::Point;
-        use opencadcodec::EntityType;
+        use ocs_plugin_api::host::document::entities::Point;
+        use ocs_plugin_api::host::document::EntityType;
 
         let mut p = Point::from_coords(x, y, z);
         p.common.layer = "0".to_string();

@@ -1,4 +1,4 @@
-use codec::{EntityType, Handle};
+use document::{EntityType, Handle};
 
 impl super::OpenCADStudio {
     pub(super) fn open_tolerance_dialog(&mut self, editing: Option<Handle>) {
@@ -7,26 +7,26 @@ impl super::OpenCADStudio {
             return;
         }
         let text = editing
-            .and_then(|handle| self.tabs[i].scene.document.get_entity(handle))
+            .and_then(|handle| self.tabs[i].scene.session.document.get_entity(handle))
             .and_then(|entity| match entity {
                 EntityType::Tolerance(tolerance) => Some(tolerance.text.as_str()),
                 _ => None,
             })
             .unwrap_or_default();
-        self.geometric_tolerance = Some(
-            crate::ui::window::geometric_tolerance::State::from_text(editing, text),
-        );
+        self.dialogs.geometric_tolerance = Some(crate::ui::window::geometric_tolerance::State::from_text(
+            editing, text,
+        ));
         self.active_modal = Some(super::ModalKind::GeometricTolerance);
-        self.modal_offset = iced::Vector::ZERO;
-        self.modal_resize = iced::Vector::ZERO;
-        self.modal_content_size = None;
-        self.modal_drag_last = None;
-        self.modal_dragging = false;
-        self.modal_resizing = false;
+        self.modal_frame.modal_offset = iced::Vector::ZERO;
+        self.modal_frame.modal_resize = iced::Vector::ZERO;
+        self.modal_frame.modal_content_size = None;
+        self.modal_frame.modal_drag_last = None;
+        self.modal_frame.modal_dragging = false;
+        self.modal_frame.modal_resizing = false;
     }
 
     pub(super) fn apply_tolerance_dialog_edit(&mut self) -> bool {
-        let Some(state) = self.geometric_tolerance.as_ref() else {
+        let Some(state) = self.dialogs.geometric_tolerance.as_ref() else {
             return false;
         };
         let Some(handle) = state.editing else {
@@ -37,19 +37,15 @@ impl super::OpenCADStudio {
         }
         let text = state.to_text();
         let i = self.active_tab;
-        let unchanged = self.tabs[i]
-            .scene
-            .document
-            .get_entity(handle)
-            .is_some_and(|entity| {
-                matches!(entity, EntityType::Tolerance(tolerance) if tolerance.text == text)
-            });
+        let unchanged = self.tabs[i].scene.session.document.get_entity(handle).is_some_and(
+            |entity| matches!(entity, EntityType::Tolerance(tolerance) if tolerance.text == text),
+        );
         if unchanged {
             return true;
         }
         self.push_undo_snapshot(i, "TOLERANCE");
         let Some(EntityType::Tolerance(tolerance)) =
-            self.tabs[i].scene.document.get_entity_mut(handle)
+            self.tabs[i].scene.session.document.get_entity_mut(handle)
         else {
             return false;
         };
@@ -63,30 +59,27 @@ impl super::OpenCADStudio {
     }
 
     pub(super) fn begin_tolerance_placement(&mut self) -> bool {
-        let Some(state) = self.geometric_tolerance.take() else {
+        let Some(state) = self.dialogs.geometric_tolerance.take() else {
             return false;
         };
         if !state.is_valid() || state.editing.is_some() {
-            self.geometric_tolerance = Some(state);
+            self.dialogs.geometric_tolerance = Some(state);
             return false;
         }
         let i = self.active_tab;
         let text = state.to_text();
-        let mut preview_entity = EntityType::Tolerance(
-            codec::entities::Tolerance::with_text(
-                codec::types::Vector3::ZERO,
-                text.clone(),
-            ),
-        );
+        let mut preview_entity = EntityType::Tolerance(document::entities::Tolerance::with_text(
+            document::types::Vector3::ZERO,
+            text.clone(),
+        ));
         crate::scene::creation_style::apply_current_creation_styles(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &mut preview_entity,
         );
         let preview_strokes = match &preview_entity {
-            EntityType::Tolerance(tolerance) => crate::entities::tolerance::preview_strokes(
-                tolerance,
-                &self.tabs[i].scene.document,
-            ),
+            EntityType::Tolerance(tolerance) => {
+                crate::entities::tolerance::preview_strokes(tolerance, &self.tabs[i].scene.session.document)
+            }
             _ => Vec::new(),
         };
         let mut command = crate::modules::annotate::tolerance_cmd::ToleranceCommand::with_text(

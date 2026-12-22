@@ -1,4 +1,4 @@
-# getrandom 0.3 (pulled by ahash via opencadcodec) needs this cfg to select its
+# getrandom 0.3 (pulled by ahash via document) needs this cfg to select its
 # browser backend on wasm32-unknown-unknown, alongside its `wasm_js` feature
 # (enabled in Cargo.toml for the wasm target). Without it the web build fails
 # with "wasm32-unknown-unknown targets are not supported by default".
@@ -25,9 +25,17 @@ rustflags = [
     "-Clink-arg=-Wl,--exclude-all-symbols",
 ]
 
+# `crt-static` links the MSVC C runtime into the binaries, so they start on
+# a Windows install without the Visual C++ Redistributable (#3289).
 [target.x86_64-pc-windows-msvc]
 rustflags = [
     "-Clink-arg=/STACK:16777216",
+    "-Ctarget-feature=+crt-static",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+    "-Ctarget-feature=+crt-static",
 ]
 
 # Widget tests render with tiny-skia. Each iced_test simulator otherwise makes

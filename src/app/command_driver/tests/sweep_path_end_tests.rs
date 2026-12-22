@@ -1,0 +1,111 @@
+
+#[cfg(test)]
+mod sweep_path_end_tests {
+    use crate::app::OpenCADStudio;
+    use crate::command::CmdResult;
+    use document::entities::{LwPolyline, LwVertex};
+    use document::types::Vector2;
+
+    /// Picked near its far end, a path is swept from that end. A path whose
+    /// start lies farther from the world origin than its end used to fail.
+    #[test]
+    fn sweep_from_the_picked_end_of_a_bent_path() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let mut hexagon = LwPolyline::new();
+        for k in 0..6 {
+            let a = (60.0 * k as f64).to_radians();
+            hexagon
+                .vertices
+                .push(LwVertex::new(Vector2::new(5.0 * a.cos(), 5.0 * a.sin())));
+        }
+        hexagon.is_closed = true;
+        let profile = app.tabs[i]
+            .scene
+            .add_entity(document::EntityType::LwPolyline(hexagon));
+        let mut path = LwPolyline::new();
+        path.vertices.push(LwVertex::new(Vector2::new(20.0, 0.0)));
+        path.vertices.push(LwVertex::with_bulge(
+            Vector2::new(60.0, 0.0),
+            22.5f64.to_radians().tan(),
+        ));
+        path.vertices.push(LwVertex::new(Vector2::new(80.0, 20.0)));
+        path.vertices.push(LwVertex::new(Vector2::new(80.0, 60.0)));
+        let path = app.tabs[i]
+            .scene
+            .add_entity(document::EntityType::LwPolyline(path));
+        let options = crate::command::SweepOptions {
+            path_pick: Some(glam::DVec3::new(80.0, 40.0, 0.0)),
+            ..crate::command::SweepOptions::default()
+        };
+        let _ = app.apply_cmd_result(CmdResult::Edit(crate::command::result::DocumentEdit::SweepEntities {
+            handles: vec![profile],
+            path_handle: path,
+            mode: crate::command::ExtrudeMode::Solid,
+            options,
+            color: [1.0; 4],
+            expressions: [None, None],
+        }));
+        let swept = app.tabs[i]
+            .scene
+            .session.document
+            .entities()
+            .any(|entity| matches!(entity, document::EntityType::Solid3D(_)));
+        assert!(swept, "the sweep from the picked end makes a solid");
+    }
+
+    /// A helix is a path of many knot spans: swept as one curve, not as one
+    /// copy of the whole helix per span (#5116).
+    #[test]
+    fn sweep_along_a_helix() {
+        use ocs_geom::space::{HelixCurve, HelixDirection};
+        let curve = HelixCurve {
+            base_center: [0.0, 0.0, 0.0],
+            axis_direction: [0.0, 0.0, 1.0],
+            start_direction: [1.0, 0.0, 0.0],
+            base_radius: 5.0,
+            top_radius: 5.0,
+            height: 10.0,
+            turns: 3.0,
+            direction: HelixDirection::CounterClockwise,
+        };
+        let nurbs = curve.nurbs().unwrap();
+        let mut helix = document::entities::Helix::new();
+        helix.spline.degree = nurbs.degree() as i32;
+        helix.spline.knots = nurbs.knots().to_vec();
+        helix.spline.control_points = nurbs
+            .control_points()
+            .iter()
+            .map(|p| document::types::Vector3::new(p[0], p[1], p[2]))
+            .collect();
+        helix.spline.flags.rational = nurbs.is_rational();
+        if helix.spline.flags.rational {
+            helix.spline.weights = nurbs.weights().to_vec();
+        }
+        for mode in [crate::command::ExtrudeMode::Solid, crate::command::ExtrudeMode::Surface] {
+            let mut app = OpenCADStudio::new_for_test();
+            app.automation_op(r#"{"op":"new"}"#);
+            let i = app.active_tab;
+            let mut circle = document::Circle::new();
+            circle.radius = 0.5;
+            circle.center = document::types::Vector3::new(20.0, 0.0, 0.0);
+            let profile = app.tabs[i].scene.add_entity(document::EntityType::Circle(circle));
+            let path = app.tabs[i]
+                .scene
+                .add_entity(document::EntityType::Helix(Box::new(helix.clone())));
+            let _ = app.apply_cmd_result(CmdResult::Edit(crate::command::result::DocumentEdit::SweepEntities {
+                handles: vec![profile],
+                path_handle: path,
+                mode,
+                options: crate::command::SweepOptions::default(),
+                color: [1.0; 4],
+                expressions: [None, None],
+            }));
+            let swept = app.tabs[i].scene.session.document.entities().any(|entity| {
+                matches!(entity, document::EntityType::Solid3D(_) | document::EntityType::Surface(_))
+            });
+            assert!(swept, "{mode:?} along a helix");
+        }
+    }
+}

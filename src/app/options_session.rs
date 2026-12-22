@@ -37,7 +37,7 @@ pub(super) struct OptionsSnapshot {
 impl OpenCADStudio {
     fn options_snapshot(&self) -> OptionsSnapshot {
         let header = self.tabs.get(self.active_tab).map(|tab| {
-            let h = &tab.scene.document.header;
+            let h = &tab.scene.session.document.header;
             HeaderVars {
                 isolines: h.isolines,
                 display_silhouette: h.display_silhouette,
@@ -49,23 +49,29 @@ impl OpenCADStudio {
                 tab_dirty: tab.dirty,
             }
         });
+        // Where windows sit is not an option: the Options window records its
+        // own placement once it is open, which made the window dirty at once.
+        let mut config = self.current_config();
+        config.dock.tool_windows.clear();
+        config.dock.detached.clear();
         OptionsSnapshot {
-            config: self.current_config(),
+            config,
             header,
-            textfill: crate::scene::text::sdf_atlas::textfill(),
+            textfill: self.prefs.textfill,
         }
     }
 
     /// The window opens: remember the state to come back to.
     pub(super) fn options_open(&mut self) {
         self.active_modal = Some(super::ModalKind::Options);
-        self.options_saved = Some(self.options_snapshot());
-        self.options_close_confirm = false;
+        self.options_dialog.options_saved = Some(self.options_snapshot());
+        self.options_dialog.options_restore_confirm = false;
+        self.options_dialog.server_input.clear();
     }
 
     /// Whether anything changed since the window opened or Apply was pressed.
     pub(super) fn options_dirty(&self) -> bool {
-        match &self.options_saved {
+        match &self.options_dialog.options_saved {
             Some(saved) => *saved != self.options_snapshot(),
             None => false,
         }
@@ -74,16 +80,29 @@ impl OpenCADStudio {
     /// Apply: the current state becomes the state to come back to, and is
     /// written to disk.
     pub(super) fn options_apply(&mut self) {
-        self.options_saved = Some(self.options_snapshot());
-        self.options_close_confirm = false;
+        self.options_dialog.options_saved = Some(self.options_snapshot());
+        self.options_dialog.options_restore_confirm = false;
         self.save_config();
+    }
+
+    /// Restore Defaults: every preference as a fresh configuration has it,
+    /// the recent files kept. Like any change it waits for Apply or OK.
+    pub(super) fn options_restore_defaults(&mut self) {
+        let now = self.current_config();
+        let mut config = super::config::AppConfig {
+            recent: now.recent,
+            ..Default::default()
+        };
+        config.dock.tool_windows = now.dock.tool_windows;
+        config.dock.detached = now.dock.detached;
+        self.apply_config(config);
     }
 
     /// Close: put everything back to the last commit. The caller closes the
     /// window afterwards.
     pub(super) fn options_discard(&mut self) {
-        self.options_close_confirm = false;
-        if let Some(saved) = self.options_saved.take() {
+        self.options_dialog.options_restore_confirm = false;
+        if let Some(saved) = self.options_dialog.options_saved.take() {
             self.options_revert_to(saved);
         }
     }
@@ -91,8 +110,8 @@ impl OpenCADStudio {
     /// Forget the commit point without reverting (OK, or a close that had
     /// nothing to lose).
     pub(super) fn options_forget(&mut self) {
-        self.options_saved = None;
-        self.options_close_confirm = false;
+        self.options_dialog.options_saved = None;
+        self.options_dialog.options_restore_confirm = false;
     }
 
     fn options_revert_to(&mut self, saved: OptionsSnapshot) {
@@ -103,7 +122,11 @@ impl OpenCADStudio {
         if current.config != saved.config {
             // `apply_config` distributes every persisted preference, the
             // theme and the language the way start-up does.
-            self.apply_config(saved.config.clone());
+            let mut config = saved.config.clone();
+            let placed = self.current_config().dock;
+            config.dock.tool_windows = placed.tool_windows;
+            config.dock.detached = placed.detached;
+            self.apply_config(config);
         }
         if current.textfill != saved.textfill {
             // The glyph atlas was re-baked for the other setting.
@@ -113,7 +136,7 @@ impl OpenCADStudio {
             if now != then {
                 let i = self.active_tab;
                 if let Some(tab) = self.tabs.get_mut(i) {
-                    let h = &mut tab.scene.document.header;
+                    let h = &mut tab.scene.session.document.header;
                     h.isolines = then.isolines;
                     h.display_silhouette = then.display_silhouette;
                     h.surface_u_density = then.surface_u_density;
@@ -129,7 +152,7 @@ impl OpenCADStudio {
                     }
                 }
                 if now.isolines != then.isolines {
-                    self.isolines_awaiting_regen = false;
+                    self.pending.isolines_awaiting_regen = false;
                     self.regenerate_meshes();
                 }
             }
@@ -140,6 +163,7 @@ impl OpenCADStudio {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::window::options::OptionsMsg;
     use crate::app::{settings, Message, OpenCADStudio};
 
     fn app() -> OpenCADStudio {
@@ -151,73 +175,94 @@ mod tests {
     #[test]
     fn changes_show_at_once_but_close_puts_them_back() {
         let mut app = app();
-        let _ = app.update(Message::OptionsOpen);
+        let _ = app.update(Message::Options(OptionsMsg::Open));
         assert!(!app.options_dirty());
-        let before = app.zoom_factor;
-        let _ = app.update(Message::ZoomFactorChanged(before + 7));
-        assert_eq!(app.zoom_factor, before + 7, "the change is live");
+        let before = app.prefs.zoom_factor;
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorChanged(before + 7)));
+        assert_eq!(app.prefs.zoom_factor, before + 7, "the change is live");
         assert!(app.options_dirty());
-        // The first Close asks; the discard puts the value back.
-        let _ = app.update(Message::OptionsClose);
-        assert!(app.options_close_confirm);
-        assert_eq!(app.active_modal, Some(crate::app::ModalKind::Options));
-        let _ = app.update(Message::OptionsCloseDiscard);
-        assert_eq!(app.zoom_factor, before);
+        // Close puts the value back without asking.
+        let _ = app.update(Message::Options(OptionsMsg::Close));
+        assert_eq!(app.prefs.zoom_factor, before);
         assert_eq!(app.active_modal, None);
         assert!(!app.options_dirty());
+    }
+
+    #[test]
+    fn the_window_placing_itself_is_not_a_change() {
+        let mut app = app();
+        let _ = app.update(Message::Options(OptionsMsg::Open));
+        // The window opening records where it sits, as the real one does.
+        let placed = crate::ui::dock::WindowPlacement {
+            x: 40.0,
+            y: 30.0,
+            w: 1100.0,
+            h: 760.0,
+        };
+        app.dock_ui
+            .dock
+            .tool_windows
+            .insert("Options".into(), placed);
+        assert!(!app.options_dirty(), "a placement is not an option");
+        let _ = app.update(Message::Options(OptionsMsg::Close));
+        assert_eq!(
+            app.dock_ui.dock.tool_windows.get("Options"),
+            Some(&placed),
+            "Close keeps where the window sat"
+        );
     }
 
     #[test]
     fn apply_makes_the_change_the_new_baseline() {
         let mut app = app();
-        let _ = app.update(Message::OptionsOpen);
-        let before = app.zoom_factor;
-        let _ = app.update(Message::ZoomFactorChanged(before + 7));
-        let _ = app.update(Message::OptionsApply);
+        let _ = app.update(Message::Options(OptionsMsg::Open));
+        let before = app.prefs.zoom_factor;
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorChanged(before + 7)));
+        let _ = app.update(Message::Options(OptionsMsg::Apply));
         assert!(!app.options_dirty(), "Apply commits");
-        let _ = app.update(Message::ZoomFactorChanged(before + 9));
-        let _ = app.update(Message::OptionsClose);
-        let _ = app.update(Message::OptionsCloseDiscard);
-        assert_eq!(app.zoom_factor, before + 7, "back to the applied value, not the original");
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorChanged(before + 9)));
+        let _ = app.update(Message::Options(OptionsMsg::Close));
+        assert_eq!(
+            app.prefs.zoom_factor,
+            before + 7,
+            "back to the applied value, not the original"
+        );
     }
 
     #[test]
-    fn ok_commits_and_closes_and_a_clean_close_asks_nothing() {
+    fn ok_commits_and_closes_and_close_never_asks() {
         let mut app = app();
-        let _ = app.update(Message::OptionsOpen);
-        let before = app.zoom_factor;
-        let _ = app.update(Message::ZoomFactorChanged(before + 7));
-        let _ = app.update(Message::OptionsOk);
+        let _ = app.update(Message::Options(OptionsMsg::Open));
+        let before = app.prefs.zoom_factor;
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorChanged(before + 7)));
+        let _ = app.update(Message::Options(OptionsMsg::Ok));
         assert_eq!(app.active_modal, None);
-        assert_eq!(app.zoom_factor, before + 7);
-        let _ = app.update(Message::OptionsOpen);
-        let _ = app.update(Message::OptionsClose);
+        assert_eq!(app.prefs.zoom_factor, before + 7);
+        let _ = app.update(Message::Options(OptionsMsg::Open));
+        let _ = app.update(Message::Options(OptionsMsg::Close));
         assert_eq!(app.active_modal, None, "nothing to lose, nothing to ask");
-        assert!(!app.options_close_confirm);
-        // Keep editing returns to the window with the change intact.
-        let _ = app.update(Message::OptionsOpen);
-        let _ = app.update(Message::ZoomFactorChanged(before + 11));
+        assert!(!app.options_dialog.options_restore_confirm);
+        // The window's × discards like Cancel, without asking.
+        let _ = app.update(Message::Options(OptionsMsg::Open));
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorChanged(before + 11)));
         let _ = app.update(Message::CloseModal);
-        assert!(app.options_close_confirm, "the × asks like Close does");
-        let _ = app.update(Message::OptionsCloseKeep);
-        assert_eq!(app.active_modal, Some(crate::app::ModalKind::Options));
-        assert_eq!(app.zoom_factor, before + 11);
+        assert_eq!(app.active_modal, None);
+        assert_eq!(app.prefs.zoom_factor, before + 7);
     }
 
     #[test]
     fn drawing_variables_of_the_modeling_page_are_reverted_too() {
         let mut app = app();
         let i = app.active_tab;
-        let isolines = app.tabs[i].scene.document.header.isolines;
-        let silhouette = app.tabs[i].scene.document.header.display_silhouette;
-        let _ = app.update(Message::OptionsOpen);
-        let _ = app.update(Message::IsolinesChanged(isolines + 4));
-        let _ = app.update(Message::DispSilhChanged(!silhouette));
+        let isolines = app.tabs[i].scene.session.document.header.isolines;
+        let silhouette = app.tabs[i].scene.session.document.header.display_silhouette;
+        let _ = app.update(Message::Options(OptionsMsg::Open));
+        let _ = app.update(Message::Options(OptionsMsg::IsolinesChanged(isolines + 4)));
+        let _ = app.update(Message::Options(OptionsMsg::DispSilhChanged(!silhouette)));
         assert!(app.options_dirty());
         assert!(app.tabs[i].dirty);
-        let _ = app.update(Message::OptionsClose);
-        let _ = app.update(Message::OptionsCloseDiscard);
-        let h = &app.tabs[i].scene.document.header;
+        let _ = app.update(Message::Options(OptionsMsg::Close));
+        let h = &app.tabs[i].scene.session.document.header;
         assert_eq!(h.isolines, isolines);
         assert_eq!(h.display_silhouette, silhouette);
         assert!(!app.tabs[i].dirty, "the drawing is as unmodified as it was");
@@ -232,25 +277,29 @@ mod tests {
     #[test]
     fn the_zoom_factor_field_reaches_past_the_system_variable() {
         let mut app = app();
-        let _ = app.update(Message::ZoomFactorInputChanged("250".into()));
-        assert_eq!(app.zoom_factor, 250);
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorInputChanged("150".into())));
+        assert_eq!(app.prefs.zoom_factor, 150);
 
-        let _ = app.update(Message::ZoomFactorInputChanged("600".into()));
-        assert_eq!(app.zoom_factor, settings::ZOOM_FACTOR_MAX);
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorInputChanged("600".into())));
+        assert_eq!(app.prefs.zoom_factor, settings::ZOOM_FACTOR_MAX);
 
-        let _ = app.update(Message::ZoomFactorInputChanged(String::new()));
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorInputChanged(String::new())));
         assert_eq!(
-            app.zoom_factor,
+            app.prefs.zoom_factor,
             settings::ZOOM_FACTOR_MAX,
             "a cleared field keeps the value it set"
         );
-        assert_eq!(app.zoom_factor_input, "", "while the field stays as typed");
+        assert_eq!(app.options_dialog.zoom_factor_input, "", "while the field stays as typed");
 
-        let _ = app.update(Message::ZoomFactorInputChanged("nonsense".into()));
-        assert_eq!(app.zoom_factor, settings::ZOOM_FACTOR_MAX);
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorInputChanged("nonsense".into())));
+        assert_eq!(app.prefs.zoom_factor, settings::ZOOM_FACTOR_MAX);
 
-        let _ = app.update(Message::ZoomFactorInputChanged("1".into()));
-        assert_eq!(app.zoom_factor, settings::ZOOM_FACTOR_MIN, "the floor holds");
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorInputChanged("1".into())));
+        assert_eq!(
+            app.prefs.zoom_factor,
+            settings::ZOOM_FACTOR_MIN,
+            "the floor holds"
+        );
     }
 
     /// The slider and the field are two views of one setting: dragging the
@@ -259,10 +308,10 @@ mod tests {
     #[test]
     fn the_zoom_factor_slider_and_field_stay_in_step() {
         let mut app = app();
-        let _ = app.update(Message::ZoomFactorInputChanged("250".into()));
-        let _ = app.update(Message::ZoomFactorChanged(40));
-        assert_eq!(app.zoom_factor, 40);
-        assert_eq!(app.zoom_factor_input, "40");
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorInputChanged("250".into())));
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorChanged(40)));
+        assert_eq!(app.prefs.zoom_factor, 40);
+        assert_eq!(app.options_dialog.zoom_factor_input, "40");
     }
 
     /// Close puts a zoom factor back like every other preference — the
@@ -270,13 +319,12 @@ mod tests {
     #[test]
     fn closing_puts_the_zoom_factor_and_its_field_back() {
         let mut app = app();
-        let _ = app.update(Message::OptionsOpen);
-        let before = app.zoom_factor;
-        let _ = app.update(Message::ZoomFactorInputChanged("250".into()));
+        let _ = app.update(Message::Options(OptionsMsg::Open));
+        let before = app.prefs.zoom_factor;
+        let _ = app.update(Message::Options(OptionsMsg::ZoomFactorInputChanged("250".into())));
         assert!(app.options_dirty());
-        let _ = app.update(Message::OptionsClose);
-        let _ = app.update(Message::OptionsCloseDiscard);
-        assert_eq!(app.zoom_factor, before);
-        assert_eq!(app.zoom_factor_input, before.to_string());
+        let _ = app.update(Message::Options(OptionsMsg::Close));
+        assert_eq!(app.prefs.zoom_factor, before);
+        assert_eq!(app.options_dialog.zoom_factor_input, before.to_string());
     }
 }

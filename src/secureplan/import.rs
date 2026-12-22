@@ -19,9 +19,8 @@ use crate::app::{Message, OpenCADStudio};
 
 /// The largest drawing SecurePlan stores (a managed file, BRG-06).
 pub const MAX_DRAWING_BYTES: u64 = 50 * 1024 * 1024;
-/// DSK-01: at least 1,200,000 expanded entities and block nesting depth 32.
-pub const MAX_EXPANDED_ENTITIES: u64 = 1_200_000;
-pub const MAX_BLOCK_DEPTH: usize = 32;
+/// DSK-01 (the admission check lives with the loader, in `ocs_io`).
+pub use crate::io::secureplan::{admit, MAX_BLOCK_DEPTH, MAX_EXPANDED_ENTITIES};
 
 /// Why a drawing was refused. Carries no path or content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,88 +39,6 @@ impl std::fmt::Display for ImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
-}
-
-/// DSK-01 admission: count the entities `document` expands to through block
-/// references (MINSERT rows and columns included) and its block nesting
-/// depth, and refuse a drawing over the limits with a clear message instead
-/// of running out of memory.
-pub fn admit(document: &codec::CadDocument) -> Result<(), String> {
-    use codec::EntityType;
-    use std::collections::HashMap;
-    // Per block record: its direct entity count and the blocks it inserts.
-    type Blocks = HashMap<codec::Handle, (u64, Vec<(String, u64)>)>;
-    let mut blocks: Blocks = HashMap::new();
-    for entity in document.entities() {
-        let slot = blocks.entry(entity.common().owner_handle).or_default();
-        slot.0 += 1;
-        if let EntityType::Insert(insert) = entity {
-            let copies = u64::from(insert.column_count.max(1)) * u64::from(insert.row_count.max(1));
-            slot.1.push((insert.block_name.clone(), copies));
-        }
-    }
-    let by_name: HashMap<String, codec::Handle> =
-        document.block_records.iter().map(|record| (record.name.to_ascii_uppercase(), record.handle)).collect();
-    let too_many = || {
-        format!(
-            "The drawing expands to more than {} entities, the most SecurePlan CAD opens. Split it or purge unused content, then try again.",
-            MAX_EXPANDED_ENTITIES
-        )
-    };
-    let too_deep = || format!("The drawing nests blocks more than {MAX_BLOCK_DEPTH} deep, the most SecurePlan CAD opens.");
-
-    // (expanded count, nesting depth) of each block, memoised.
-    let mut memo: HashMap<codec::Handle, (u64, usize)> = HashMap::new();
-    fn expand(
-        block: codec::Handle,
-        stack: &mut Vec<codec::Handle>,
-        blocks: &Blocks,
-        by_name: &HashMap<String, codec::Handle>,
-        memo: &mut HashMap<codec::Handle, (u64, usize)>,
-    ) -> Result<(u64, usize), bool> {
-        if let Some(done) = memo.get(&block) {
-            return Ok(*done);
-        }
-        // A block that contains itself, or nesting beyond the limit.
-        if stack.contains(&block) || stack.len() > MAX_BLOCK_DEPTH {
-            return Err(false);
-        }
-        stack.push(block);
-        let (direct, children) = blocks.get(&block).cloned().unwrap_or_default();
-        let mut count = direct;
-        let mut depth = 0;
-        for (name, copies) in children {
-            let Some(child) = by_name.get(&name.to_ascii_uppercase()) else { continue };
-            let (inner, inner_depth) = expand(*child, stack, blocks, by_name, memo)?;
-            count = count.saturating_add(copies.saturating_mul(inner));
-            depth = depth.max(inner_depth + 1);
-            if count > MAX_EXPANDED_ENTITIES {
-                stack.pop();
-                return Err(true);
-            }
-        }
-        stack.pop();
-        memo.insert(block, (count, depth));
-        Ok((count, depth))
-    }
-
-    let mut total: u64 = 0;
-    for record in document.block_records.iter() {
-        let name = record.name.to_ascii_uppercase();
-        if !(name.starts_with("*MODEL_SPACE") || name.starts_with("*PAPER_SPACE")) {
-            continue;
-        }
-        let (count, depth) = expand(record.handle, &mut Vec::new(), &blocks, &by_name, &mut memo)
-            .map_err(|too_large| if too_large { too_many() } else { too_deep() })?;
-        if depth > MAX_BLOCK_DEPTH {
-            return Err(too_deep());
-        }
-        total = total.saturating_add(count);
-        if total > MAX_EXPANDED_ENTITIES {
-            return Err(too_many());
-        }
-    }
-    Ok(())
 }
 
 /// What an import found, shown to the user (PUB-01).
@@ -162,9 +79,9 @@ impl Report {
 
 /// Warnings about content the drawing references but SecurePlan CAD does not
 /// read or draw.
-fn warnings(document: &codec::CadDocument) -> Vec<String> {
-    use codec::objects::ObjectType;
-    use codec::EntityType;
+fn warnings(document: &document::Document) -> Vec<String> {
+    use document::objects::ObjectType;
+    use document::EntityType;
     let mut out = Vec::new();
     let xrefs = document.block_records.iter().filter(|r| r.flags.is_xref || r.flags.is_xref_overlay).count();
     if xrefs > 0 {
@@ -192,7 +109,7 @@ fn warnings(document: &codec::CadDocument) -> Vec<String> {
 /// Parse drawing bytes the way SecurePlan CAD opens them: the format from its
 /// signature, no reference resolved, corrupt entities purged, the admission
 /// limit applied. A parser panic is a refusal, not a crash.
-pub fn load_drawing(_name: &str, bytes: Vec<u8>) -> Result<(codec::CadDocument, Report), ImportError> {
+pub fn load_drawing(_name: &str, bytes: Vec<u8>) -> Result<(document::Document, Report), ImportError> {
     if bytes.is_empty() {
         return Err(ImportError::new(ErrorCode::ImportFailed, "The file is empty."));
     }
@@ -203,7 +120,10 @@ pub fn load_drawing(_name: &str, bytes: Vec<u8>) -> Result<(codec::CadDocument, 
     // nothing is resolved beside any file.
     let name = std::path::PathBuf::from(format!("drawing.{}", format.ext()));
     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::io::load_bytes_finalized(&name, bytes)));
-    let (mut document, lost_entities) = match parsed {
+    // The reader keeps damaged items and records the codec's repairs in the
+    // drawing (upstream dropped its own corruption guard), so none is lost.
+    let lost_entities = 0;
+    let mut document = match parsed {
         Ok(Ok(loaded)) => loaded,
         Ok(Err(message)) if message.contains("SecurePlan CAD opens") => {
             return Err(ImportError::new(ErrorCode::EntityLimit, message));
@@ -215,7 +135,7 @@ pub fn load_drawing(_name: &str, bytes: Vec<u8>) -> Result<(codec::CadDocument, 
     document.source_path = None;
     // R13 and R14 DWG layers have no plot flag (R2000 added it) and the
     // reader leaves it off, which would publish nothing: they all plot.
-    if format == Format::Dwg && document.dwg_source_version.unwrap_or(document.version) < codec::DxfVersion::AC1015 {
+    if format == Format::Dwg && document.dwg_source_version.unwrap_or(document.version) < document::DxfVersion::AC1015 {
         for layer in document.layers.iter_mut() {
             layer.is_plottable = true;
         }
@@ -271,7 +191,7 @@ pub struct LoadDone {
     pub generation: u64,
     pub session: Option<super::bridge::SessionId>,
     pub drawing: Drawing,
-    pub result: super::Carry<Result<(codec::CadDocument, Report), ImportError>>,
+    pub result: super::Carry<Result<(document::Document, Report), ImportError>>,
 }
 
 /// Read a chosen file for import: the size is checked before reading.
@@ -551,7 +471,7 @@ impl OpenCADStudio {
                     .await
                     .map(|handle| crate::sys::handle_path(&handle))
             },
-            move |path: Option<PathBuf>| Message::SecurePlan(super::Msg::ImportPicked(tab_id, generation, path.map(Into::into))),
+            move |path: Option<PathBuf>| Message::from(super::Msg::ImportPicked(tab_id, generation, path.map(Into::into))),
         )
     }
 
@@ -636,13 +556,13 @@ pub(crate) mod tests {
     /// their content is published (and can be aligned).
     #[test]
     fn pre_r2000_dwg_layers_plot() {
-        for version in [codec::DxfVersion::AC1012, codec::DxfVersion::AC1014] {
+        for version in [document::DxfVersion::AC1012, document::DxfVersion::AC1014] {
             let bytes = crate::io::save_to_bytes(&testutil::synthetic_document(), "dwg", version).unwrap();
             let (document, report) = load_drawing("old.dwg", bytes).unwrap();
             assert_eq!(report.version, version.as_str());
             assert!(document.layers.iter().all(|layer| layer.is_plottable), "{version:?}: a layer does not plot");
             let mut scene = crate::scene::Scene::new();
-            scene.document = document;
+            scene.session.document = document;
             scene.rebuild_derived_caches();
             assert!(super::super::publish::visible_extents(&scene).is_some(), "{version:?}: nothing would be published");
         }
@@ -655,7 +575,7 @@ pub(crate) mod tests {
         assert!(load_drawing("x.dwg", b"not a drawing".to_vec()).unwrap_err().message.contains("not a DWG or DXF"));
         assert!(load_drawing("x.dwg", b"AC1032 truncated".to_vec()).is_err());
         // A drawing with no entities is empty too.
-        let empty = crate::io::save_to_bytes(&codec::CadDocument::new(), "dxf", codec::DxfVersion::AC1032).unwrap();
+        let empty = crate::io::save_to_bytes(&document::Document::new(), "dxf", document::DxfVersion::AC1032).unwrap();
         assert_eq!(load_drawing("x.dxf", empty).unwrap_err().message, "The drawing is empty.");
 
         let dir = std::env::temp_dir().join(format!("secureplan_import_{}", std::process::id()));
@@ -695,11 +615,11 @@ pub(crate) mod tests {
 
     /// A drawing whose model space holds `inserts` references to a block of
     /// `lines` lines, plus `extra` lines of its own.
-    fn blocks_drawing(lines: usize, inserts: usize, extra: usize) -> codec::CadDocument {
-        use codec::entities::{Insert, Line};
-        use codec::types::Vector3;
-        use codec::EntityType;
-        let mut doc = codec::CadDocument::new();
+    fn blocks_drawing(lines: usize, inserts: usize, extra: usize) -> document::Document {
+        use document::entities::{Insert, Line};
+        use document::types::Vector3;
+        use document::EntityType;
+        let mut doc = document::Document::new();
         let members = (0..lines).map(|i| EntityType::Line(Line::from_points(Vector3::new(i as f64, 0.0, 0.0), Vector3::new(i as f64, 1.0, 0.0)))).collect();
         crate::app::secureplan::snap::tests::block(&mut doc, "MANY", members);
         for i in 0..inserts {
@@ -720,20 +640,20 @@ pub(crate) mod tests {
         let refused = admit(&over).unwrap_err();
         assert!(refused.contains("1200000 entities"), "{refused}");
         // Through the loader: a clear refusal, and the one at the limit opens.
-        let bytes = crate::io::save_to_bytes(&over, "dxf", codec::DxfVersion::AC1032).unwrap();
+        let bytes = crate::io::save_to_bytes(&over, "dxf", document::DxfVersion::AC1032).unwrap();
         let error = load_drawing("over.dxf", bytes).unwrap_err();
         assert_eq!(error.code, ErrorCode::EntityLimit);
-        let bytes = crate::io::save_to_bytes(&at_limit, "dxf", codec::DxfVersion::AC1032).unwrap();
+        let bytes = crate::io::save_to_bytes(&at_limit, "dxf", document::DxfVersion::AC1032).unwrap();
         assert!(load_drawing("at.dxf", bytes).is_ok());
     }
 
     /// Blocks B1 … Bn, each holding a line and an insert of the next; model
     /// space inserts B1: nesting depth n.
-    fn nested_drawing(depth: usize) -> codec::CadDocument {
-        use codec::entities::{Insert, Line};
-        use codec::types::Vector3;
-        use codec::EntityType;
-        let mut doc = codec::CadDocument::new();
+    fn nested_drawing(depth: usize) -> document::Document {
+        use document::entities::{Insert, Line};
+        use document::types::Vector3;
+        use document::EntityType;
+        let mut doc = document::Document::new();
         for level in (1..=depth).rev() {
             let mut members = vec![EntityType::Line(Line::from_points(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 1.0, 0.0)))];
             if level < depth {
@@ -750,9 +670,9 @@ pub(crate) mod tests {
         assert_eq!(admit(&nested_drawing(MAX_BLOCK_DEPTH)), Ok(()));
         let refused = admit(&nested_drawing(MAX_BLOCK_DEPTH + 1)).unwrap_err();
         assert!(refused.contains("32 deep"), "{refused}");
-        let bytes = crate::io::save_to_bytes(&nested_drawing(MAX_BLOCK_DEPTH + 1), "dxf", codec::DxfVersion::AC1032).unwrap();
+        let bytes = crate::io::save_to_bytes(&nested_drawing(MAX_BLOCK_DEPTH + 1), "dxf", document::DxfVersion::AC1032).unwrap();
         assert!(load_drawing("deep.dxf", bytes).unwrap_err().message.contains("32 deep"));
-        let bytes = crate::io::save_to_bytes(&nested_drawing(MAX_BLOCK_DEPTH), "dxf", codec::DxfVersion::AC1032).unwrap();
+        let bytes = crate::io::save_to_bytes(&nested_drawing(MAX_BLOCK_DEPTH), "dxf", document::DxfVersion::AC1032).unwrap();
         assert!(load_drawing("ok.dxf", bytes).is_ok());
     }
 

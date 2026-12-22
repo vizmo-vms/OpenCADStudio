@@ -1,9 +1,9 @@
 //! FLATTEN regression: golden projections, collection filters, plan/apply
 //! invariants, and a legacy-vs-batch differential.
 
-use codec::entities::{Line, Polyline2D, Polyline3D, Solid, Vertex2D, Vertex3DPolyline};
-use codec::types::Vector3;
-use codec::{EntityType, Handle};
+use document::entities::{Line, Polyline2D, Polyline3D, Solid, Vertex2D, Vertex3DPolyline};
+use document::types::Vector3;
+use document::{EntityType, Handle};
 
 use OpenCADStudio::modules::draw::modify::flatten::{
     apply_flatten_updates, collect_flatten_handles, flatten_entity_z, plan_flatten,
@@ -21,7 +21,9 @@ fn line_with_z(z0: f64, z1: f64) -> EntityType {
 #[test]
 fn golden_line_projects_and_resets_thickness_normal() {
     let flat = flatten_entity_z(&line_with_z(3.0, 5.0)).expect("moves");
-    let EntityType::Line(l) = flat else { panic!("variant") };
+    let EntityType::Line(l) = flat else {
+        panic!("variant")
+    };
     assert_eq!((l.start.z, l.end.z), (0.0, 0.0));
     assert_eq!((l.start.x, l.start.y), (0.0, 0.0));
     assert_eq!((l.end.x, l.end.y), (3.0, 4.0));
@@ -31,21 +33,30 @@ fn golden_line_projects_and_resets_thickness_normal() {
 
 #[test]
 fn golden_tilted_circle_becomes_ellipse() {
-    let mut c = codec::entities::Circle::from_center_radius(Vector3::new(1.0, 2.0, 4.0), 5.0);
+    let mut c = document::entities::Circle::from_center_radius(Vector3::new(1.0, 2.0, 4.0), 5.0);
     c.normal = Vector3::new(0.0, 0.6, 0.8);
     let flat = flatten_entity_z(&EntityType::Circle(c)).expect("moves");
-    assert!(matches!(flat, EntityType::Ellipse(_)), "tilted circle → ellipse");
+    assert!(
+        matches!(flat, EntityType::Ellipse(_)),
+        "tilted circle → ellipse"
+    );
 }
 
 #[test]
 fn golden_polyline3d_vertices_and_elevation_zeroed() {
     let mut pl = Polyline3D::new();
     pl.elevation = 5.0;
-    pl.vertices.push(Vertex3DPolyline::new(Vector3::new(1.0, 2.0, 7.5)));
+    pl.vertices
+        .push(Vertex3DPolyline::new(Vector3::new(1.0, 2.0, 7.5)));
     let flat = flatten_entity_z(&EntityType::Polyline3D(pl)).expect("moves");
-    let EntityType::Polyline3D(pl) = flat else { panic!("variant") };
+    let EntityType::Polyline3D(pl) = flat else {
+        panic!("variant")
+    };
     assert_eq!(pl.elevation, 0.0);
-    assert!(pl.vertices.iter().all(|v| v.position.z == 0.0 && v.position.x == 1.0));
+    assert!(pl
+        .vertices
+        .iter()
+        .all(|v| v.position.z == 0.0 && v.position.x == 1.0));
 }
 
 #[test]
@@ -54,18 +65,22 @@ fn golden_polyline2d_elevation_zeroed() {
     pl.elevation = 9.0;
     pl.vertices.push(Vertex2D::new(Vector3::new(3.0, 4.0, 0.0)));
     let flat = flatten_entity_z(&EntityType::Polyline2D(pl)).expect("moves");
-    let EntityType::Polyline2D(pl) = flat else { panic!("variant") };
+    let EntityType::Polyline2D(pl) = flat else {
+        panic!("variant")
+    };
     assert_eq!(pl.elevation, 0.0);
     assert_eq!(pl.vertices[0].location.z, 0.0);
 }
 
 #[test]
 fn golden_text_insertion_and_normal_zeroed() {
-    let mut t = codec::entities::Text::new();
+    let mut t = document::entities::Text::new();
     t.insertion_point = Vector3::new(1.0, 2.0, 3.0);
     t.thickness = 1.0;
     let flat = flatten_entity_z(&EntityType::Text(t)).expect("moves");
-    let EntityType::Text(t) = flat else { panic!("variant") };
+    let EntityType::Text(t) = flat else {
+        panic!("variant")
+    };
     assert_eq!(t.insertion_point.z, 0.0);
     assert_eq!(t.thickness, 0.0);
     assert_eq!(t.normal, Vector3::UNIT_Z);
@@ -80,9 +95,16 @@ fn golden_solid_corners_zeroed() {
         Vector3::new(0.0, 1.0, 4.0),
     );
     let flat = flatten_entity_z(&EntityType::Solid(s)).expect("moves");
-    let EntityType::Solid(s) = flat else { panic!("variant") };
+    let EntityType::Solid(s) = flat else {
+        panic!("variant")
+    };
     assert_eq!(
-        [s.first_corner.z, s.second_corner.z, s.third_corner.z, s.fourth_corner.z],
+        [
+            s.first_corner.z,
+            s.second_corner.z,
+            s.third_corner.z,
+            s.fourth_corner.z
+        ],
         [0.0; 4]
     );
 }
@@ -93,15 +115,16 @@ fn already_flat_and_unsupported_return_none() {
     flat_line.start = Vector3::new(0.0, 0.0, 0.0);
     flat_line.end = Vector3::new(3.0, 4.0, 0.0);
     assert!(flatten_entity_z(&EntityType::Line(flat_line)).is_none());
-    let ray = codec::entities::Ray::new(Vector3::new(0.0, 0.0, 5.0), Vector3::new(0.0, 0.0, 1.0));
+    let ray =
+        document::entities::Ray::new(Vector3::new(0.0, 0.0, 5.0), Vector3::new(0.0, 0.0, 1.0));
     assert!(flatten_entity_z(&EntityType::Ray(ray)).is_none());
 }
 
 fn scene_with_three_lines() -> (Scene, [Handle; 3]) {
     let mut scene = Scene::new();
-    let a = scene.document.add_entity(line_with_z(1.0, 2.0)).unwrap();
-    let b = scene.document.add_entity(line_with_z(1.0, 2.0)).unwrap();
-    let c = scene.document.add_entity(line_with_z(1.0, 2.0)).unwrap();
+    let a = scene.session.document.add_entity(line_with_z(1.0, 2.0)).unwrap();
+    let b = scene.session.document.add_entity(line_with_z(1.0, 2.0)).unwrap();
+    let c = scene.session.document.add_entity(line_with_z(1.0, 2.0)).unwrap();
     (scene, [a, b, c])
 }
 
@@ -109,19 +132,21 @@ fn scene_with_three_lines() -> (Scene, [Handle; 3]) {
 fn collect_excludes_locked_layer_and_respects_selection() {
     let (mut scene, [a, b, c]) = scene_with_three_lines();
     // Lock b's layer.
-    let mut layer = codec::tables::Layer::new("LOCKED");
+    let mut layer = document::tables::Layer::new("LOCKED");
     layer.flags.locked = true;
-    scene.document.layers.add(layer).unwrap();
-    scene.document.get_entity_mut(b).unwrap().common_mut().layer = "LOCKED".into();
+    scene.session.document.layers.add(layer).unwrap();
+    scene.session.document.get_entity_mut(b).unwrap().common_mut().layer = "LOCKED".into();
 
-    // Empty selection → all active/unlocked candidates (b excluded).
+    // Empty selection → nothing: FLATTEN asks for objects first.
+    assert!(collect_flatten_handles(&scene).is_empty());
+
+    // The selected handles, minus the locked one.
+    scene.session.selection_set.selected.insert(c);
     let candidates = collect_flatten_handles(&scene);
-    assert!(candidates.contains(&a) && candidates.contains(&c));
-    assert!(!candidates.contains(&b));
-
-    // Non-empty selection → only the selected handles (minus locked).
-    scene.selected.insert(a);
-    scene.selected.insert(b);
+    assert_eq!(candidates, vec![c]);
+    scene.session.selection_set.selected.clear();
+    scene.session.selection_set.selected.insert(a);
+    scene.session.selection_set.selected.insert(b);
     let candidates = collect_flatten_handles(&scene);
     assert_eq!(candidates, vec![a]);
 }
@@ -131,25 +156,43 @@ fn collect_excludes_entities_outside_active_space() {
     let (mut scene, [a, b, c]) = scene_with_three_lines();
     // Enter block editor scoping on block b: entities whose owner block
     // differs from the active space must be excluded.
-    scene.block_edit_block = Some(b);
-    scene.document.get_entity_mut(a).unwrap().common_mut().owner_handle = c; // wrong owner
-    scene.document.get_entity_mut(c).unwrap().common_mut().owner_handle = b; // active block
+    scene.block_edit.block_edit_block = Some(b);
+    scene
+        .session.document
+        .get_entity_mut(a)
+        .unwrap()
+        .common_mut()
+        .owner_handle = c; // wrong owner
+    scene
+        .session.document
+        .get_entity_mut(c)
+        .unwrap()
+        .common_mut()
+        .owner_handle = b; // active block
 
+    scene.session.selection_set.selected.extend([a, c]);
     let candidates = collect_flatten_handles(&scene);
-    assert!(!candidates.contains(&a), "wrong-owner entity must be excluded");
-    assert!(candidates.contains(&c), "owner of the active block must be included");
+    assert!(
+        !candidates.contains(&a),
+        "wrong-owner entity must be excluded"
+    );
+    assert!(
+        candidates.contains(&c),
+        "owner of the active block must be included"
+    );
 }
 
 #[test]
 fn plan_moves_only_movable_candidates() {
     let (mut scene, [a, b, c]) = scene_with_three_lines();
     let ray = scene
-        .document
-        .add_entity(EntityType::Ray(codec::entities::Ray::new(
+        .session.document
+        .add_entity(EntityType::Ray(document::entities::Ray::new(
             Vector3::new(0.0, 0.0, 5.0),
             Vector3::new(0.0, 0.0, 1.0),
         )))
         .unwrap();
+    scene.session.selection_set.selected.extend([a, b, c, ray]);
     let handles = collect_flatten_handles(&scene);
     assert_eq!(handles.len(), 4);
     let updates = plan_flatten(&scene, &handles);
@@ -159,13 +202,16 @@ fn plan_moves_only_movable_candidates() {
     let moved = apply_flatten_updates(&mut scene, updates);
     assert_eq!(moved, 3);
     for h in [a, b, c] {
-        let EntityType::Line(l) = scene.document.get_entity(h).unwrap() else {
+        let EntityType::Line(l) = scene.session.document.get_entity(h).unwrap() else {
             panic!("variant")
         };
         assert_eq!((l.start.z, l.end.z), (0.0, 0.0));
     }
     // Ray untouched.
-    assert!(matches!(scene.document.get_entity(ray).unwrap(), EntityType::Ray(_)));
+    assert!(matches!(
+        scene.session.document.get_entity(ray).unwrap(),
+        EntityType::Ray(_)
+    ));
 }
 
 #[test]
@@ -175,12 +221,12 @@ fn differential_legacy_loop_vs_apply_flatten_updates() {
         let mut h = Vec::new();
         for i in 0..50 {
             let line = line_with_z(1.0 + i as f64, 2.0);
-            h.push(scene.document.add_entity(line).unwrap());
+            h.push(scene.session.document.add_entity(line).unwrap());
             if i % 10 == 0 {
                 h.push(
                     scene
-                        .document
-                        .add_entity(EntityType::Ray(codec::entities::Ray::new(
+                        .session.document
+                        .add_entity(EntityType::Ray(document::entities::Ray::new(
                             Vector3::new(0.0, 0.0, 5.0),
                             Vector3::new(0.0, 0.0, 1.0),
                         )))
@@ -188,7 +234,7 @@ fn differential_legacy_loop_vs_apply_flatten_updates() {
                 );
             }
             if i % 7 == 0 {
-                h.push(scene.document.add_entity(line_with_z(0.0, 0.0)).unwrap());
+                h.push(scene.session.document.add_entity(line_with_z(0.0, 0.0)).unwrap());
             }
         }
         let handles = collect_flatten_handles(&scene);
@@ -213,8 +259,8 @@ fn differential_legacy_loop_vs_apply_flatten_updates() {
     assert_eq!(handles, handles2);
     for h in handles {
         assert_eq!(
-            format!("{:?}", legacy.document.get_entity(h)),
-            format!("{:?}", batched.document.get_entity(h)),
+            format!("{:?}", legacy.session.document.get_entity(h)),
+            format!("{:?}", batched.session.document.get_entity(h)),
             "entity {h:?} differs between legacy loop and apply_flatten_updates"
         );
     }

@@ -2,13 +2,13 @@
 //!
 //! At compile time `build.rs` writes a small JSON blob to
 //! `OUT_DIR/version_info.json` containing host version, `ocs_plugin_api`
-//! version, `opencadcodec` version and source, API version bounds, and a build
-//! timestamp. The blob is embedded via `include_str!` and is available without
+//! version, codec (`acadrust`) version and source, API version bounds, a build
+//! timestamp, and the [`wire_schema`]. The blob is embedded via `include_str!` and is available without
 //! enabling the `host` feature.
 //!
-//! The opencadcodec source string is used to detect binary-incompatible plugin
+//! The codec source string is used to detect binary-incompatible plugin
 //! builds. For API v4 and later the host compares the plugin's resolved
-//! `opencadcodec` source with its own via [`acadrust_sources_compatible`]. Two
+//! codec source with its own via [`acadrust_sources_compatible`]. Two
 //! sources are considered compatible only when they resolve to the same 40
 //! character git commit hash.
 //!
@@ -17,6 +17,19 @@
 //! and then crash the runner on compound types. For API v4 and later the host
 //! can compare the plugin's declared rustc with its own via
 //! [`rustc_versions_compatible`].
+//!
+//! From API v14 ([`SELF_HOSTED_API_VERSION`]) neither applies. Such a plugin
+//! runs the runner loop in its own code (`ocs_plugin_run`), so no Rust type
+//! crosses the library boundary and its compiler does not matter. What the two
+//! sides still share is the shape of the codec types they exchange, which
+//! [`wire_schema`] fingerprints: codec commits that leave those shapes alone
+//! leave a plugin compatible.
+//!
+//! API v15 arc: quad panels + custom icons. The quad surface (`QuadPanelDef`,
+//! `PluginRequest::RegisterQuadPanels`, `HostNotification::QuadAction`) adds
+//! no *codec* shapes, so [`wire_schema`] — the codec-fingerprint hash — is
+//! unchanged by design; plugin-dialog/protocol evolution rides the append-only
+//! enum discipline (`docs/plugin-architecture.md`).
 
 use std::sync::OnceLock;
 
@@ -37,9 +50,31 @@ struct VersionInfo {
 
 pub const ACADRUST_GATE_API_VERSION: u32 = 4;
 
-/// Returns whether this API version uses the dependency gate.
+/// First API version whose plugins run their own runner loop and are matched
+/// by [`wire_schema`] instead of codec commit and compiler.
+pub const SELF_HOSTED_API_VERSION: u32 = 14;
+
+/// Set by the host on a runner: the host's [`wire_schema`].
+pub const WIRE_SCHEMA_ENV: &str = "OCS_WIRE_SCHEMA";
+
+/// Returns whether this API version is matched on codec commit and compiler.
 pub fn uses_acadrust_gate(api_version: u32) -> bool {
-    api_version >= ACADRUST_GATE_API_VERSION
+    (ACADRUST_GATE_API_VERSION..SELF_HOSTED_API_VERSION).contains(&api_version)
+}
+
+/// Fingerprint of the codec types as the wire carries them: the embedded type
+/// registry (their serde shapes), hashed with FNV-1a so it is the same on every
+/// compiler. Equal on both sides means a plugin reads what the host writes.
+pub fn wire_schema() -> &'static str {
+    static SCHEMA: OnceLock<String> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let hash = crate::type_registry::EMBEDDED_TYPE_REGISTRY_JSON
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+        format!("{hash:016x}")
+    })
 }
 
 /// Extracts a string from the generated compact JSON.
@@ -60,7 +95,7 @@ fn parsed_version_info() -> &'static VersionInfo {
     })
 }
 
-/// Returns the host's full `opencadcodec` Cargo source.
+/// Returns the host's full codec (`acadrust`) Cargo source.
 pub fn host_acadrust_source() -> &'static str {
     &parsed_version_info().acadrust_source
 }
@@ -112,16 +147,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_version_info_is_valid_json() {
-        let json = get_embedded_version_info_json();
-        assert!(!json.is_empty());
-        let value: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
-        assert!(value.get("ocs_version").is_some());
-        assert!(value.get("acadrust_source").is_some());
-        assert!(value.get("rustc_version").is_some());
-    }
-
-    #[test]
     fn embedded_version_info_has_expected_keys() {
         let value: serde_json::Value =
             serde_json::from_str(get_embedded_version_info_json()).expect("valid JSON");
@@ -134,6 +159,7 @@ mod tests {
             "api_version",
             "api_version_min_supported",
             "build_timestamp",
+            "wire_schema",
         ] {
             assert!(value.get(key).is_some(), "missing version info key {}", key);
         }
@@ -147,15 +173,27 @@ mod tests {
             value["ocs_plugin_api_version"].as_str(),
             Some(env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(value["api_version"].as_i64(), Some(crate::API_VERSION as i64));
+        assert_eq!(
+            value["api_version"].as_i64(),
+            Some(crate::API_VERSION as i64)
+        );
         assert_eq!(
             value["api_version_min_supported"].as_i64(),
             Some(crate::API_VERSION_MIN_SUPPORTED as i64)
         );
 
         // acadrust_version should have a patch component (e.g. "0.4.0").
-        let opencadcodec = value["acadrust_version"].as_str().expect("acadrust_version string");
-        assert_eq!(opencadcodec.split('.').count(), 3);
+        let codec = value["acadrust_version"]
+            .as_str()
+            .expect("acadrust_version string");
+        assert_eq!(codec.split('.').count(), 3);
+    }
+
+    #[test]
+    fn embedded_version_info_names_the_wire_schema() {
+        let value: serde_json::Value =
+            serde_json::from_str(get_embedded_version_info_json()).expect("valid JSON");
+        assert_eq!(value["wire_schema"].as_str(), Some(wire_schema()));
     }
 
     #[test]
@@ -224,8 +262,10 @@ mod tests {
         assert!(acadrust_source_hash("registry+https://crates.io").is_none());
         assert!(acadrust_source_hash("git+https://github.com/foo/bar.git#short").is_none());
         assert!(
-            acadrust_source_hash("git+https://github.com/foo/bar.git#gggggggggggggggggggggggggggggggggggggggg")
-                .is_none()
+            acadrust_source_hash(
+                "git+https://github.com/foo/bar.git#gggggggggggggggggggggggggggggggggggggggg"
+            )
+            .is_none()
         );
     }
 
@@ -249,4 +289,11 @@ mod tests {
         let b = "git+https://github.com/HakanSeven12/opencadcodec.git?rev=94df2c3#94DF2C3F87FA051B16FFC3923F80E9247C85C5FD";
         assert!(acadrust_sources_compatible(a, b));
     }
+}
+
+/// Whether a plugin's load error is its runner refusing a host of another
+/// wire schema (`runner::run_with_plugin`'s message, which plugins built
+/// against earlier hosts print too).
+pub fn is_wire_schema_mismatch(error: &str) -> bool {
+    error.contains("plugin reads codec types of wire schema") && error.contains("but the host writes")
 }

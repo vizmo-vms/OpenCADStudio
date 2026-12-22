@@ -19,7 +19,7 @@ use iced::futures::{channel::mpsc, Stream};
 use serde_json::{json, Value};
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +32,11 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Called from `main` before the GUI boots.
 pub fn set_gui_http_port(port: u16) {
     GUI_HTTP_PORT.store(port, Ordering::SeqCst);
+}
+
+/// Whether this GUI run hosts the `--http` channel, which needs control on.
+pub(in crate::app) fn gui_http_requested() -> bool {
+    GUI_HTTP_PORT.load(Ordering::SeqCst) != 0
 }
 
 pub(in crate::app) fn subscribe() -> iced::Subscription<Envelope> {
@@ -69,35 +74,63 @@ fn listen(
     bound_port.store(listener.local_addr()?.port(), Ordering::SeqCst);
     eprintln!("OpenCADStudio GUI REST listening on http://127.0.0.1:{port}/api/v1");
     rest::announce_token();
-    // One thread per connection: a `getpoint` or `user_select` request stays
-    // open until the person answers, and must not block the other reads
-    // (get_selection…).
-    let clients = Arc::new(AtomicUsize::new(0));
+    // Isolate fast read/cancel/control requests from long-running or parked interactive
+    // operations so four simultaneous `getpoint`/`plot` calls cannot starve `/state` or `/cancel`.
+    let fast_workers = crate::io::connection_workers::ConnectionWorkers::new("ocs-http-fast", 16)?;
+    let parked_workers = std::sync::Arc::new(
+        crate::io::connection_workers::ConnectionWorkers::new("ocs-http-parked", 4)?,
+    );
     // One document-id cache for the whole listener: a state read primes it,
     // later mutations address the live drawing without the caller repeating
     // the id — the same ergonomics as the headless server.
     let document_cache: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     for stream in listener.incoming().flatten() {
-        if clients.fetch_add(1, Ordering::SeqCst) >= 8 {
-            clients.fetch_sub(1, Ordering::SeqCst);
-            continue;
-        }
-        let clients = clients.clone();
+        // Same request/response-line shape as the native control transport:
+        // disable Nagle so reply tails never wait on the peer's delayed ACK.
+        let _ = stream.set_nodelay(true);
         let sender = sender.clone();
         let document_cache = document_cache.clone();
-        std::thread::spawn(move || {
+        let parked = Arc::clone(&parked_workers);
+        fast_workers.try_execute(move || {
             let mut stream = stream;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-            if let Ok(Some(request)) = rest::read_request(&mut stream) {
-                if !request.authorized() {
-                    let _ = rest::write_response(&mut stream, 401, &rest::unauthorized());
-                } else {
-                    let (status, body) = forward(&request, &sender, &document_cache, &stream);
-                    let _ = rest::write_response(&mut stream, status, &body);
-                }
+            let Ok(Some(request)) = rest::read_request(&mut stream) else {
+                return;
+            };
+            if !request.authorized() {
+                let _ = rest::write_response(&mut stream, 401, &rest::unauthorized());
+                return;
             }
-            clients.fetch_sub(1, Ordering::SeqCst);
+            let plan = match resolve_plan(&request) {
+                Ok(plan) => plan,
+                Err((status, body)) => {
+                    let _ = rest::write_response(&mut stream, status, &body);
+                    return;
+                }
+            };
+            if is_long_running_plan(&plan) {
+                let fallback = stream.try_clone().ok();
+                if !parked.try_execute(move || {
+                    let (status, body) = forward_plan(plan, &sender, &document_cache, &stream);
+                    let _ = rest::write_response(&mut stream, status, &body);
+                }) {
+                    if let Some(mut stream) = fallback {
+                        let _ = rest::write_response(
+                            &mut stream,
+                            503,
+                            &json!({
+                                "ok": false,
+                                "code": "busy",
+                                "error": "Too many long-running or interactive HTTP requests in flight",
+                            }),
+                        );
+                    }
+                }
+            } else {
+                let (status, body) = forward_plan(plan, &sender, &document_cache, &stream);
+                let _ = rest::write_response(&mut stream, status, &body);
+            }
         });
     }
     Ok(())
@@ -109,19 +142,32 @@ fn listen(
 const DEFAULT_WAIT_SECS: u64 = 300;
 const PICK_WAIT_SECS: u64 = 30 * 60;
 
-fn forward(
-    request: &HttpRequest,
-    sender: &mpsc::Sender<Envelope>,
-    document_cache: &Mutex<Option<u64>>,
-    stream: &TcpStream,
-) -> (u16, Value) {
+fn is_long_running_plan(plan: &Plan) -> bool {
+    matches!(
+        plan.op(),
+        Some("getpoint" | "user_select" | "plot" | "open" | "save" | "capture" | "dgn_import" | "wblock")
+    )
+}
+
+fn resolve_plan(request: &HttpRequest) -> Result<Plan, (u16, Value)> {
     let path = request.path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if segments.first() != Some(&"api") || segments.get(1) != Some(&"v1") {
-        return (404, json!({"ok": false, "code": "unknown_route", "error": "Use /api/v1/…"}));
+        return Err((
+            404,
+            json!({"ok": false, "code": "unknown_route", "error": "Use /api/v1/…"}),
+        ));
     }
-    let plan = rest::plan(&request.method, &segments[2..], request);
+    Ok(rest::plan(&request.method, &segments[2..], request))
+}
+
+fn forward_plan(
+    plan: Plan,
+    sender: &mpsc::Sender<Envelope>,
+    document_cache: &Mutex<Option<u64>>,
+    stream: &TcpStream,
+) -> (u16, Value) {
     // The picks park until the person answers; an `operation` call is itself
     // a poll and must come straight back.
     let wait = match plan.op() {
@@ -134,21 +180,28 @@ fn forward(
         Plan::Ready => {
             let state = transact(sender, json!({"protocol":1,"op":"state"}), wait, stream);
             harvest(document_cache, &state);
-            (200, json!({
-                "ok": true,
-                "ready": true,
-                "version": state["version"],
-                "session_id": state["session_id"],
-                "document_id": state["document_id"],
-            }))
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "ready": true,
+                    "version": state["version"],
+                    "session_id": state["session_id"],
+                    "document_id": state["document_id"],
+                }),
+            )
         }
         Plan::Run { request, created } => {
             let response = transact(sender, prepare(request), wait, stream);
             harvest(document_cache, &response);
             (rest::map_status(response.clone(), created == 201), response)
         }
-        Plan::Mutate { op, fields, created } => {
-            let cached = *document_cache.lock().unwrap();
+        Plan::Mutate {
+            op,
+            fields,
+            created,
+        } => {
+            let cached = *document_cache.lock().unwrap_or_else(|e| e.into_inner());
             let mut response = transact(sender, mutate_request(&op, &fields, cached), wait, stream);
             let code = response["code"].as_str().unwrap_or("");
             if response["ok"] == false && RETRYABLE.contains(&code) {
@@ -156,12 +209,15 @@ fn forward(
                 // and retry once, exactly like the headless server.
                 let state = transact(sender, json!({"protocol":1,"op":"state"}), wait, stream);
                 harvest(document_cache, &state);
-                let cached = *document_cache.lock().unwrap();
+                let cached = *document_cache.lock().unwrap_or_else(|e| e.into_inner());
                 response = transact(sender, mutate_request(&op, &fields, cached), wait, stream);
             }
             harvest(document_cache, &response);
             let status = rest::map_status(response.clone(), created == 201);
-            (if status == 200 { created } else { status }, compact(response))
+            (
+                if status == 200 { created } else { status },
+                compact(response),
+            )
         }
     }
 }
@@ -215,7 +271,9 @@ fn transact(
         && std::time::Instant::now() < deadline
     {
         if interactive && peer_gone(stream) {
-            eprintln!("[pick] {op} {request_id}: client disconnected -- cancelling the pending pick");
+            eprintln!(
+                "[pick] {op} {request_id}: client disconnected -- cancelling the pending pick"
+            );
             // The cancel reuses the pick's own request id: if the person
             // answered in the race window, the settled id makes the retract
             // a harmless no-op instead of an Escape into the live session.
@@ -303,6 +361,12 @@ fn mutate_request(op: &str, fields: &Value, document_id: Option<u64>) -> Value {
             envelope[key] = value.clone();
         }
     }
+    // The cached id stands for "the drawing on screen": once the person has
+    // switched tabs, it must be refused (and refreshed), not edited in the
+    // background like a document the caller named itself.
+    if document_id.is_some() && fields.get("document_id").is_none() {
+        envelope["active_only"] = json!(true);
+    }
     if envelope["request_id"].as_str().is_none_or(str::is_empty) {
         let serial = REQUEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         envelope["request_id"] = json!(format!("gui-http-{serial}"));
@@ -321,7 +385,7 @@ fn harvest(document_cache: &Mutex<Option<u64>>, response: &Value) {
         .and_then(Value::as_u64)
         .or_else(|| response["state"]["document_id"].as_u64());
     if let Some(id) = id {
-        *document_cache.lock().unwrap() = Some(id);
+        *document_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
     }
 }
 
@@ -342,6 +406,8 @@ fn compact(response: Value) -> Value {
 // The bridge is disabled in SecurePlan CAD (DSK-02); its tests need it.
 #[cfg(all(test, not(feature = "secureplan")))]
 mod tests {
+    use crate::app::control::ReplySend;
+    use crate::ui::messages::ViewportMsg;
     use super::*;
     use crate::app::OpenCADStudio;
     use iced::futures::StreamExt;
@@ -405,7 +471,7 @@ mod tests {
     #[test]
     fn bridge_serves_get_selection_over_http_and_refuses_unknown_paths() {
         let mut app = OpenCADStudio::new_for_test();
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
         let _ = app.control_request(json!({"protocol":1,"op":"new","request_id":"n1"}));
         app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 10,10"}"#);
         let handle = app.automation_op(r#"{"op":"query","type":"LINE","detail":"summary"}"#)
@@ -416,7 +482,7 @@ mod tests {
         let value = u64::from_str_radix(&handle, 16).unwrap();
         app.tabs[app.active_tab]
             .scene
-            .select_entity(codec::Handle::new(value), false);
+            .select_entity(document::Handle::new(value), false);
 
         let (sender, mut receiver) = mpsc::channel::<Envelope>(8);
         let bound = Arc::new(AtomicU16::new(0));
@@ -445,7 +511,10 @@ mod tests {
         assert_eq!(body["status"], "completed");
         assert_eq!(body["result"]["count"], 1);
         assert_eq!(body["result"]["entities"][0]["handle"], handle.as_str());
-        assert!(body["result"]["entities"][0]["bounds"].is_object(), "{body}");
+        assert!(
+            body["result"]["entities"][0]["bounds"].is_object(),
+            "{body}"
+        );
         assert_eq!(body["result"]["entities"][0]["type"], "Line");
 
         // Unrouted paths are refused locally; the GUI is never woken for
@@ -480,7 +549,7 @@ mod tests {
     #[test]
     fn bridge_parks_getpoint_without_blocking_other_reads() {
         let mut app = OpenCADStudio::new_for_test();
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
         let _ = app.control_request(json!({"protocol":1,"op":"new","request_id":"n1"}));
         app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 10,10"}"#);
         let handle = app.automation_op(r#"{"op":"query","type":"LINE","detail":"summary"}"#)
@@ -491,7 +560,7 @@ mod tests {
         let value = u64::from_str_radix(&handle, 16).unwrap();
         app.tabs[app.active_tab]
             .scene
-            .select_entity(codec::Handle::new(value), false);
+            .select_entity(document::Handle::new(value), false);
 
         let (sender, mut receiver) = mpsc::channel::<Envelope>(8);
         let bound = Arc::new(AtomicU16::new(0));
@@ -517,9 +586,8 @@ mod tests {
                 // until the person answers. Simulate the click right away.
                 assert_eq!(reply["status"], "accepted", "{reply}");
                 envelope.reply.send(reply);
-                app.tabs[app.active_tab].last_cursor_world =
-                    glam::DVec3::new(1.5, 2.5, 0.0);
-                let _ = app.update(crate::app::Message::ViewportLeftPress);
+                app.tabs[app.active_tab].last_cursor_world = glam::DVec3::new(1.5, 2.5, 0.0);
+                let _ = app.update(crate::app::Message::Viewport(ViewportMsg::LeftPress));
             } else if envelope.request["op"] == "get_selection" {
                 envelope.reply.send(reply);
                 let (status, body) = read_response(&mut sel_conn);
@@ -550,7 +618,7 @@ mod tests {
     #[test]
     fn bridge_cancels_a_parked_pick_when_the_client_disconnects() {
         let mut app = OpenCADStudio::new_for_test();
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
         let _ = app.control_request(json!({"protocol":1,"op":"new","request_id":"n1"}));
 
         let (sender, mut receiver) = mpsc::channel::<Envelope>(8);
@@ -600,7 +668,7 @@ mod tests {
         assert_eq!(reply["status"], "accepted", "{reply}");
         envelope.reply.send(reply);
         app.tabs[app.active_tab].last_cursor_world = glam::DVec3::new(2.0, 3.0, 0.0);
-        let _ = app.update(crate::app::Message::ViewportLeftPress);
+        let _ = app.update(crate::app::Message::Viewport(ViewportMsg::LeftPress));
         let mut polls = 0usize;
         let (_, body) = loop {
             let envelope = iced::futures::executor::block_on(receiver.next()).unwrap();
@@ -619,7 +687,7 @@ mod tests {
     #[test]
     fn bridge_parks_user_select_until_the_person_answers() {
         let mut app = OpenCADStudio::new_for_test();
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
         let _ = app.control_request(json!({"protocol":1,"op":"new","request_id":"n1"}));
         app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 10,10"}"#);
         let handle = app.automation_op(r#"{"op":"query","type":"LINE","detail":"summary"}"#)
@@ -658,11 +726,11 @@ mod tests {
                     envelope.reply.send(reply);
                     app.tabs[app.active_tab]
                         .scene
-                        .select_entity(codec::Handle::new(handle_value), false);
+                        .select_entity(document::Handle::new(handle_value), false);
                     let _ = app.update(if confirm {
-                        crate::app::Message::CommandFinalize
+                        crate::app::Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize)
                     } else {
-                        crate::app::Message::CommandEscape
+                        crate::app::Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape)
                     });
                 } else {
                     // An `operation` poll from the parked user_select
@@ -714,7 +782,7 @@ mod tests {
     #[test]
     fn bridge_runs_the_full_rest_surface_against_the_live_gui() {
         let mut app = OpenCADStudio::new_for_test();
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
         let _ = app.control_request(json!({"protocol":1,"op":"new","request_id":"n1"}));
 
         let (sender, mut receiver) = mpsc::channel::<Envelope>(8);
@@ -755,7 +823,11 @@ mod tests {
         let mut query_conn = get(port, "/api/v1/entities?type=Line&detail=full");
         drain(&mut app, &mut receiver, 1);
         let (_, body) = read_response(&mut query_conn);
-        assert_eq!(body["entities"][0]["start"], json!([5.0, 0.0, 0.0]), "{body}");
+        assert_eq!(
+            body["entities"][0]["start"],
+            json!([5.0, 0.0, 0.0]),
+            "{body}"
+        );
 
         // A stale cache (the person switched documents) costs one state
         // refresh and a retry, not an error.
@@ -785,6 +857,79 @@ mod tests {
         drain(&mut app, &mut receiver, 1);
         let (status, body) = read_response(&mut select_conn);
         assert_eq!(status, 200, "{body}");
+    }
+
+    #[test]
+    fn harvest_records_the_document_through_a_poisoned_cache() {
+        let cache = Arc::new(Mutex::new(Some(1_u64)));
+        let held = Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock();
+            panic!("poison the document cache");
+        })
+        .join();
+        assert!(cache.is_poisoned());
+
+        harvest(&cache, &json!({"document_id": 7}));
+
+        assert_eq!(*cache.lock().unwrap_or_else(|e| e.into_inner()), Some(7));
+    }
+
+    #[test]
+    fn parked_pick_saturation_returns_503_without_starving_fast_reads_and_cancels() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.windows.main_window = Some(iced::window::Id::unique());
+        let _ = app.control_request(json!({"protocol":1,"op":"new","request_id":"n1"}));
+
+        let (sender, mut receiver) = mpsc::channel::<Envelope>(16);
+        let bound = Arc::new(AtomicU16::new(0));
+        let listen_bound = bound.clone();
+        std::thread::spawn(move || listen(sender, 0, listen_bound).unwrap());
+        let port = wait_for_bridge(&bound);
+
+        // Occupy all 4 parked worker slots by holding the 4 forwarded envelopes
+        // before replying to them.
+        let mut parked_conns = Vec::new();
+        let mut held_envelopes = Vec::new();
+        for idx in 0..4 {
+            parked_conns.push(post(
+                port,
+                "/api/v1/getpoint",
+                &format!(r#"{{"request_id":"gp-sat-{idx}"}}"#),
+            ));
+            let env = iced::futures::executor::block_on(receiver.next()).unwrap();
+            assert_eq!(env.request["op"], "getpoint");
+            held_envelopes.push(env);
+        }
+
+        // Fast read `/api/v1/state` must still be answered immediately via the fast pool.
+        let mut state_conn = get(port, "/api/v1/state");
+        let env = iced::futures::executor::block_on(receiver.next()).unwrap();
+        assert_eq!(env.request["op"], "state");
+        let reply = app.control_request(env.request).0;
+        let _ = env.reply.send(reply);
+        let (status, body) = read_response(&mut state_conn);
+        assert_eq!(status, 200, "{body}");
+
+        // A 5th `getpoint` exceeds the parked pool capacity and receives 503 busy.
+        let mut overflow = post(port, "/api/v1/getpoint", r#"{"request_id":"gp-over"}"#);
+        let (status, body) = read_response(&mut overflow);
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["code"], "busy", "{body}");
+
+        // Release the 4 parked slots cleanly.
+        for env in held_envelopes {
+            let _ = env.reply.send(json!({
+                "ok": false,
+                "status": "cancelled",
+                "code": "cancelled",
+                "result": {"cancelled": true}
+            }));
+        }
+        for mut conn in parked_conns {
+            let (status, _) = read_response(&mut conn);
+            assert_eq!(status, 400);
+        }
     }
 }
 

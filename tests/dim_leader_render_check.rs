@@ -1,14 +1,21 @@
-//! Check DIMTMOVE through the scene's actual dimension tessellation.
+//! Check DIMTMOVE through the scene's actual dimension tessellation: text
+//! moved off a linear or aligned dimension never drags the dimension line
+//! out past it. The line may run on under text beside it, up to the text's
+//! far end (#3332), never beyond. DIMTMOVE 1 text near its line keeps to it;
+//! further away it hangs on a leader from the line's middle.
 
-use codec::entities::{Dimension, DimensionAligned, DimensionLinear};
-use codec::types::Vector3;
-use codec::xdata::XDataValue;
-use codec::EntityType;
+use document::entities::{Dimension, DimensionAligned, DimensionLinear};
+use document::types::Vector3;
+use document::xdata::XDataValue;
+use document::EntityType;
 use OpenCADStudio::entities::dim_override as ov;
 use OpenCADStudio::scene::Scene;
 
+/// Slightly over half the width of the "60" text at DIMTXT 3.5.
+const TEXT_HALF_WIDTH: f64 = 3.5;
+
 #[test]
-fn dim_leader_extends_only_when_requested() {
+fn dim_line_never_runs_out_to_moved_text() {
     for aligned in [false, true] {
         for movement in [0, 1, 2] {
             for (text_x, text_y) in [
@@ -38,14 +45,17 @@ fn dim_leader_extends_only_when_requested() {
                 base.insertion_point = base.text_middle_point;
                 base.text_user_positioned = true;
                 base.style_name = "Standard".into();
-                let handle = scene.add_entity(EntityType::Dimension(dim));
+                let handle = scene.add_entity(EntityType::Dimension(Box::new(dim)));
                 for (code, value) in [
                     (ov::DIMTMOVE, XDataValue::Integer16(movement)),
                     (ov::DIMTXT, XDataValue::Real(3.5)),
                     (ov::DIMASZ, XDataValue::Real(3.5)),
                     (ov::DIMGAP, XDataValue::Real(1.0)),
+                    // A new drawing's Standard has DIMZIN 0; the text is
+                    // read as "60", trailing zeros suppressed.
+                    (ov::DIMZIN, XDataValue::Integer16(8)),
                 ] {
-                    ov::set(&mut scene.document, handle, code, Some(value));
+                    ov::set(&mut scene.session.document, handle, code, Some(value));
                 }
                 scene.bump_entities(&[(handle, OpenCADStudio::scene::ChangeKind::Modified)]);
                 let wires = scene.entity_wires();
@@ -61,15 +71,14 @@ fn dim_leader_extends_only_when_requested() {
                             && (a.y - 86.0).abs() < 1e-4
                             && (b.y - 86.0).abs() < 1e-4
                             && if text_x > 80.0 {
-                                b.x > text_x
+                                b.x > text_x + TEXT_HALF_WIDTH
                             } else {
-                                b.x < text_x
+                                b.x < text_x - TEXT_HALF_WIDTH
                             }
                     })
                 });
-                assert_eq!(
-                    extension,
-                    movement == 1 && text_y == 89.0,
+                assert!(
+                    !extension,
                     "aligned={aligned}, DIMTMOVE={movement}, text=({text_x},{text_y})"
                 );
             }

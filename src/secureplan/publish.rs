@@ -223,7 +223,7 @@ pub struct LayoutPublication {
 
 /// One viewport's model content on the sheet.
 pub struct ViewLayer {
-    pub viewport: codec::types::Handle,
+    pub viewport: document::types::Handle,
     /// Model units per paper unit.
     pub model_per_paper: f64,
     pub transform: LayerTransform,
@@ -236,9 +236,9 @@ pub struct ViewLayer {
 #[derive(Debug, Clone)]
 pub struct ViewContext {
     /// The block drawn: model space, or a layout's paper space.
-    pub model_block: codec::types::Handle,
-    pub frozen: rustc_hash::FxHashSet<codec::Handle>,
-    pub annotation_scale: Option<codec::Handle>,
+    pub model_block: document::types::Handle,
+    pub frozen: rustc_hash::FxHashSet<document::Handle>,
+    pub annotation_scale: Option<document::Handle>,
     pub annotation_multiplier: f32,
     /// Annotative objects of other scales are shown (the layout's setting).
     pub all_visible: bool,
@@ -247,14 +247,14 @@ pub struct ViewContext {
 impl ViewContext {
     /// Model space through `viewport` on a layout whose "show all
     /// annotative objects" setting is `all_visible`.
-    pub fn of(scene: &crate::scene::Scene, viewport: codec::types::Handle, all_visible: bool) -> Self {
+    pub fn of(scene: &crate::scene::Scene, viewport: document::types::Handle, all_visible: bool) -> Self {
         let (model_block, frozen, annotation_scale, annotation_multiplier) = scene.secureplan_viewport_context(viewport);
         Self { model_block, frozen, annotation_scale, annotation_multiplier, all_visible }
     }
 
     /// A layout's paper space, as native paper rendering draws it: at 1:1.
-    pub fn paper(scene: &crate::scene::Scene, block: codec::types::Handle, all_visible: bool) -> Self {
-        let annotation_scale = scene.paper_annotation_scale_handle();
+    pub fn paper(scene: &crate::scene::Scene, block: document::types::Handle, all_visible: bool) -> Self {
+        let annotation_scale = scene.session.paper_annotation_scale_handle();
         Self { model_block: block, frozen: Default::default(), annotation_scale, annotation_multiplier: 1.0, all_visible }
     }
 }
@@ -266,7 +266,7 @@ impl ViewContext {
 /// tables and leaders is skipped. `plot_only` also skips non-plotting layers.
 pub(crate) fn walk_model<F>(scene: &crate::scene::Scene, plot_only: bool, leaf: F)
 where
-    F: FnMut(&codec::EntityType, &crate::scene::render_graph::InstanceContext),
+    F: FnMut(&document::EntityType, &crate::scene::render_graph::InstanceContext),
 {
     walk_block(scene, scene.current_layout_block_handle_pub(), None, plot_only, leaf);
 }
@@ -274,22 +274,22 @@ where
 /// [`walk_model`] for the entities of `block` (model or a paper space), in
 /// the drawing's own annotation context or, for model space seen through a
 /// paper viewport, in that viewport's (`view`).
-pub(crate) fn walk_block<F>(scene: &crate::scene::Scene, block: codec::types::Handle, view: Option<&ViewContext>, plot_only: bool, leaf: F)
+pub(crate) fn walk_block<F>(scene: &crate::scene::Scene, block: document::types::Handle, view: Option<&ViewContext>, plot_only: bool, leaf: F)
 where
-    F: FnMut(&codec::EntityType, &crate::scene::render_graph::InstanceContext),
+    F: FnMut(&document::EntityType, &crate::scene::render_graph::InstanceContext),
 {
     walk_block_where(scene, block, view, |entity, context| !plot_only || scene.layer_plottable_in_context(entity, context), leaf);
 }
 
 /// [`walk_block`] that descends only into what `keep` accepts (a block
 /// reference it refuses is not walked at all).
-pub(crate) fn walk_block_where<K, F>(scene: &crate::scene::Scene, block: codec::types::Handle, view: Option<&ViewContext>, keep: K, mut leaf: F)
+pub(crate) fn walk_block_where<K, F>(scene: &crate::scene::Scene, block: document::types::Handle, view: Option<&ViewContext>, keep: K, mut leaf: F)
 where
-    K: FnMut(&codec::EntityType, &crate::scene::render_graph::InstanceContext) -> bool,
-    F: FnMut(&codec::EntityType, &crate::scene::render_graph::InstanceContext),
+    K: FnMut(&document::EntityType, &crate::scene::render_graph::InstanceContext) -> bool,
+    F: FnMut(&document::EntityType, &crate::scene::render_graph::InstanceContext),
 {
     use crate::scene::render_graph::{BlockRoot, BlockRootRole, RenderSceneGraph, SceneRoot};
-    let document = &scene.document;
+    let document = &scene.session.document;
     let depths = scene.draw_depth_map();
     // The annotation context the published view is drawn in, so the walk
     // sees exactly what is drawn (including other scales' annotative
@@ -299,7 +299,7 @@ where
         None => (
             None,
             crate::scene::annotative::scale_handle_by_name(document, &document.header.current_annotation_scale),
-            scene.annotation_scale,
+            scene.display_settings.annotation_scale,
             scene.annotation_all_visible(),
         ),
     };
@@ -310,7 +310,7 @@ where
         keep,
         |entity, context| {
             let owned_content = !context.root_handle.is_null()
-                && !matches!(document.get_entity(context.root_handle), Some(codec::EntityType::Insert(_)));
+                && !matches!(document.get_entity(context.root_handle), Some(document::EntityType::Insert(_)));
             if !owned_content {
                 leaf(entity, context);
             }
@@ -323,8 +323,8 @@ where
 /// projection to world XY. Tessellating with `tolerance / plan_scale` keeps
 /// every instance of a curve within `tolerance` in the plan, whatever the
 /// nesting, rotation, non-uniform scale or tilt of its block references.
-pub(crate) fn plan_scale(transform: &codec::types::Transform) -> f64 {
-    use codec::types::Vector3;
+pub(crate) fn plan_scale(transform: &document::types::Transform) -> f64 {
+    use document::types::Vector3;
     let columns = [Vector3::new(1.0, 0.0, 0.0), Vector3::new(0.0, 1.0, 0.0), Vector3::new(0.0, 0.0, 1.0)]
         .map(|axis| transform.apply_rotation(axis));
     // A·Aᵀ for the 2×3 plan matrix A whose columns are the images of the axes.
@@ -340,8 +340,8 @@ pub(crate) fn plan_scale(transform: &codec::types::Transform) -> f64 {
 
 /// Whether the drawn geometry of `entity` is curved and needs replacing by a
 /// polyline within the chord tolerance.
-fn needs_flattening(entity: &codec::EntityType) -> bool {
-    use codec::EntityType;
+fn needs_flattening(entity: &document::EntityType) -> bool {
+    use document::EntityType;
     match entity {
         EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) | EntityType::Spline(_) | EntityType::Polyline2D(_) => true,
         // Any bulge but exactly zero: the kernel reads a tiny one as a full circle.
@@ -353,8 +353,8 @@ fn needs_flattening(entity: &codec::EntityType) -> bool {
 
 /// Whether a hatch boundary edge is curved (an arc, ellipse, spline or
 /// bulged polyline): the fill renderer cuts those at a fixed angle.
-fn curved_edge(edge: &codec::entities::BoundaryEdge) -> bool {
-    use codec::entities::BoundaryEdge;
+fn curved_edge(edge: &document::entities::BoundaryEdge) -> bool {
+    use document::entities::BoundaryEdge;
     match edge {
         BoundaryEdge::Line(_) => false,
         BoundaryEdge::Polyline(polyline) => polyline.vertices.iter().any(|vertex| vertex.z != 0.0),
@@ -365,9 +365,9 @@ fn curved_edge(edge: &codec::entities::BoundaryEdge) -> bool {
 /// `hatch` with every curved boundary edge replaced by a straight polyline
 /// edge within `tolerance` (in its own plane), so the fill is drawn within
 /// the publication's precision from exact vertices.
-fn flatten_hatch(hatch: &codec::entities::Hatch, tolerance: f64) -> Result<codec::entities::Hatch, String> {
-    use codec::entities::{BoundaryEdge, PolylineEdge};
-    use codec::types::Vector2;
+fn flatten_hatch(hatch: &document::entities::Hatch, tolerance: f64) -> Result<document::entities::Hatch, String> {
+    use document::entities::{BoundaryEdge, PolylineEdge};
+    use document::types::Vector2;
     let mut flat = hatch.clone();
     for edge in flat.paths.iter_mut().flat_map(|path| path.edges.iter_mut()) {
         if !curved_edge(edge) {
@@ -391,7 +391,7 @@ fn flatten_hatch(hatch: &codec::entities::Hatch, tolerance: f64) -> Result<codec
 /// stored angles directly: the kernel normalises each angle before
 /// subtracting, which turns a sweep below the rounding of 2π into a full
 /// turn.
-fn edge_arc(arc: &codec::entities::CircularArcEdge) -> (f64, f64) {
+fn edge_arc(arc: &document::entities::CircularArcEdge) -> (f64, f64) {
     let sweep = arc_sweep(arc.start_angle, arc.end_angle);
     (if arc.counter_clockwise { arc.start_angle } else { -arc.end_angle }, sweep)
 }
@@ -405,8 +405,8 @@ fn arc_sweep(start: f64, end: f64) -> f64 {
 
 /// A hatch boundary edge cut within `tolerance` ([`bounded_points`]), or
 /// `None` for an edge the fill does not draw.
-fn edge_points(edge: &codec::entities::BoundaryEdge, tolerance: f64) -> Option<Result<Vec<[f64; 2]>, String>> {
-    if let codec::entities::BoundaryEdge::CircularArc(arc) = edge {
+fn edge_points(edge: &document::entities::BoundaryEdge, tolerance: f64) -> Option<Result<Vec<[f64; 2]>, String>> {
+    if let document::entities::BoundaryEdge::CircularArc(arc) = edge {
         let (start, sweep) = edge_arc(arc);
         let points = arc_points((arc.center.x, arc.center.y), arc.radius, start, sweep, tolerance, MAX_CURVE_SEGMENTS);
         return Some(points.map(|points| points.into_iter().map(|(x, y)| [x, y]).collect()));
@@ -419,7 +419,7 @@ fn edge_points(edge: &codec::entities::BoundaryEdge, tolerance: f64) -> Option<R
 /// paths: the fill model keeps them only as f32 offsets. A vertex that is
 /// not a boundary-path vertex (cut by a block clip) keeps its f32 offset.
 fn exact_fill_boundaries(fills: &mut [crate::scene::model::hatch_model::HatchModel]) {
-    use codec::entities::BoundaryEdge;
+    use document::entities::BoundaryEdge;
     for fill in fills {
         let (Some(paths), Some(plane)) = (&fill.boundary_paths, &fill.fill_plane) else { continue };
         let origin = fill.world_origin;
@@ -476,8 +476,8 @@ fn exact_fill_boundaries(fills: &mut [crate::scene::model::hatch_model::HatchMod
 ///   middle.
 ///
 /// A curve that needs more than [`MAX_CURVE_SEGMENTS`] chords is refused.
-pub(crate) fn bounded_points(curve: &kernel::geom2d::Curve, tolerance: f64, limit: usize) -> Result<Vec<[f64; 2]>, String> {
-    use kernel::geom2d::Curve;
+pub(crate) fn bounded_points(curve: &ocs_geom::geom2d::Curve, tolerance: f64, limit: usize) -> Result<Vec<[f64; 2]>, String> {
+    use ocs_geom::geom2d::Curve;
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Err(TOO_LARGE.into());
     }
@@ -548,7 +548,7 @@ const MAX_NURBS_DEGREE: usize = 32;
 /// works for clamped, unclamped and periodic knot vectors alike (its
 /// denominators are at least `b − a > 0`), needs no knot insertion and no
 /// multiplicity counts, and costs O(p³) per span.
-fn nurbs_points(nurbs: &kernel::geom2d::NurbsCurve, tolerance: f64, limit: usize) -> Result<Vec<[f64; 2]>, String> {
+fn nurbs_points(nurbs: &ocs_geom::geom2d::NurbsCurve, tolerance: f64, limit: usize) -> Result<Vec<[f64; 2]>, String> {
     let p = nurbs.degree();
     let knots = nurbs.knots();
     let control: Vec<[f64; 3]> = nurbs.control_points().iter().zip(nurbs.weights()).map(|(c, w)| [c[0] * w, c[1] * w, *w]).collect();
@@ -773,8 +773,8 @@ const NOT_FINITE: &str = "A curve has a value that is not a finite number.";
 /// `transform` (its instance), shown only in the local Apply dialog. Every
 /// curve in the drawing is cut, inside the published window or not, so it
 /// has to be corrected or erased in the drawing.
-fn located(entity: &codec::EntityType, tolerance: f64, transform: &codec::types::Transform, error: String) -> String {
-    use codec::EntityType;
+fn located(entity: &document::EntityType, tolerance: f64, transform: &document::types::Transform, error: String) -> String {
+    use document::EntityType;
     let problem = match error.as_str() {
         // Publication's budget is the most any curve may need.
         TOO_LARGE | OVER_LIMIT => "is too large to draw within the publication's precision",
@@ -796,9 +796,9 @@ fn located(entity: &codec::EntityType, tolerance: f64, transform: &codec::types:
 /// A point on `entity`'s curve in its block's coordinates, where it starts:
 /// for a hatch, on the first boundary edge that cannot be cut within
 /// `tolerance` (else its first edge), as the fill draws it.
-fn curve_point(entity: &codec::EntityType, tolerance: f64) -> codec::types::Vector3 {
-    use codec::types::Vector3;
-    use codec::EntityType;
+fn curve_point(entity: &document::EntityType, tolerance: f64) -> document::types::Vector3 {
+    use document::types::Vector3;
+    use document::EntityType;
     let ocs = |normal: Vector3, (x, y): (f64, f64), elevation: f64| {
         let [x, y, z] = ocs_to_wcs(normal, (x, y), elevation);
         Vector3::new(x, y, z)
@@ -816,7 +816,7 @@ fn curve_point(entity: &codec::EntityType, tolerance: f64) -> codec::types::Vect
             None => Vector3::ZERO,
         },
         EntityType::Hatch(h) => {
-            use codec::entities::BoundaryEdge;
+            use document::entities::BoundaryEdge;
             let edges: Vec<&BoundaryEdge> = h.paths.iter().flat_map(|path| &path.edges).collect();
             let refused = edges.iter().find(|edge| matches!(edge_points(edge, tolerance), Some(Err(_)))).or(edges.first());
             let start = refused.and_then(|edge| match edge {
@@ -843,12 +843,12 @@ struct WideVertex {
 
 /// Tessellate a (possibly bulged, possibly tapered) OCS polyline. Widths are
 /// interpolated linearly along each segment, as they are drawn.
-fn tessellate_chain(vertices: &[WideVertex], closed: bool, tolerance: f64, limit: usize) -> Result<Vec<codec::entities::LwVertex>, String> {
+fn tessellate_chain(vertices: &[WideVertex], closed: bool, tolerance: f64, limit: usize) -> Result<Vec<document::entities::LwVertex>, String> {
     if vertices.len() > limit {
         return Err(OVER_LIMIT.into());
     }
-    use codec::entities::LwVertex;
-    use codec::types::Vector2;
+    use document::entities::LwVertex;
+    use document::types::Vector2;
     let mut out: Vec<LwVertex> = Vec::new();
     let count = if closed { vertices.len() } else { vertices.len().saturating_sub(1) };
     let push = |out: &mut Vec<LwVertex>, x: f64, y: f64, start_width: f64, end_width: f64| {
@@ -878,7 +878,7 @@ fn tessellate_chain(vertices: &[WideVertex], closed: bool, tolerance: f64, limit
 }
 
 /// OCS → WCS for a point with the given extrusion normal.
-pub(crate) fn ocs_to_wcs(normal: codec::types::Vector3, (x, y): (f64, f64), elevation: f64) -> [f64; 3] {
+pub(crate) fn ocs_to_wcs(normal: document::types::Vector3, (x, y): (f64, f64), elevation: f64) -> [f64; 3] {
     let (wx, wy, wz) = crate::scene::view::transform::ocs_point_to_wcs((x, y, elevation), (normal.x, normal.y, normal.z));
     [wx, wy, wz]
 }
@@ -887,19 +887,19 @@ pub(crate) fn ocs_to_wcs(normal: codec::types::Vector3, (x, y): (f64, f64), elev
 /// (normal and elevation kept, so every enclosing transform still applies
 /// to its true 3D position), and its snap end points in block coordinates.
 /// A replacement polyline and its snap end points in block coordinates.
-pub(crate) type Flattened = (codec::entities::LwPolyline, Vec<[f64; 3]>);
+pub(crate) type Flattened = (document::entities::LwPolyline, Vec<[f64; 3]>);
 
-pub(crate) fn flatten(entity: &codec::EntityType, tolerance: f64) -> Result<Option<Flattened>, String> {
+pub(crate) fn flatten(entity: &document::EntityType, tolerance: f64) -> Result<Option<Flattened>, String> {
     flatten_within(entity, tolerance, MAX_CURVE_SEGMENTS)
 }
 
 /// [`flatten`] with at most `limit` points: a curve that needs more is
 /// [`OVER_LIMIT`] (conversion's work budget) before it is cut any further.
-pub(crate) fn flatten_within(entity: &codec::EntityType, tolerance: f64, limit: usize) -> Result<Option<Flattened>, String> {
+pub(crate) fn flatten_within(entity: &document::EntityType, tolerance: f64, limit: usize) -> Result<Option<Flattened>, String> {
     use crate::scene::model::wire_model::SnapHint;
-    use codec::entities::{LwPolyline, LwVertex};
-    use codec::types::{Vector2, Vector3};
-    use codec::EntityType;
+    use document::entities::{LwPolyline, LwVertex};
+    use document::types::{Vector2, Vector3};
+    use document::EntityType;
     let plain = |points: Vec<(f64, f64)>| points.into_iter().map(|(x, y)| LwVertex::new(Vector2::new(x, y))).collect::<Vec<_>>();
     let (vertices, normal, elevation, keys) = match entity {
         EntityType::Circle(circle) => {
@@ -999,10 +999,10 @@ pub(crate) fn flatten_within(entity: &codec::EntityType, tolerance: f64, limit: 
 /// transform (to say where a refused curve is).
 fn curve_tolerances(
     scene: &crate::scene::Scene,
-    block: codec::types::Handle,
+    block: document::types::Handle,
     view: Option<&ViewContext>,
     tolerance: f64,
-    out: &mut rustc_hash::FxHashMap<u64, (f64, codec::types::Transform)>,
+    out: &mut rustc_hash::FxHashMap<u64, (f64, document::types::Transform)>,
 ) {
     walk_block(scene, block, view, false, |entity, context| {
         if needs_flattening(entity) {
@@ -1017,24 +1017,24 @@ fn curve_tolerances(
 
 /// A copy of `source`'s drawing with each listed curve replaced by its
 /// polyline within its tolerance, and the replaced curves' snap end points.
-type FlatDocument = (codec::CadDocument, rustc_hash::FxHashMap<u64, Vec<[f64; 3]>>);
+type FlatDocument = (document::Document, rustc_hash::FxHashMap<u64, Vec<[f64; 3]>>);
 
-fn flatten_curves(source: &crate::scene::Scene, tolerances: rustc_hash::FxHashMap<u64, (f64, codec::types::Transform)>) -> Result<FlatDocument, String> {
-    use codec::EntityType;
-    let mut document = source.document.clone();
+fn flatten_curves(source: &crate::scene::Scene, tolerances: rustc_hash::FxHashMap<u64, (f64, document::types::Transform)>) -> Result<FlatDocument, String> {
+    use document::EntityType;
+    let mut document = source.session.document.clone();
     let mut key_points = rustc_hash::FxHashMap::default();
-    let mut handles: Vec<(u64, (f64, codec::types::Transform))> = tolerances.into_iter().collect();
+    let mut handles: Vec<(u64, (f64, document::types::Transform))> = tolerances.into_iter().collect();
     handles.sort_by_key(|(handle, _)| *handle);
     for (handle, (tolerance, transform)) in handles {
         if build_cancelled() {
             return Err(CANCELLED.into());
         }
-        let handle = codec::types::Handle::new(handle);
+        let handle = document::types::Handle::new(handle);
         let Some(entity) = document.get_entity(handle) else { continue };
         let located = |error: String| located(entity, tolerance, &transform, error);
         if let EntityType::Hatch(hatch) = entity {
             let flat = flatten_hatch(hatch, tolerance).map_err(located)?;
-            document.replace_entity_arc(handle, std::sync::Arc::new(EntityType::Hatch(flat)));
+            document.replace_entity_arc(handle, std::sync::Arc::new(EntityType::Hatch(Box::new(flat))));
             continue;
         }
         let Some((polyline, keys)) = flatten(entity, tolerance).map_err(located)? else { continue };
@@ -1044,12 +1044,12 @@ fn flatten_curves(source: &crate::scene::Scene, tolerances: rustc_hash::FxHashMa
     Ok((document, key_points))
 }
 
-fn scene_of(document: codec::CadDocument, annotation_scale: f32, layout: Option<&str>) -> crate::scene::Scene {
+fn scene_of(document: document::Document, annotation_scale: f32, layout: Option<&str>) -> crate::scene::Scene {
     let mut scene = crate::scene::Scene::new();
-    scene.document = document;
-    scene.annotation_scale = annotation_scale;
+    scene.session.document = document;
+    scene.display_settings.annotation_scale = annotation_scale;
     if let Some(layout) = layout {
-        scene.current_layout = layout.to_string();
+        scene.session.current_layout = layout.to_string();
     }
     scene.rebuild_derived_caches();
     if layout.is_some() {
@@ -1061,14 +1061,14 @@ fn scene_of(document: codec::CadDocument, annotation_scale: f32, layout: Option<
 
 /// Prepare the model-space view of `source` for publication.
 pub fn prepare_model(source: &crate::scene::Scene, transform: PageTransform) -> Result<Publication, String> {
-    if source.current_layout != "Model" {
+    if source.session.current_layout != "Model" {
         return Err("The published view must be model space.".into());
     }
     let tolerance_cad = transform.placement.chord_tolerance_mm / transform.mapping.scale_mm_per_cad_unit;
     let mut tolerances = rustc_hash::FxHashMap::default();
     curve_tolerances(source, source.current_layout_block_handle_pub(), None, tolerance_cad, &mut tolerances);
     let (document, key_points) = flatten_curves(source, tolerances)?;
-    let scene = scene_of(document, source.annotation_scale, None);
+    let scene = scene_of(document, source.display_settings.annotation_scale, None);
     let clip = [0.0, 0.0, transform.placement.width_pt as f64, transform.placement.height_pt as f64];
     Ok(Publication { scene, transform, key_points, clip, layout: None })
 }
@@ -1077,7 +1077,7 @@ pub fn prepare_model(source: &crate::scene::Scene, transform: PageTransform) -> 
 /// through its reference viewport. `transform` is the model transform
 /// (CAD → page) of [`super::layout::LayoutReference::transforms`].
 pub fn prepare_layout(source: &crate::scene::Scene, reference: &super::layout::LayoutReference, transform: PageTransform) -> Result<Publication, String> {
-    if source.current_layout != "Model" {
+    if source.session.current_layout != "Model" {
         return Err("The published layout must be read from model space.".into());
     }
     let paper = PageTransform { mapping: reference.paper_mapping(&transform.mapping), placement: transform.placement };
@@ -1101,7 +1101,7 @@ pub fn prepare_layout(source: &crate::scene::Scene, reference: &super::layout::L
 
     // Each viewport's outline on the page: its rectangle and any boundary
     // it is clipped to, cut within the tolerance and kept in f64.
-    let outline = |rect: [f64; 4], boundary: Option<codec::Handle>| -> Result<Vec<Vec<[f64; 2]>>, String> {
+    let outline = |rect: [f64; 4], boundary: Option<document::Handle>| -> Result<Vec<Vec<[f64; 2]>>, String> {
         let [x0, y0, x1, y1] = rect;
         let mut clips = vec![[[x0, y0], [x1, y0], [x1, y1], [x0, y1]].iter().map(|p| page_point(&paper, *p)).collect()];
         if let Some(handle) = boundary {
@@ -1122,7 +1122,7 @@ pub fn prepare_layout(source: &crate::scene::Scene, reference: &super::layout::L
         ViewLayer { viewport: reference.viewport, model_per_paper: reference.model_per_paper, transform: transform.into(), clips: outline(reference.viewport_rect, None)? },
     );
 
-    let scene = scene_of(document, source.annotation_scale, Some(&reference.layout));
+    let scene = scene_of(document, source.display_settings.annotation_scale, Some(&reference.layout));
     let page = [0.0, 0.0, transform.placement.width_pt as f64, transform.placement.height_pt as f64];
     let [x0, y0, x1, y1] = reference.viewport_on_page(&paper);
     let clip = [x0.max(page[0]), y0.max(page[1]), x1.min(page[2]), y1.min(page[3])];
@@ -1136,7 +1136,7 @@ fn page_point(transform: &PageTransform, [x, y]: [f64; 2]) -> [f64; 2] {
 
 /// A closed boundary as a polygon in its plane's XY (a viewport's clipping
 /// boundary, in paper space), within `tolerance`.
-fn boundary_polygon(entity: &codec::EntityType, tolerance: f64) -> Option<Vec<[f64; 2]>> {
+fn boundary_polygon(entity: &document::EntityType, tolerance: f64) -> Option<Vec<[f64; 2]>> {
     let (polyline, _) = flatten(entity, tolerance).ok()??;
     let normal = (polyline.normal.x, polyline.normal.y, polyline.normal.z);
     let points: Vec<[f64; 2]> = polyline
@@ -1167,35 +1167,36 @@ pub struct PublishedPdf {
 
 /// One group of page content and the transform that places it.
 pub struct PageLayer {
-    pub content: crate::io::pdf_export::PlotContent,
+    pub content: crate::output::pdf_export::PlotContent,
     pub transform: LayerTransform,
     /// Clip the group to each of these page-space polygons (points).
     pub clips: Vec<Vec<[f64; 2]>>,
 }
 
 fn plot_content(
-    wires: Vec<crate::io::pdf_export::PlotWire>,
+    wires: Vec<crate::output::pdf_export::PlotWire>,
     hatches: Vec<crate::scene::model::hatch_model::HatchModel>,
     wipeouts: Vec<crate::scene::model::hatch_model::HatchModel>,
-) -> crate::io::pdf_export::PlotContent {
-    use crate::io::pdf_export::{PlotContent, PlotGroupSplits};
+) -> crate::output::pdf_export::PlotContent {
+    use crate::output::pdf_export::{PlotContent, PlotGroupSplits};
     PlotContent {
         group_splits: PlotGroupSplits { wires: wires.len(), hatches: hatches.len(), wipeouts: wipeouts.len(), images: 0 },
         wires: std::sync::Arc::new(wires),
         hatches,
         wipeouts,
         images: Vec::new(),
+        ..Default::default()
     }
 }
 
-fn with_depth(scene: &crate::scene::Scene, wires: Vec<crate::scene::WireModel>) -> Vec<crate::io::pdf_export::PlotWire> {
+fn with_depth(scene: &crate::scene::Scene, wires: Vec<crate::scene::WireModel>) -> Vec<crate::output::pdf_export::PlotWire> {
     let wires: Vec<_> = wires.into_iter().filter(|wire| wire.plot_visible).collect();
     let depths = scene.plot_wire_depths(&wires);
-    wires.into_iter().zip(depths).map(|(wire, draw_depth)| crate::io::pdf_export::PlotWire { wire, draw_depth }).collect()
+    wires.into_iter().zip(depths).map(|(wire, draw_depth)| crate::output::pdf_export::PlotWire { wire, draw_depth }).collect()
 }
 
 /// The model-space content of `scene` (what plots), as page content.
-fn model_content(scene: &crate::scene::Scene) -> (crate::io::pdf_export::PlotContent, usize) {
+fn model_content(scene: &crate::scene::Scene) -> (crate::output::pdf_export::PlotContent, usize) {
     let (wires, _) = scene.plot_wire_groups(None);
     let mut hatches = scene.paper_plot_hatches().as_ref().clone();
     exact_fill_boundaries(&mut hatches);
@@ -1207,9 +1208,9 @@ fn model_content(scene: &crate::scene::Scene) -> (crate::io::pdf_export::PlotCon
 /// (its frozen layers, annotation scale, layer overrides and saved render
 /// mode), in model coordinates. With PSLTSCALE, linetype dashes keep their
 /// paper length whatever the viewport's scale, as native projection does.
-fn viewport_content(scene: &crate::scene::Scene, view: &ViewLayer, all_visible: bool) -> crate::io::pdf_export::PlotContent {
+fn viewport_content(scene: &crate::scene::Scene, view: &ViewLayer, all_visible: bool) -> crate::output::pdf_export::PlotContent {
     let mut wires = scene.model_wires_for_viewport_arc(view.viewport, 0.0).as_ref().clone();
-    if let Some(codec::EntityType::Viewport(viewport)) = scene.document.get_entity(view.viewport) {
+    if let Some(document::EntityType::Viewport(viewport)) = scene.session.document.get_entity(view.viewport) {
         let flags = crate::scene::view::render::render_mode_flags(viewport.render_mode);
         for wire in wires.iter_mut().filter(|wire| wire.fill_is_3d) {
             if !flags.face3d_fill && !flags.mesh_fill {
@@ -1222,11 +1223,10 @@ fn viewport_content(scene: &crate::scene::Scene, view: &ViewLayer, all_visible: 
             }
         }
     }
-    if scene.document.header.paper_space_linetype_scaling {
+    if scene.session.document.header.paper_space_linetype_scaling {
         let k = view.model_per_paper as f32;
         for wire in &mut wires {
-            wire.pattern_length *= k;
-            wire.pattern = wire.pattern.map(|value| value * k);
+            wire.scale_dash_pattern(k);
         }
     }
     let (mut hatches, wipeouts) = scene.secureplan_viewport_fills(view.viewport, all_visible);
@@ -1237,15 +1237,15 @@ fn viewport_content(scene: &crate::scene::Scene, view: &ViewLayer, all_visible: 
 /// A layout sheet's paper-space content, as the upstream layout plot
 /// assembles it (viewport borders as the plot settings say), whether paper
 /// space plots last, and the raster images the page leaves out.
-fn sheet_content(scene: &crate::scene::Scene) -> (crate::io::pdf_export::PlotContent, bool, usize) {
-    let settings = scene.effective_plot_settings();
+fn sheet_content(scene: &crate::scene::Scene) -> (crate::output::pdf_export::PlotContent, bool, usize) {
+    let settings = scene.session.effective_plot_settings();
     let borders = settings.as_ref().is_none_or(|settings| settings.flags.plot_viewport_borders);
     let paper_last = settings.as_ref().is_some_and(|settings| settings.flags.draw_viewports_first);
     let (mut paper_wires, _) = scene.plot_wire_groups(None);
     paper_wires.retain(|wire| {
         borders
-            || !crate::scene::Scene::handle_from_wire_name(&wire.name).and_then(|handle| scene.document.get_entity(handle)).is_some_and(|entity| {
-                matches!(entity, codec::EntityType::Viewport(viewport) if !crate::scene::Scene::is_sheet_viewport(&scene.document, viewport))
+            || !crate::scene::Scene::handle_from_wire_name(&wire.name).and_then(|handle| scene.session.document.get_entity(handle)).is_some_and(|entity| {
+                matches!(entity, document::EntityType::Viewport(viewport) if !crate::scene::Scene::is_sheet_viewport(&scene.session.document, viewport))
             })
     });
     let omitted_images = scene.paper_plot_images().len() + scene.viewport_plot_fills().3.len();
@@ -1276,12 +1276,39 @@ pub fn page_pdf(publication: &Publication) -> Result<PublishedPdf, String> {
             (layers, omitted)
         }
     };
-    let bytes = crate::io::pdf_export::secureplan_page_pdf(layers)?;
+    let bytes = layers_pdf(layers)?;
     Ok(PublishedPdf { bytes, omitted_images })
 }
 
+impl crate::output::pdf_export::SecurePlanPageMap for LayerTransform {
+    fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        LayerTransform::apply(self, x, y)
+    }
+
+    fn points_per_cad_unit(&self) -> f64 {
+        LayerTransform::points_per_cad_unit(self)
+    }
+}
+
+/// Write one SecurePlan page from `layers` (`output::pdf_export`), finished
+/// deterministically.
+fn layers_pdf(layers: Vec<PageLayer>) -> Result<Vec<u8>, String> {
+    let placement = layers.first().ok_or("No page content.")?.transform.page.placement;
+    let (width_pt, height_pt) = (placement.width_pt, placement.height_pt);
+    let layers = layers
+        .into_iter()
+        .map(|layer| crate::output::pdf_export::SecurePlanLayer {
+            content: layer.content,
+            map: std::rc::Rc::new(layer.transform),
+            clips: layer.clips,
+        })
+        .collect();
+    let doc = crate::output::pdf_export::secureplan_page_pdf(layers, width_pt, height_pt)?;
+    finish_pdf(doc, width_pt, height_pt)
+}
+
 fn sha256(bytes: &[u8]) -> [u8; 32] {
-    use sha2_011::{Digest, Sha256};
+    use sha2::{Digest, Sha256};
     Sha256::digest(bytes).into()
 }
 
@@ -1352,40 +1379,40 @@ pub struct ViewState {
     wires: Option<(std::sync::Arc<Vec<crate::scene::WireModel>>, bool)>,
     layout: String,
     isolation: crate::scene::ObjectIsolationState,
-    block_edit: Option<codec::Handle>,
-    active_viewport: Option<codec::Handle>,
+    block_edit: Option<document::Handle>,
+    active_viewport: Option<document::Handle>,
     annotation_scale: f32,
 }
 
 impl ViewState {
     pub fn of(scene: &crate::scene::Scene) -> Self {
-        let wires = (scene.current_layout == "Model").then(|| {
+        let wires = (scene.session.current_layout == "Model").then(|| {
             let flags = crate::scene::view::render::render_mode_flags(scene.active_model_tile_render_mode());
             (scene.entity_wires(), flags.show_3d_edges)
         });
         Self {
             wires,
-            layout: scene.current_layout.clone(),
-            isolation: scene.object_isolation.clone(),
-            block_edit: scene.block_edit_block,
-            active_viewport: scene.active_viewport,
-            annotation_scale: scene.annotation_scale,
+            layout: scene.session.current_layout.clone(),
+            isolation: scene.session.visibility.object_isolation.clone(),
+            block_edit: scene.block_edit.block_edit_block,
+            active_viewport: scene.session.active_viewport,
+            annotation_scale: scene.display_settings.annotation_scale,
         }
     }
 
     /// A scene of `document` in this view (nothing derived from the view is
     /// warm yet).
-    fn scene(&self, document: codec::CadDocument) -> crate::scene::Scene {
+    fn scene(&self, document: document::Document) -> crate::scene::Scene {
         let mut scene = crate::scene::Scene::new();
-        scene.document = document;
-        scene.annotation_scale = self.annotation_scale;
+        scene.session.document = document;
+        scene.display_settings.annotation_scale = self.annotation_scale;
         scene.rebuild_derived_caches();
-        if self.layout != scene.current_layout {
+        if self.layout != scene.session.current_layout {
             scene.set_current_layout(self.layout.clone());
         }
-        scene.active_viewport = self.active_viewport;
-        scene.block_edit_block = self.block_edit;
-        scene.object_isolation = self.isolation.clone();
+        scene.session.active_viewport = self.active_viewport;
+        scene.block_edit.block_edit_block = self.block_edit;
+        scene.session.visibility.object_isolation = self.isolation.clone();
         scene
     }
 }
@@ -1409,7 +1436,7 @@ fn visible_extents_of(view: &ViewState, drawing: &crate::scene::Scene) -> Option
     // The render mode hides the edges of 3-D fills when it does not show them.
     for wire in wires.iter().filter(|wire| wire.plot_visible && (*edges_3d || !wire.fill_is_3d)) {
         for (index, [x, y, _]) in wire.points.iter().enumerate() {
-            let [lx, ly, _] = wire.points_low.get(index).copied().unwrap_or([0.0; 3]);
+            let [lx, ly, _] = wire.points_low.get(index).unwrap_or([0.0; 3]);
             let (x, y) = (*x as f64 + lx as f64, *y as f64 + ly as f64);
             if x.is_finite() && y.is_finite() {
                 extents = [extents[0].min(x), extents[1].min(y), extents[2].max(x), extents[3].max(y)];
@@ -1436,7 +1463,7 @@ pub type DrawingCheck = (Option<[f64; 4]>, Vec<super::ui::apply_dialog::LayoutCh
 /// visible extents and, when `layouts`, its paper layouts that can be
 /// published. On a large drawing these take seconds (the fills and each
 /// layout's viewport are tessellated), so they never run in an update.
-pub fn check_drawing(document: codec::CadDocument, view: &ViewState, layouts: bool) -> DrawingCheck {
+pub fn check_drawing(document: document::Document, view: &ViewState, layouts: bool) -> DrawingCheck {
     let scene = view.scene(document);
     let extents = visible_extents_of(view, &scene);
     let layouts = if layouts { super::layout::references(&scene) } else { Vec::new() };
@@ -1567,7 +1594,7 @@ pub fn check_contract(plan: &ApplyPlan) -> Result<(), String> {
 /// starts; later edits never reach it.
 #[derive(Clone)]
 pub struct Snapshot {
-    pub document: codec::CadDocument,
+    pub document: document::Document,
     pub annotation_scale: f32,
     /// The bytes the document was loaded from, sent verbatim when unmodified.
     pub loaded: Option<super::session::Drawing>,
@@ -1719,7 +1746,7 @@ fn build_stages(snapshot: &Snapshot, plan: &ApplyPlan, control: &BuildControl) -
         (loaded, _) => {
             let (format, version, name) = match loaded {
                 Some(loaded) => (loaded.format, loaded.version(), loaded.name.expose().clone()),
-                None => (Format::Dxf, codec::DxfVersion::AC1032, "drawing.dxf".to_string()),
+                None => (Format::Dxf, document::DxfVersion::AC1032, "drawing.dxf".to_string()),
             };
             // PUB-04: an edited drawing is written in its original version;
             // one the writer cannot produce (R13) stops Apply rather than
@@ -1757,8 +1784,8 @@ fn build_stages(snapshot: &Snapshot, plan: &ApplyPlan, control: &BuildControl) -
     // The published view comes from the same snapshot.
     control.enter(BuildStage::Pdf)?;
     let mut scene = crate::scene::Scene::new();
-    scene.document = snapshot.document.clone();
-    scene.annotation_scale = snapshot.annotation_scale;
+    scene.session.document = snapshot.document.clone();
+    scene.display_settings.annotation_scale = snapshot.annotation_scale;
     scene.rebuild_derived_caches();
     let publication = match &plan.view {
         PublishedView::Model { .. } => prepare_model(&scene, transform),
@@ -1792,9 +1819,9 @@ fn build_stages(snapshot: &Snapshot, plan: &ApplyPlan, control: &BuildControl) -
 pub(crate) mod tests {
     use super::*;
     use crate::app::secureplan::vectors;
-    use codec::entities::{Arc, Circle, Line, LwPolyline};
-    use codec::types::{Vector2, Vector3};
-    use codec::{CadDocument, EntityType};
+    use document::entities::{Arc, Circle, Line, LwPolyline};
+    use document::types::{Vector2, Vector3};
+    use document::{Document, EntityType};
     use serde_json::Value;
 
     fn pair(value: &Value) -> [f64; 2] {
@@ -1821,9 +1848,9 @@ pub(crate) mod tests {
 
     /// The cubic Bézier of the fix-round review: its midpoint-only check
     /// passed a 250 mm chord that the curve leaves by ±12 mm.
-    pub(crate) fn bulging_spline() -> (codec::entities::Spline, impl Fn(f64) -> [f64; 2]) {
+    pub(crate) fn bulging_spline() -> (document::entities::Spline, impl Fn(f64) -> [f64; 2]) {
         let control = [[0.0, 0.0], [1000.0 / 3.0, 512.0 / 3.0], [2000.0 / 3.0, -5120.0 / 3.0], [1000.0, 10752.0]];
-        let spline = codec::entities::Spline::from_control_points(3, control.iter().map(|[x, y]| Vector3::new(*x, *y, 0.0)).collect());
+        let spline = document::entities::Spline::from_control_points(3, control.iter().map(|[x, y]| Vector3::new(*x, *y, 0.0)).collect());
         let at = move |t: f64| {
             let u = 1.0 - t;
             let b = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
@@ -1859,7 +1886,7 @@ pub(crate) mod tests {
 
     #[test]
     fn splines_and_ellipses_of_every_kind_stay_within_the_tolerance() {
-        use codec::entities::{Ellipse, Spline};
+        use document::entities::{Ellipse, Spline};
         let mut weighted = Spline::from_control_points(
             3,
             [[0.0, 0.0], [3000.0, 4000.0], [6000.0, -2000.0], [9000.0, 5000.0], [12000.0, 0.0], [15000.0, 3000.0]]
@@ -1896,8 +1923,8 @@ pub(crate) mod tests {
     }
 
     /// Unclamped and weighted periodic splines, as drawings carry them.
-    pub(crate) fn awkward_splines() -> Vec<codec::entities::Spline> {
-        use codec::entities::Spline;
+    pub(crate) fn awkward_splines() -> Vec<document::entities::Spline> {
+        use document::entities::Spline;
         let spline = |degree: i32, points: &[[f64; 2]], knots: Vec<f64>, weights: Vec<f64>, periodic: bool| {
             let mut spline = Spline::new();
             spline.degree = degree;
@@ -2022,7 +2049,7 @@ pub(crate) mod tests {
         let snapshot = |format: Format, version: &str, modified: bool| {
             let bytes = std::sync::Arc::new(format!("{version} synthetic original bytes").into_bytes());
             let loaded = Drawing { bytes, name: format!("r13.{}", format.ext()).into(), format, format_version: version.into() };
-            Snapshot { document: scene.document.clone(), annotation_scale: 1.0, loaded: Some(loaded), modified, pending_original: None, lost_entities: 0 }
+            Snapshot { document: scene.session.document.clone(), annotation_scale: 1.0, loaded: Some(loaded), modified, pending_original: None, lost_entities: 0 }
         };
         for format in [Format::Dwg, Format::Dxf] {
             let error = build_outputs(&snapshot(format, "AC1012", true), &plan).unwrap_err();
@@ -2044,8 +2071,8 @@ pub(crate) mod tests {
     /// lines, a circle, an arc, a closed room polyline and a legacy POLYLINE
     /// with a bulge.
     pub(crate) fn synthetic_dxf_scene() -> crate::scene::Scene {
-        use codec::entities::{Polyline2D, Vertex2D};
-        let mut doc = CadDocument::new();
+        use document::entities::{Polyline2D, Vertex2D};
+        let mut doc = Document::new();
         let line = |x0: f64, y0: f64, x1: f64, y1: f64| {
             EntityType::Line(Line::from_points(Vector3::new(x0, y0, 0.0), Vector3::new(x1, y1, 0.0)))
         };
@@ -2087,14 +2114,14 @@ pub(crate) mod tests {
         doc.add_entity(EntityType::Polyline2D(legacy)).unwrap();
         let bytes = crate::io::save_to_bytes(&doc, "dxf", doc.version).unwrap();
         let mut scene = crate::scene::Scene::new();
-        scene.document = crate::io::load_bytes("synthetic.dxf", bytes).unwrap();
+        scene.session.document = crate::io::load_bytes("synthetic.dxf", bytes).unwrap();
         scene.rebuild_derived_caches();
         scene
     }
 
     /// The images a plain (not SecurePlan) scene of `doc` decodes.
-    pub(crate) fn scene_images(doc: CadDocument) -> Vec<codec::Handle> {
-        crate::app::secureplan::snap::tests::scene_of(doc).images.keys().copied().collect()
+    pub(crate) fn scene_images(doc: Document) -> Vec<document::Handle> {
+        crate::app::secureplan::snap::tests::scene_of(doc).models.images.keys().copied().collect()
     }
 
     #[test]
@@ -2106,10 +2133,10 @@ pub(crate) mod tests {
         }
         assert_eq!(default_window([0.0, 0.0, 100.0, 50.0]), [-2.0, -1.0, 102.0, 51.0]);
         // A hidden layer's geometry does not count.
-        let mut doc = scene.document.clone();
+        let mut doc = scene.session.document.clone();
         let mut far = Line::from_points(Vector3::new(1.0e6, 1.0e6, 0.0), Vector3::new(1.0e6 + 1.0, 1.0e6, 0.0));
         far.common.layer = "HIDDEN".into();
-        let mut hidden = codec::tables::Layer::new("HIDDEN");
+        let mut hidden = document::tables::Layer::new("HIDDEN");
         hidden.flags.off = true;
         doc.layers.add(hidden).unwrap();
         doc.add_entity(EntityType::Line(far)).unwrap();
@@ -2122,8 +2149,8 @@ pub(crate) mod tests {
     /// solid fill far away does not widen the default window.
     #[test]
     fn the_drawing_check_keeps_objects_hidden_in_the_view() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
-        let mut doc = synthetic_dxf_scene().document.clone();
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
+        let mut doc = synthetic_dxf_scene().session.document.clone();
         let (x, y) = (1.0e5, 1.0e5);
         let mut path = BoundaryPath::new();
         let corners = [[x, y], [x + 100.0, y], [x + 100.0, y + 100.0], [x, y + 100.0]];
@@ -2131,13 +2158,13 @@ pub(crate) mod tests {
         let mut hatch = Hatch::new();
         hatch.is_solid = true;
         hatch.paths.push(path);
-        let handle = doc.add_entity(EntityType::Hatch(hatch)).unwrap();
+        let handle = doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
         let mut scene = crate::app::secureplan::snap::tests::scene_of(doc);
-        let shown = check_drawing(scene.document.clone(), &ViewState::of(&scene), false).0.unwrap();
+        let shown = check_drawing(scene.session.document.clone(), &ViewState::of(&scene), false).0.unwrap();
         assert!(shown[2] > 1.0e5, "the fill counts while shown: {shown:?}");
         scene.select_entity(handle, true);
         scene.hide_selected();
-        let hidden = check_drawing(scene.document.clone(), &ViewState::of(&scene), false).0.unwrap();
+        let hidden = check_drawing(scene.session.document.clone(), &ViewState::of(&scene), false).0.unwrap();
         assert!(hidden[2] < 31000.0, "{hidden:?}");
         assert_eq!(Some(hidden), visible_extents(&scene), "the check sees what the view shows");
     }
@@ -2171,11 +2198,38 @@ pub(crate) mod tests {
         doc.get_object(*pages.values().next().unwrap()).unwrap().as_dict().unwrap().clone()
     }
 
+    /// The length of every stroked path drawn only with straight segments,
+    /// in points: a dashed line gives one per dash.
+    pub(crate) fn stroke_lengths(bytes: &[u8]) -> Vec<f64> {
+        let mut lengths = Vec::new();
+        let mut path: Vec<Vec<[f64; 2]>> = Vec::new();
+        let mut straight = true;
+        for op in operations(bytes) {
+            let point = || [number(&op.operands[0]), number(&op.operands[1])];
+            match op.operator.as_str() {
+                "m" => path.push(vec![point()]),
+                "l" => path.last_mut().map_or((), |sub| sub.push(point())),
+                "c" | "v" | "y" | "h" | "re" => straight = false,
+                operator @ ("S" | "s" | "f" | "f*" | "F" | "B" | "B*" | "b" | "b*" | "n") => {
+                    if operator == "S" && straight {
+                        for sub in path.iter().filter(|sub| sub.len() >= 2) {
+                            lengths.push(sub.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum());
+                        }
+                    }
+                    path.clear();
+                    straight = true;
+                }
+                _ => {}
+            }
+        }
+        lengths
+    }
+
     /// Every operation of the page content.
     pub(crate) fn operations(bytes: &[u8]) -> Vec<lopdf::content::Operation> {
         let doc = lopdf::Document::load_mem(bytes).unwrap();
         let page = *doc.get_pages().values().next().unwrap();
-        lopdf::content::Content::decode(&doc.get_page_content(page).unwrap()).unwrap().operations
+        lopdf::content::Content::decode(&doc.get_page_content(page)).unwrap().operations
     }
 
     fn number(object: &lopdf::Object) -> f64 {
@@ -2285,9 +2339,9 @@ pub(crate) mod tests {
 
     #[test]
     fn drawing_unit_lengths_follow_a_non_default_publication_scale() {
-        use codec::tables::LineType;
+        use document::tables::LineType;
         // A feet drawing at 5 mm per point: 60.96 points per drawing unit.
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         doc.line_types.add(LineType::dashed()).unwrap();
         let mut wide = LwPolyline::from_points(vec![Vector2::new(10.0, 10.0), Vector2::new(40.0, 10.0)]);
         wide.constant_width = 2.0;
@@ -2296,7 +2350,7 @@ pub(crate) mod tests {
         dashed.common.linetype = "Dashed".into();
         doc.add_entity(EntityType::Line(dashed)).unwrap();
         let mut scene = crate::scene::Scene::new();
-        scene.document = doc;
+        scene.session.document = doc;
         scene.rebuild_derived_caches();
         let mapping = Mapping { cad_origin: [0.0, 50.0], anchor_mm: [0.0, 0.0], scale_mm_per_cad_unit: 304.8, quarter_turns: 0 };
         let placement = place_page([0.0, 0.0, 50.0, 50.0], &mapping, 5.0).unwrap();
@@ -2307,13 +2361,11 @@ pub(crate) mod tests {
         let ops = operations(&pdf.bytes);
         let widths: Vec<f64> = ops.iter().filter(|op| op.operator == "w").map(|op| number(&op.operands[0])).collect();
         assert!(widths.iter().any(|w| (w - 2.0 * unit).abs() < 0.01), "polyline width not scaled: {widths:?}");
-        let dashes: Vec<Vec<f64>> = ops
-            .iter()
-            .filter(|op| op.operator == "d")
-            .map(|op| op.operands[0].as_array().unwrap().iter().map(number).collect())
-            .filter(|dash: &Vec<f64>| !dash.is_empty())
-            .collect();
-        assert!(dashes.iter().any(|dash| dash == &vec![(0.5 * unit).round(), (0.25 * unit).round()]), "dashes not scaled: {dashes:?}");
+        // The dashes are drawn as strokes: 40 dashes of 0.5 drawing units on
+        // the 30-unit line.
+        let strokes = stroke_lengths(&pdf.bytes);
+        let dashes = strokes.iter().filter(|length| (*length - 0.5 * unit).abs() < 0.01).count();
+        assert!(dashes >= 39, "dashes not scaled: {strokes:?}");
     }
     /// A 3000 × 3000 mm window at 1 mm per point, one drawing unit per mm.
     fn square_transform() -> PageTransform {
@@ -2321,8 +2373,8 @@ pub(crate) mod tests {
         PageTransform { mapping, placement: place_page([0.0, 0.0, 3000.0, 3000.0], &mapping, 1.0).unwrap() }
     }
 
-    fn replaced(publication: &Publication, handle: codec::types::Handle) -> LwPolyline {
-        match publication.scene.document.get_entity(handle) {
+    fn replaced(publication: &Publication, handle: document::types::Handle) -> LwPolyline {
+        match publication.scene.session.document.get_entity(handle) {
             Some(EntityType::LwPolyline(polyline)) => polyline.clone(),
             other => panic!("not replaced by a polyline: {other:?}"),
         }
@@ -2350,8 +2402,8 @@ pub(crate) mod tests {
 
     #[test]
     fn replaced_polylines_keep_and_interpolate_their_widths() {
-        use codec::entities::{LwVertex, Polyline2D, Vertex2D};
-        let mut doc = CadDocument::new();
+        use document::entities::{LwVertex, Polyline2D, Vertex2D};
+        let mut doc = Document::new();
         // A bulged segment tapering from 10 to 30, then a straight one at 30.
         let vertex = |x: f64, y: f64, bulge: f64, start: f64, end: f64| {
             let mut v = LwVertex::new(Vector2::new(x, y));
@@ -2404,8 +2456,8 @@ pub(crate) mod tests {
 
     #[test]
     fn an_elevated_arc_in_a_tilted_insert_keeps_its_height_until_placed() {
-        use codec::entities::Insert;
-        let mut doc = CadDocument::new();
+        use document::entities::Insert;
+        let mut doc = Document::new();
         let mut arc = Arc::new();
         arc.center = Vector3::new(0.0, 0.0, 500.0);
         arc.radius = 100.0;
@@ -2437,8 +2489,8 @@ pub(crate) mod tests {
 
     #[test]
     fn nested_non_uniform_inserts_get_the_full_stretch() {
-        use codec::entities::Insert;
-        let mut doc = CadDocument::new();
+        use document::entities::Insert;
+        let mut doc = Document::new();
         let mut circle = Circle::new();
         circle.radius = 100.0;
         crate::app::secureplan::snap::tests::block(&mut doc, "INNER", vec![EntityType::Circle(circle)]);
@@ -2475,12 +2527,12 @@ pub(crate) mod tests {
 
     #[test]
     fn curves_beyond_the_kernel_cap_still_meet_the_tolerance_or_are_refused() {
-        use codec::entities::Ellipse;
+        use document::entities::Ellipse;
         let transform = square_transform();
         let tolerance = transform.placement.chord_tolerance_mm;
         // A 100 km circle whose top crosses the window needs far more than the
         // kernel's 16,384 segments.
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         let mut circle = Circle::new();
         circle.center = Vector3::new(1500.0, 1500.0 - 1.0e8, 0.0);
         circle.radius = 1.0e8;
@@ -2499,7 +2551,7 @@ pub(crate) mod tests {
         assert!(worst <= tolerance * (1.0 + 1e-6), "chord error {worst} mm > {tolerance} mm");
 
         // Past what any plan needs, curves are refused rather than drawn out of tolerance.
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         circle.radius = 1.0e13;
         circle.center = Vector3::new(1500.0, 1500.0 - 1.0e13, 0.0);
         doc.add_entity(EntityType::Circle(circle)).unwrap();
@@ -2511,13 +2563,13 @@ pub(crate) mod tests {
         ellipse.center = Vector3::new(1500.0, 1500.0 - 1.0e8, 0.0);
         ellipse.major_axis = Vector3::new(0.0, 1.0e8, 0.0);
         ellipse.minor_axis_ratio = 0.5;
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         let handle = doc.add_entity(EntityType::Ellipse(ellipse.clone())).unwrap();
         let publication = prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).unwrap();
         assert!(replaced(&publication, handle).vertices.len() > 16_385);
         ellipse.major_axis = Vector3::new(0.0, 1.0e13, 0.0);
         ellipse.center = Vector3::new(1500.0, 1500.0 - 1.0e13, 0.0);
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         doc.add_entity(EntityType::Ellipse(ellipse)).unwrap();
         let refused = prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).err().expect("refused");
         assert!(refused.contains("too large"), "{refused}");
@@ -2579,7 +2631,7 @@ pub(crate) mod tests {
     /// is cut in order, within the tolerance.
     #[test]
     fn hatch_boundaries_with_clockwise_bulges_are_published() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
         let transform = far_transform();
         let tolerance = transform.placement.chord_tolerance_mm;
         let (x, y) = (540_000.0, -175_000.0);
@@ -2593,8 +2645,8 @@ pub(crate) mod tests {
         let BoundaryEdge::Polyline(edge) = &flat.paths[0].edges[0] else { panic!("the boundary was not cut") };
         let points: Vec<[f64; 2]> = edge.vertices.iter().map(|v| [v.x, v.y]).collect();
         assert_sides_within(&points, &corners, true, tolerance);
-        let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Hatch(hatch)).unwrap();
+        let mut doc = Document::new();
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
         prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).expect("Apply publishes the hatch");
     }
 
@@ -2605,7 +2657,7 @@ pub(crate) mod tests {
     /// boundary is still cut within the tolerance.
     #[test]
     fn hatch_boundaries_with_near_straight_bulges_are_published() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
         let transform = far_transform();
         let tolerance = transform.placement.chord_tolerance_mm;
         let (x, y) = (520_000.0, -185_000.0);
@@ -2619,8 +2671,8 @@ pub(crate) mod tests {
         let BoundaryEdge::Polyline(edge) = &flat.paths[0].edges[0] else { panic!("the boundary was not cut") };
         let points: Vec<[f64; 2]> = edge.vertices.iter().map(|v| [v.x, v.y]).collect();
         assert_sides_within(&points, &corners, true, tolerance);
-        let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Hatch(hatch)).unwrap();
+        let mut doc = Document::new();
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
         prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).expect("Apply publishes the hatch");
     }
 
@@ -2631,7 +2683,7 @@ pub(crate) mod tests {
     /// far-away centre).
     #[test]
     fn polyline_segments_with_near_straight_bulges_are_published() {
-        use codec::entities::LwVertex;
+        use document::entities::LwVertex;
         let transform = far_transform();
         let tolerance = transform.placement.chord_tolerance_mm;
         let (x, y) = (530_000.0, -170_000.0);
@@ -2648,7 +2700,7 @@ pub(crate) mod tests {
         let (flat, _) = flatten(&EntityType::LwPolyline(polyline.clone()), tolerance).expect("the polyline is published").expect("replaced");
         let points: Vec<[f64; 2]> = flat.vertices.iter().map(|v| [v.location.x, v.location.y]).collect();
         assert_sides_within(&points, &corners, false, tolerance);
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
         prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).expect("Apply publishes the polyline");
     }
@@ -2657,7 +2709,7 @@ pub(crate) mod tests {
     /// a 100 km circular edge needs far more than 16,384 chords.
     #[test]
     fn hatch_arc_edges_beyond_the_kernel_cap_meet_the_tolerance() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
+        use document::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
         let transform = far_transform();
         let tolerance = transform.placement.chord_tolerance_mm;
         let (cx, cy, radius) = (530_000.0, -180_000.0 - 1.0e8, 1.0e8);
@@ -2687,7 +2739,7 @@ pub(crate) mod tests {
     /// (through its block reference), so the user can find it.
     #[test]
     fn a_refused_curve_is_named_with_its_drawing_position() {
-        use codec::entities::Insert;
+        use document::entities::Insert;
         let transform = far_transform();
         // A 1 rad arc of a radius of 1e13 mm needs millions of chords.
         let mut arc = Arc::new();
@@ -2695,7 +2747,7 @@ pub(crate) mod tests {
         arc.radius = 1.0e13;
         arc.start_angle = std::f64::consts::FRAC_PI_2;
         arc.end_angle = std::f64::consts::FRAC_PI_2 + 1.0;
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         crate::app::secureplan::snap::tests::block(&mut doc, "HUGE", vec![EntityType::Arc(arc)]);
         doc.add_entity(EntityType::Insert(Insert::new("HUGE", Vector3::new(525_000.0, -180_000.0, 0.0)))).unwrap();
         let refused = prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).err().expect("refused");
@@ -2734,7 +2786,7 @@ pub(crate) mod tests {
     /// its chord.
     #[test]
     fn a_bulge_at_the_old_threshold_is_flattened() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, Hatch, LwVertex, PolylineEdge};
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, LwVertex, PolylineEdge};
         let transform = far_transform();
         let (x, y) = (520_000.0, -185_000.0);
         let corners = [[x, y, 1e-12], [x + 20_000.0, y, 0.0], [x + 20_000.0, y + 10_000.0, 0.0], [x, y + 10_000.0, 0.0]];
@@ -2752,11 +2804,11 @@ pub(crate) mod tests {
                 vertex
             })
             .collect();
-        let mut doc = CadDocument::new();
-        let hatch = doc.add_entity(EntityType::Hatch(hatch)).unwrap();
+        let mut doc = Document::new();
+        let hatch = doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
         let polyline = doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
         let publication = prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).expect("Apply publishes both");
-        let Some(EntityType::Hatch(hatch)) = publication.scene.document.get_entity(hatch) else { panic!("the hatch is gone") };
+        let Some(EntityType::Hatch(hatch)) = publication.scene.session.document.get_entity(hatch) else { panic!("the hatch is gone") };
         let bulges: Vec<f64> = hatch.paths.iter().flat_map(|path| &path.edges).flat_map(|edge| match edge {
             BoundaryEdge::Polyline(edge) => edge.vertices.iter().map(|v| v.z).collect(),
             _ => vec![f64::NAN],
@@ -2771,7 +2823,7 @@ pub(crate) mod tests {
     /// infinite bulge was a half-turn arc and a NaN one gave NaN vertices.
     #[test]
     fn curves_with_non_finite_values_are_refused() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, Hatch, LwVertex, PolylineEdge};
+        use document::entities::{BoundaryEdge, BoundaryPath, Hatch, LwVertex, PolylineEdge};
         let tolerance = far_transform().placement.chord_tolerance_mm;
         let (x, y) = (520_000.0, -185_000.0);
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -2793,7 +2845,7 @@ pub(crate) mod tests {
             let mut hatch = Hatch::new();
             hatch.paths.push(path);
             assert_eq!(flatten_hatch(&hatch, tolerance).err().as_deref(), Some(NOT_FINITE), "a hatch with a bulge of {bad}");
-            let mut doc = CadDocument::new();
+            let mut doc = Document::new();
             doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
             let refused = prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), far_transform()).err().expect("refused");
             assert!(refused.starts_with("A polyline near (520000.00, -185000.00) has a coordinate"), "{refused}");
@@ -2812,7 +2864,7 @@ pub(crate) mod tests {
     /// neither.
     #[test]
     fn short_arcs_of_large_radius_are_placed_or_refused() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
+        use document::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
         let tolerance = far_transform().placement.chord_tolerance_mm;
         let hatch_arc = |center: (f64, f64), radius: f64, start: f64, end: f64, counter_clockwise: bool| {
             let mut path = BoundaryPath::new();
@@ -2859,7 +2911,7 @@ pub(crate) mod tests {
     /// stored angles, either way round; equal angles are still a full turn.
     #[test]
     fn tiny_hatch_arcs_are_not_full_circles() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
+        use document::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
         let tolerance = far_transform().placement.chord_tolerance_mm;
         let radius = 1e12;
         for counter_clockwise in [true, false] {
@@ -2888,7 +2940,7 @@ pub(crate) mod tests {
     /// sagging 293 units. It keeps its signed geometry (the same circle).
     #[test]
     fn negative_radii_are_cut_within_the_tolerance() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
+        use document::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch};
         let tolerance = far_transform().placement.chord_tolerance_mm;
         let center = (520_000.0, -185_000.0);
         let mut path = BoundaryPath::new();
@@ -2928,7 +2980,7 @@ pub(crate) mod tests {
     /// message.
     #[test]
     fn a_polyline_over_the_budget_is_located() {
-        use codec::entities::LwVertex;
+        use document::entities::LwVertex;
         let transform = far_transform();
         // Two semicircles of radius 1e11: each fits, together they do not.
         let (x, y) = (520_000.0, -185_000.0);
@@ -2941,7 +2993,7 @@ pub(crate) mod tests {
                 vertex
             })
             .collect();
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
         let refused = prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).err().expect("refused");
         assert!(refused.starts_with("A polyline near (520000.00, -185000.00) is too large"), "{refused}");
@@ -2952,7 +3004,7 @@ pub(crate) mod tests {
     /// elliptic arc starts at its start parameter, not at its major axis.
     #[test]
     fn refused_hatch_arcs_and_ellipses_are_located_on_the_curve() {
-        use codec::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Ellipse, Hatch};
+        use document::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Ellipse, Hatch};
         let transform = far_transform();
         // A clockwise quarter of radius 1e13 stored from π/2 to π is drawn
         // from π to 3π/2: it starts at the centre's left.
@@ -2966,8 +3018,8 @@ pub(crate) mod tests {
         }));
         let mut hatch = Hatch::new();
         hatch.paths.push(path);
-        let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Hatch(hatch)).unwrap();
+        let mut doc = Document::new();
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
         let refused = prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).err().expect("refused");
         assert!(refused.starts_with("A hatch boundary near (525000.00, -180000.00) is too large"), "{refused}");
         // An elliptic quarter from parameter π/2 starts on its minor axis.
@@ -2977,7 +3029,7 @@ pub(crate) mod tests {
         ellipse.minor_axis_ratio = 0.5;
         ellipse.start_parameter = std::f64::consts::FRAC_PI_2;
         ellipse.end_parameter = std::f64::consts::PI;
-        let mut doc = CadDocument::new();
+        let mut doc = Document::new();
         doc.add_entity(EntityType::Ellipse(ellipse)).unwrap();
         let refused = prepare_model(&crate::app::secureplan::snap::tests::scene_of(doc), transform).err().expect("refused");
         assert!(refused.starts_with("An ellipse near (525000.00, -180000.00) is too large"), "{refused}");
@@ -2986,7 +3038,7 @@ pub(crate) mod tests {
     #[test]
     fn a_build_reports_its_stages_and_stops_when_cancelled() {
         let scene = synthetic_dxf_scene();
-        let snapshot = Snapshot { document: scene.document.clone(), annotation_scale: 1.0, loaded: None, modified: true, pending_original: None, lost_entities: 0 };
+        let snapshot = Snapshot { document: scene.session.document.clone(), annotation_scale: 1.0, loaded: None, modified: true, pending_original: None, lost_entities: 0 };
         let window = [0.0, 0.0, 30000.0, 18000.0];
         let mapping = crate::app::secureplan::align::mapping_at(window, 1.0, 0, [0.0, 0.0]);
         let plan = ApplyPlan { view: PublishedView::Model { window_cad: window }, mapping, mm_per_pt: choose_mm_per_pt(window, &mapping).unwrap(), damaged_acknowledged: false };

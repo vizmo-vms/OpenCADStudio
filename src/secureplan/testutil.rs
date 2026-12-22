@@ -1,14 +1,14 @@
 //! Test utilities: synthetic drawings generated in code, never real plans.
 //! DWGs are written through the native writer.
 
-use codec::entities::{Arc, Circle, Line, LwPolyline, Viewport};
-use codec::types::{Handle, Vector2, Vector3};
-use codec::{CadDocument, DxfVersion, EntityType};
+use document::entities::{Arc, Circle, Line, LwPolyline, Viewport};
+use document::types::{Handle, Vector2, Vector3};
+use document::{Document, DxfVersion, EntityType};
 
 /// A synthetic 30 × 18 m millimetre floor plan: an outline, a room, a
 /// column (circle), a door swing (arc) and a known diagonal line.
-pub fn synthetic_document() -> CadDocument {
-    let mut doc = CadDocument::new();
+pub fn synthetic_document() -> Document {
+    let mut doc = Document::new();
     doc.header.insertion_units = 4; // millimetres
     let line = |x0: f64, y0: f64, x1: f64, y1: f64| EntityType::Line(Line::from_points(Vector3::new(x0, y0, 0.0), Vector3::new(x1, y1, 0.0)));
     for entity in [
@@ -74,9 +74,9 @@ pub fn plan_viewport(center: (f64, f64), twist_degrees: f64) -> Viewport {
 /// (841 × 594 mm) with a title-block line along its bottom and `viewports`.
 /// Leaves model space current.
 pub fn add_layout(scene: &mut crate::scene::Scene, viewports: Vec<Viewport>) -> Vec<Handle> {
-    scene.document.add_layout(LAYOUT).expect("add the layout");
-    for object in scene.document.objects.values_mut() {
-        if let codec::objects::ObjectType::Layout(layout) = object {
+    scene.session.document.add_layout(LAYOUT).expect("add the layout");
+    for object in scene.session.document.objects.values_mut() {
+        if let document::objects::ObjectType::Layout(layout) = object {
             if layout.name == LAYOUT {
                 layout.paper_width = 841.0;
                 layout.paper_height = 594.0;
@@ -87,7 +87,7 @@ pub fn add_layout(scene: &mut crate::scene::Scene, viewports: Vec<Viewport>) -> 
     scene.rebuild_derived_caches();
     scene.set_current_layout(LAYOUT.into());
     scene.add_entity(EntityType::Line(Line::from_points(Vector3::new(20.0, 20.0, 0.0), Vector3::new(821.0, 20.0, 0.0))));
-    let handles = viewports.into_iter().map(|viewport| scene.add_entity(EntityType::Viewport(viewport))).collect();
+    let handles = viewports.into_iter().map(|viewport| scene.add_entity(EntityType::Viewport(Box::new(viewport)))).collect();
     scene.set_current_layout("Model".into());
     scene.rebuild_derived_caches();
     handles
@@ -97,7 +97,7 @@ pub fn add_layout(scene: &mut crate::scene::Scene, viewports: Vec<Viewport>) -> 
 /// it at 1:100, as DXF (AutoCAD 2018) bytes.
 pub fn synthetic_layout_dxf() -> Vec<u8> {
     let mut scene = crate::scene::Scene::new();
-    scene.document = synthetic_document();
+    scene.session.document = synthetic_document();
     add_layout(&mut scene, vec![plan_viewport((420.0, 300.0), 0.0)]);
-    crate::io::save_to_bytes(&scene.document, "dxf", DxfVersion::AC1032).expect("write the synthetic layout DXF")
+    crate::io::save_to_bytes(&scene.session.document, "dxf", DxfVersion::AC1032).expect("write the synthetic layout DXF")
 }

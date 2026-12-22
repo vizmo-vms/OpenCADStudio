@@ -1,0 +1,844 @@
+//! The civil commands carried out: `CREATEALIGNMENT` turns a bulged polyline
+//! into an alignment of fixed lines and fixed arcs.
+
+use crate::app::OpenCADStudio;
+use crate::entities::civil as cv;
+use crate::modules::surface::command::SurfaceRequest;
+use document::entities::{LwPolyline, LwVertex};
+use document::types::Vector2;
+use document::{classes::civil as c3d, EntityType, Handle};
+
+/// An alignment's decoded elements and solved pieces.
+type Alignment = (Vec<c3d::AlignmentElement>, Vec<(c3d::AlignmentPiece, f64, Vec<Vector2>)>);
+
+fn app() -> (OpenCADStudio, usize) {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let i = app.active_tab;
+    (app, i)
+}
+
+/// An open polyline through `points`, the bulge of each segment on the
+/// vertex it leaves.
+fn polyline(app: &mut OpenCADStudio, points: &[([f64; 2], f64)], closed: bool) -> Handle {
+    let i = app.active_tab;
+    let mut pl = LwPolyline::new();
+    pl.vertices = points
+        .iter()
+        .map(|(p, bulge)| {
+            let mut vertex = LwVertex::new(Vector2::new(p[0], p[1]));
+            vertex.bulge = *bulge;
+            vertex
+        })
+        .collect();
+    pl.is_closed = closed;
+    app.tabs[i].scene.add_entity(EntityType::LwPolyline(pl))
+}
+
+fn create(app: &mut OpenCADStudio, handle: Handle, radius: f64) -> Result<String, String> {
+    let i = app.active_tab;
+    let mut values = std::collections::HashMap::new();
+    values.insert("radius", radius);
+    let req = SurfaceRequest { command: "CREATEALIGNMENT", objects: [vec![handle], Vec::new(), Vec::new()], values, ..Default::default() };
+    app.civil(i, &req)
+}
+
+/// The elements and solved pieces (with curvature) of the drawing's
+/// alignments, in the order they were created.
+fn alignments(app: &OpenCADStudio) -> Vec<Alignment> {
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    doc.entities()
+        .filter_map(|e| match e {
+            EntityType::Extended(x) => match &x.data {
+                document::entities::ExtendedEntityData::Arch(a) if a.dxf_name == "AECC_ALIGNMENT" => {
+                    Some((a.alignment_elements()?, a.alignment_pieces_with_curvature()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The total length of the solved pieces: lines as chords, curves as the
+/// arc through their first, middle and last point.
+fn pieces_length(pieces: &[(c3d::AlignmentPiece, f64, Vec<Vector2>)]) -> f64 {
+    pieces
+        .iter()
+        .map(|(kind, _, points)| match kind {
+            c3d::AlignmentPiece::Line => points.windows(2).map(|w| w[0].distance(&w[1])).sum::<f64>(),
+            _ => {
+                assert!(points.len() >= 3);
+                arc_length(points[0], points[points.len() / 2], points[points.len() - 1])
+            }
+        })
+        .sum()
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-7
+}
+
+fn near2(a: Vector2, b: Vector2) -> bool {
+    near(a.x, b.x) && near(a.y, b.y)
+}
+
+/// The elements of `elements` in station order: the links carry the path,
+/// the records come in id order.
+fn chain(elements: &[c3d::AlignmentElement]) -> Vec<&c3d::AlignmentElementKind> {
+    let mut order = Vec::new();
+    let mut at = elements.iter().find(|e| e.previous == 0).expect("a first element").id;
+    loop {
+        let e = elements.iter().find(|e| e.id == at).expect("a linked element");
+        order.push(&e.kind);
+        match e.next {
+            0 => return order,
+            next => at = next,
+        }
+    }
+}
+
+/// The length of the arc through three points in order.
+fn arc_length(a: Vector2, m: Vector2, b: Vector2) -> f64 {
+    // The circumcentre of the three points.
+    let d = 2.0 * (a.x * (m.y - b.y) + m.x * (b.y - a.y) + b.x * (a.y - m.y));
+    let sq = |p: Vector2| p.x * p.x + p.y * p.y;
+    let center = Vector2::new(
+        (sq(a) * (m.y - b.y) + sq(m) * (b.y - a.y) + sq(b) * (a.y - m.y)) / d,
+        (sq(a) * (b.x - m.x) + sq(m) * (a.x - b.x) + sq(b) * (m.x - a.x)) / d,
+    );
+    let angle = |p: Vector2| (p.y - center.y).atan2(p.x - center.x);
+    // The sweep walked through the points, each step the short way round.
+    let mut sweep = 0.0;
+    for w in [a, m, b].windows(2) {
+        let mut step = angle(w[1]) - angle(w[0]);
+        if step > std::f64::consts::PI {
+            step -= std::f64::consts::TAU;
+        } else if step < -std::f64::consts::PI {
+            step += std::f64::consts::TAU;
+        }
+        sweep += step;
+    }
+    a.distance(&center) * sweep.abs()
+}
+
+/// A line, an arc bulging to (150, 50), and a line: the alignment keeps
+/// every vertex, the arc runs through its bulge's middle point, and the
+/// stationing closes over the pieces.
+#[test]
+fn a_bulged_polyline_becomes_lines_and_a_fixed_arc() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 1.0), ([100.0, 100.0], 0.0), ([200.0, 100.0], 0.0)], false);
+    create(&mut app, handle, 0.0).expect("the alignment is created");
+    let runs = alignments(&app);
+    let [(elements, pieces)] = runs.as_slice() else { panic!("one alignment") };
+
+    // The design elements in station order (the records come in id order,
+    // the links carry the path): a line to the arc, the fixed arc through
+    // the bulge's three points, a line on.
+    let order = chain(elements);
+    assert!(matches!(
+        order.as_slice(),
+        [c3d::AlignmentElementKind::FixedLine { .. }, c3d::AlignmentElementKind::FixedArc { .. }, c3d::AlignmentElementKind::FixedLine { .. }]
+    ));
+    for e in elements {
+        let c3d::AlignmentElementKind::FixedArc { start, mid, end } = &e.kind else { continue };
+        assert!(near2(*start, Vector2::new(100.0, 0.0)));
+        assert!(near2(*mid, Vector2::new(150.0, 50.0)));
+        assert!(near2(*end, Vector2::new(100.0, 100.0)));
+    }
+
+    // The solved path is continuous and stations over the geometry:
+    // 100 of line, a 50 radius half turn, 100 of line.
+    assert!(pieces.windows(2).all(|w| near2(w[0].2[w[0].2.len() - 1], w[1].2[0])));
+    assert!(near(pieces_length(pieces), 100.0 + 50.0 * std::f64::consts::PI + 100.0));
+    // One curve, solved with the arc's curvature.
+    assert_eq!(pieces.iter().filter(|(kind, _, _)| *kind != c3d::AlignmentPiece::Line).count(), 1);
+    assert!(pieces.iter().any(|(kind, k, _)| *kind != c3d::AlignmentPiece::Line && near(k.abs(), 1.0 / 50.0)));
+}
+
+/// A negative bulge arcs the other way: the fixed arc's middle point
+/// crosses the chord to the right of the walk.
+#[test]
+fn a_negative_bulge_arcs_the_other_way() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], -1.0), ([100.0, 100.0], 0.0)], false);
+    create(&mut app, handle, 0.0).expect("the alignment is created");
+    let runs = alignments(&app);
+    let [(elements, _)] = runs.as_slice() else { panic!("one alignment") };
+    let arc = elements.iter().find_map(|e| match &e.kind {
+        c3d::AlignmentElementKind::FixedArc { start, mid, end } => Some((*start, *mid, *end)),
+        _ => None,
+    });
+    let (start, mid, end) = arc.expect("a fixed arc");
+    assert!(near2(start, Vector2::new(100.0, 0.0)));
+    assert!(near2(mid, Vector2::new(50.0, 50.0)));
+    assert!(near2(end, Vector2::new(100.0, 100.0)));
+}
+
+/// A closed polyline's last vertex carries the closing segment's bulge,
+/// and the alignment arcs there.
+#[test]
+fn a_closed_polyline_keeps_its_closing_arc() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 0.0), ([100.0, 100.0], 0.0), ([0.0, 100.0], -0.5)], true);
+    create(&mut app, handle, 0.0).expect("the alignment is created");
+    let runs = alignments(&app);
+    let [(elements, pieces)] = runs.as_slice() else { panic!("one alignment") };
+    let arc = elements.iter().find_map(|e| match &e.kind {
+        c3d::AlignmentElementKind::FixedArc { start, mid, end } => Some((*start, *mid, *end)),
+        _ => None,
+    });
+    let (start, mid, end) = arc.expect("a closing fixed arc");
+    assert!(near2(start, Vector2::new(0.0, 100.0)));
+    assert!(near2(end, Vector2::new(0.0, 0.0)));
+    // The middle point leaves the chord to the walk's right: the centre
+    // stands 37.5 to its left, the arc 62.5 from the centre.
+    assert!(near2(mid, Vector2::new(25.0, 50.0)));
+    // The arc's sweep from its bulge: 4 · atan(½).
+    assert!(near(pieces_length(pieces), 300.0 + 100.0 * 1.25 / 2.0 * 4.0 * 0.5_f64.atan()));
+}
+
+/// A polyline that starts on an arc still refuses: the first segment has
+/// no spanning slot ahead of it.
+#[test]
+fn a_polyline_starting_on_an_arc_is_refused() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 1.0), ([100.0, 0.0], 0.0), ([100.0, 100.0], 0.0)], false);
+    let error = create(&mut app, handle, 0.0).expect_err("the polyline is refused");
+    assert!(error.contains("cannot start with an arc"));
+    assert!(alignments(&app).is_empty());
+}
+
+/// A straight polyline is unchanged: fixed lines only, or the radius
+/// choice's free arc at the corner.
+#[test]
+fn a_straight_polyline_stays_all_lines() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 0.0), ([100.0, 100.0], 0.0)], false);
+    create(&mut app, handle, 0.0).expect("the alignment is created");
+    let runs = alignments(&app);
+    let [(elements, _)] = runs.as_slice() else { panic!("one alignment") };
+    let kinds: Vec<&c3d::AlignmentElementKind> = elements.iter().map(|e| &e.kind).collect();
+    assert!(matches!(
+        kinds.as_slice(),
+        [c3d::AlignmentElementKind::FixedLine { .. }, c3d::AlignmentElementKind::FixedLine { .. }]
+    ));
+
+    // The radius choice still rounds a straight corner with a free arc.
+    let handle = polyline(&mut app, &[([300.0, 0.0], 0.0), ([400.0, 0.0], 0.0), ([400.0, 100.0], 0.0)], false);
+    create(&mut app, handle, 25.0).expect("the alignment is created");
+    let runs = alignments(&app);
+    let [_, run] = runs.as_slice() else { panic!("two alignments") };
+    let (elements, _) = run;
+    assert_eq!(elements.len(), 3);
+    assert!(elements.iter().any(|e| matches!(&e.kind, c3d::AlignmentElementKind::FreeArc { radius } if near(*radius, 25.0))));
+}
+
+/// The radius choice stands down beside a bulged segment: corners the arc
+/// touches keep the polyline's geometry, the far corner still rounds.
+#[test]
+fn the_radius_choice_stands_down_beside_an_arc() {
+    let (mut app, _) = app();
+    let handle = polyline(
+        &mut app,
+        &[([0.0, 0.0], 0.0), ([100.0, 0.0], 1.0), ([100.0, 100.0], 0.0), ([200.0, 100.0], 0.0), ([200.0, 200.0], 0.0)],
+        false,
+    );
+    create(&mut app, handle, 25.0).expect("the alignment is created");
+    let runs = alignments(&app);
+    let [(elements, _)] = runs.as_slice() else { panic!("one alignment") };
+    let lines = elements.iter().filter(|e| matches!(&e.kind, c3d::AlignmentElementKind::FixedLine { .. })).count();
+    let arcs = elements.iter().filter(|e| matches!(&e.kind, c3d::AlignmentElementKind::FixedArc { .. })).count();
+    let fillets = elements.iter().filter(|e| matches!(&e.kind, c3d::AlignmentElementKind::FreeArc { .. })).count();
+    // Three lines (the bulged segment gets none), the fixed arc, and one
+    // free arc at the corner away from it.
+    assert_eq!(lines, 3);
+    assert_eq!(arcs, 1);
+    assert_eq!(fillets, 1);
+}
+
+/// A civil command carried out with the selections, points, values and texts given.
+fn run(
+    app: &mut OpenCADStudio,
+    command: &'static str,
+    objects: [Vec<Handle>; 3],
+    points: &[[f64; 3]],
+    values: &[(&'static str, f64)],
+    texts: &[(&'static str, &str)],
+) -> Result<String, String> {
+    run_at(app.active_tab, app, command, objects, points, values, texts)
+}
+
+fn run_at(
+    i: usize,
+    app: &mut OpenCADStudio,
+    command: &'static str,
+    objects: [Vec<Handle>; 3],
+    points: &[[f64; 3]],
+    values: &[(&'static str, f64)],
+    texts: &[(&'static str, &str)],
+) -> Result<String, String> {
+    let req = SurfaceRequest {
+        command,
+        objects,
+        picks: Default::default(),
+        points: points.iter().map(|p| glam::DVec3::new(p[0], p[1], p[2])).collect(),
+        values: values.iter().copied().collect(),
+        texts: texts.iter().map(|(k, v)| (*k, v.to_string())).collect(),
+    };
+    app.civil(i, &req)
+}
+
+/// The handles of the drawing's civil entities of class `dxf`, in creation order.
+fn civil_of(app: &OpenCADStudio, dxf: &str) -> Vec<Handle> {
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    doc.entities()
+        .filter_map(|e| match e {
+            EntityType::Extended(x) => match &x.data {
+                document::entities::ExtendedEntityData::Arch(a) if a.dxf_name == dxf => Some(x.common.handle),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The arch entity data of `handle`.
+fn arch_data<'a>(app: &'a OpenCADStudio, handle: Handle) -> &'a document::classes::arch::ArchEntityData {
+    match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            document::entities::ExtendedEntityData::Arch(a) => a,
+            _ => panic!("not arch"),
+        },
+        _ => panic!("missing"),
+    }
+}
+
+/// A site is created by name with its description, and the next one is
+/// named anew: site names are unique.
+#[test]
+fn a_site_is_created_and_the_next_one_named_anew() {
+    let (mut app, _) = app();
+    run(&mut app, "CREATESITE", Default::default(), &[], &[], &[("description", "The first site")]).expect("the site is created");
+    run(&mut app, "CREATESITE", Default::default(), &[], &[], &[]).expect("the second site is created");
+    let sites = civil_of(&app, "AECC_PARCEL");
+    let names: Vec<String> = sites.iter().map(|h| arch_data(&app, *h).decode().strings[2].clone()).collect();
+    assert!(names.iter().any(|n| n == "Site 1"));
+    assert!(names.iter().any(|n| n.starts_with("Site ")));
+    assert!(names.iter().all(|n| n != "Site 1" || names.iter().filter(|o| *o == n).count() == 1));
+    let described = sites.iter().map(|h| arch_data(&app, *h).decode().strings[3].clone()).collect::<Vec<_>>();
+    assert!(described.iter().any(|d| d == "The first site"));
+}
+
+/// A drawing without a survey figure has no survey database to join: the
+/// command names that instead of writing a record that cannot load.
+#[test]
+fn a_survey_figure_needs_the_drawing_s_own_survey_database() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 0.0), ([100.0, 100.0], 0.0), ([0.0, 100.0], 0.0)], true);
+    let error = run(&mut app, "CREATESURVEYFIGURE", [vec![handle], Vec::new(), Vec::new()], &[], &[], &[]).expect_err("the figure is refused");
+    assert!(error.contains("survey database"), "{error}");
+}
+
+/// A polyline with arcs is not a survey figure yet.
+#[test]
+fn a_survey_figure_of_arcs_is_refused() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 0.5), ([100.0, 100.0], 0.0), ([0.0, 100.0], 0.0)], true);
+    let error = run(&mut app, "CREATESURVEYFIGURE", [vec![handle], Vec::new(), Vec::new()], &[], &[], &[]).expect_err("the figure is refused");
+    assert!(error.contains("arcs"), "{error}");
+}
+
+/// A mass haul line joins the sample line group over the typed curve,
+/// against the drawing's mass haul line style; without a style it is
+/// named.
+#[test]
+fn a_mass_haul_line_is_written_against_its_style() {
+    let (mut app, i) = app();
+    // The stub style the codec's own writer tests place: a record of the
+    // style's class the drawing carries (a real one opens with a drawing
+    // that has mass haul styles).
+    let doc = &mut app.tabs[i].scene.session.document;
+    let style = doc.allocate_handle();
+    doc.objects.insert(
+        style,
+        document::objects::ObjectType::Arch(document::classes::arch::ArchObject::new("AECC_MASS_HAUL_LINE_STYLE", style, Handle::NULL)),
+    );
+    let (group, _) = {
+        let doc = &mut app.tabs[i].scene.session.document;
+        let al = c3d::add_alignment(doc, "AL-MH", &[Vector2::new(0.0, 0.0), Vector2::new(400.0, 0.0)], None).unwrap();
+        let g = c3d::add_sample_line_group(doc, al, "SLG-MH", None).unwrap();
+        (g, al)
+    };
+    let line = run_at(
+        i,
+        &mut app,
+        "CREATEMASSHAULLINE",
+        [vec![group], Vec::new(), Vec::new()],
+        &[[0.0, 0.0, 0.0], [100.0, 500.0, 0.0], [200.0, 250.0, 0.0]],
+        &[("free_haul", 50.0)],
+        &[],
+    )
+    .expect("the mass haul line is created");
+    assert!(line.contains("Mass Haul Line 1"), "{line}");
+    let lines = civil_of(&app, "AECC_MASSHAULLINE");
+    assert_eq!(lines.len(), 1);
+    // Three curve points behind the record's count word.
+    let data = arch_data(&app, lines[0]);
+    assert_eq!(data.decode().strings.first().map(String::as_str), Some("AeccImpMassHaulLine"));
+}
+
+/// Without a mass haul line style the command names it.
+#[test]
+fn a_mass_haul_line_needs_its_style() {
+    let (mut app, i) = app();
+    let (group, _) = {
+        let doc = &mut app.tabs[i].scene.session.document;
+        let al = c3d::add_alignment(doc, "AL-MH2", &[Vector2::new(0.0, 0.0), Vector2::new(400.0, 0.0)], None).unwrap();
+        let g = c3d::add_sample_line_group(doc, al, "SLG-MH2", None).unwrap();
+        (g, al)
+    };
+    let error = run_at(i, &mut app, "CREATEMASSHAULLINE", [vec![group], Vec::new(), Vec::new()], &[[0.0, 0.0, 0.0], [100.0, 5.0, 0.0]], &[], &[])
+        .expect_err("the line is refused");
+    assert!(error.contains("mass haul line style"), "{error}");
+}
+
+/// An alignment's major station group labels the stations between its
+/// begin and end marks.
+#[test]
+fn an_alignment_label_group_labels_the_stations() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 0.0)], false);
+    create(&mut app, handle, 0.0).expect("the alignment is created");
+    let alignment = civil_of(&app, "AECC_ALIGNMENT")[0];
+    run(&mut app, "ADDALIGNMENTLABELGROUP", [vec![alignment], Vec::new(), Vec::new()], &[], &[("increment", 25.0)], &[]).expect("the label group is added");
+    let groups = civil_of(&app, "AECC_ALIGNMENT_STATION_LABEL_GROUP");
+    assert_eq!(groups.len(), 1);
+    let stations = arch_data(&app, groups[0]).label_stations();
+    assert_eq!(stations, vec![25.0, 50.0, 75.0]);
+}
+
+/// The profile's label group names the profile, its style and the view it
+/// labels in.
+#[test]
+fn a_profile_label_group_joins_its_profile_and_view() {
+    let (mut app, i) = app();
+    let (profile, view) = {
+        let doc = &mut app.tabs[i].scene.session.document;
+        let al = c3d::add_alignment(doc, "AL-PV", &[Vector2::new(0.0, 0.0), Vector2::new(400.0, 0.0)], None).unwrap();
+        let profile = c3d::add_profile(doc, al, "PF-PV", &[Vector2::new(0.0, 100.0), Vector2::new(200.0, 104.0), Vector2::new(400.0, 100.0)], &[0.0], None).unwrap();
+        let view = c3d::add_profile_view(doc, al, "PV-PV", Vector2::new(0.0, 0.0), None).unwrap();
+        (profile, view)
+    };
+    run_at(i, &mut app, "ADDPROFILELABELGROUP", [vec![profile], vec![view], Vec::new()], &[], &[], &[("kind", "Stations")]).expect("the label group is added");
+    let groups = civil_of(&app, "AECC_VALIGNMENT_STATION_LABEL_GROUP");
+    assert_eq!(groups.len(), 1);
+    let refs = arch_data(&app, groups[0]).typed_handles();
+    assert_eq!(refs[2], (profile.value(), 4));
+    assert_eq!(refs[3].1, 5);
+    assert_eq!(refs[4], (view.value(), 4));
+}
+
+/// A section view gains its data band: the corpus's edges around the
+/// view's offsets.
+#[test]
+fn a_section_view_gains_a_data_band() {
+    let (mut app, i) = app();
+    let view = {
+        let doc = &mut app.tabs[i].scene.session.document;
+        let al = c3d::add_alignment(doc, "AL-SB", &[Vector2::new(0.0, 0.0), Vector2::new(400.0, 0.0)], None).unwrap();
+        let g = c3d::add_sample_line_group(doc, al, "SLG-SB", None).unwrap();
+        let line = c3d::add_sample_line(doc, g, "SL-SB", 20.0, 10.0, 10.0, None).unwrap();
+        c3d::add_section_view(doc, line, "SV-SB", Vector2::new(0.0, 0.0), None).unwrap()
+    };
+    run_at(i, &mut app, "ADDSECTIONBAND", [vec![view], Vec::new(), Vec::new()], &[], &[], &[]).expect("the band is added");
+    assert_eq!(civil_of(&app, "AECC_SECTIONDATABAND_LABELGROUP").len(), 1);
+}
+
+/// A lot line gains its label at the typed segment and fraction.
+#[test]
+fn a_lot_line_gains_its_label() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 0.0), ([100.0, 100.0], 0.0), ([0.0, 100.0], 0.0)], true);
+    run(&mut app, "CREATEPARCEL", [vec![handle], Vec::new(), Vec::new()], &[], &[], &[]).expect("the parcel is created");
+    let lines = civil_of(&app, "AECC_PARCEL_SEGMENT");
+    assert!(!lines.is_empty(), "the lot line exists");
+    let made = run(
+        &mut app,
+        "ADDPARCELSEGMENTLABEL",
+        [vec![lines[0]], Vec::new(), Vec::new()],
+        &[[50.0, 0.0, 0.0]],
+        &[("segment", 0.0), ("fraction", 0.5)],
+        &[],
+    )
+    .expect("the label is added");
+    assert!(made.contains("added"), "{made}");
+    assert_eq!(civil_of(&app, "AECC_PARCEL_SEGMENT_LABEL").len(), 1);
+}
+
+/// A segment label rides the drawing's own general segment label's form;
+/// a drawing without one is named.
+#[test]
+fn a_segment_label_needs_the_drawing_s_own_form() {
+    let (mut app, _) = app();
+    let handle = polyline(&mut app, &[([0.0, 0.0], 0.0), ([100.0, 0.0], 0.0)], false);
+    run(&mut app, "CREATEFEATURELINE", [vec![handle], Vec::new(), Vec::new()], &[], &[], &[]).expect("the feature line is created");
+    let line = civil_of(&app, "AECC_FEATURE_LINE")[0];
+    let error = run(&mut app, "ADDSEGMENTLABEL", [vec![line], Vec::new(), Vec::new()], &[], &[("station", 10.0)], &[]).expect_err("the label is refused");
+    assert!(error.contains("general segment label"), "{error}");
+}
+
+/// A network part's name row renames the part in its record.
+#[test]
+fn a_network_part_s_name_is_set_in_its_record() {
+    let (mut app, _) = app();
+    run(&mut app, "CREATEPIPENETWORK", Default::default(), &[[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]], &[], &[]).expect("the network is created");
+    let structures = civil_of(&app, "AECC_STRUCTURE");
+    assert_eq!(structures.len(), 2);
+    let i = app.active_tab;
+    let name = {
+        let doc = &mut app.tabs[i].scene.session.document;
+        c3d::set_network_part_name(doc, structures[0], "Inlet 1").expect("the part is renamed");
+        let doc = &app.tabs[i].scene.session.document;
+        doc.get_entity(structures[0])
+            .and_then(|e| match e {
+                EntityType::Extended(x) => match &x.data {
+                    document::entities::ExtendedEntityData::Arch(a) => a.network_part_name(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the name reads back")
+    };
+    assert_eq!(name, "Inlet 1");
+}
+
+/// A TIN surface over the square 0..100 m (local to E 500,000 / N 6,000,000)
+/// of `n` by `n` cells at `z(x, y)` (local).
+fn grid_surface(app: &mut OpenCADStudio, name: &str, n: usize, z: impl Fn(f64, f64) -> f64) -> Handle {
+    let (e, north) = (500_000.0, 6_000_000.0);
+    let at = |i: usize, j: usize| {
+        let (x, y) = (100.0 * i as f64 / n as f64, 100.0 * j as f64 / n as f64);
+        document::types::Vector3::new(e + x, north + y, z(x, y))
+    };
+    let vertices: Vec<_> = (0..=n).flat_map(|i| (0..=n).map(move |j| (i, j))).map(|(i, j)| at(i, j)).collect();
+    let id = |i: usize, j: usize| i * (n + 1) + j;
+    let triangles: Vec<[usize; 3]> = (0..n)
+        .flat_map(|i| (0..n).map(move |j| (i, j)))
+        .flat_map(|(i, j)| [[id(i, j), id(i + 1, j), id(i + 1, j + 1)], [id(i, j), id(i + 1, j + 1), id(i, j + 1)]])
+        .collect();
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
+    c3d::add_tin_surface_from_triangles(doc, name, &vertices, &triangles, &vec![false; triangles.len()], None).expect("the surface is written")
+}
+
+/// The surface intersections in the drawing: each reference and the 3D
+/// polylines of its block.
+fn intersections(app: &OpenCADStudio) -> Vec<(Handle, Vec<document::entities::Polyline3D>)> {
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    doc.entities()
+        .filter(|e| crate::scene::surface_intersect::link_of(e).is_some())
+        .map(|e| {
+            let EntityType::Insert(insert) = e else { unreachable!() };
+            let record = doc.block_records.iter().find(|r| r.name == insert.block_name).expect("its block");
+            let strings = record
+                .entity_handles
+                .iter()
+                .filter_map(|h| match doc.get_entity(*h) {
+                    Some(EntityType::Polyline3D(p)) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect();
+            (insert.common.handle, strings)
+        })
+        .collect()
+}
+
+/// Two surfaces crossing along x = 50 m: A rises 1 % east, B is flat 0.5 m
+/// above A's west edge.
+fn crossing_surfaces(app: &mut OpenCADStudio) -> (Handle, Handle) {
+    let a = grid_surface(app, "A", 10, |x, _| 100.0 + 0.01 * x);
+    let b = grid_surface(app, "B", 7, |_, _| 100.5);
+    (a, b)
+}
+
+#[test]
+fn surfaceintersect_draws_the_crossing_as_one_live_object() {
+    let (mut app, _) = app();
+    let (a, b) = crossing_surfaces(&mut app);
+    let message = run(&mut app, "SURFACEINTERSECT", [vec![a], vec![b], Vec::new()], &[], &[], &[]).expect("the intersection is created");
+    assert!(message.contains("1 string(s), 0 closed"), "{message}");
+    let made = intersections(&app);
+    assert_eq!(made.len(), 1);
+    let (insert, strings) = &made[0];
+    assert_eq!(strings.len(), 1);
+    for v in &strings[0].vertices {
+        assert!((v.position.x - 500_050.0).abs() < 1e-6 && (v.position.z - 100.5).abs() < 1e-9, "{:?}", v.position);
+    }
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    let link = crate::scene::surface_intersect::link_of(doc.get_entity(*insert).unwrap()).unwrap();
+    assert_eq!((link.a, link.b), (a, b));
+    // The same surface twice, or no second surface, is refused.
+    assert!(run(&mut app, "SURFACEINTERSECT", [vec![a], vec![a], Vec::new()], &[], &[], &[]).is_err());
+    assert!(run(&mut app, "SURFACEINTERSECT", [vec![a], Vec::new(), Vec::new()], &[], &[], &[]).is_err());
+    assert_eq!(intersections(&app).len(), 1);
+}
+
+#[test]
+fn surfaceintersect_is_one_undo_step() {
+    let (mut app, _) = app();
+    let (a, b) = crossing_surfaces(&mut app);
+    run(&mut app, "SURFACEINTERSECT", [vec![a], vec![b], Vec::new()], &[], &[], &[]).unwrap();
+    assert_eq!(intersections(&app).len(), 1);
+    let _ = app.update(crate::app::Message::History(crate::ui::messages::HistoryMsg::Undo));
+    assert!(intersections(&app).is_empty(), "one UNDO takes the intersection back");
+    assert_eq!(civil_of(&app, "AECC_TIN_SURFACE").len(), 2, "the surfaces stay");
+}
+
+#[test]
+fn refused_surfaceintersect_leaves_no_undo_step() {
+    let (mut app, i) = app();
+    let (a, _) = crossing_surfaces(&mut app);
+    app.finish_pending_history(i);
+    let depth = app.tabs[i].history.undo_stack.len();
+    assert!(run(&mut app, "SURFACEINTERSECT", [vec![a], vec![a], Vec::new()], &[], &[], &[]).is_err(), "the same surface twice");
+    assert!(app.tabs[i].history.pending.is_none(), "a refused command opens no undo step");
+    assert!(run(&mut app, "SURFACEINTERSECT", [vec![a], Vec::new(), Vec::new()], &[], &[], &[]).is_err(), "no second surface");
+    assert!(app.tabs[i].history.pending.is_none(), "a refused command opens no undo step");
+    assert_eq!(app.tabs[i].history.undo_stack.len(), depth, "a refused command adds no undo step");
+    assert!(intersections(&app).is_empty());
+}
+
+#[test]
+fn surfaceintersect_follows_an_edited_surface() {
+    let (mut app, i) = app();
+    let (a, b) = crossing_surfaces(&mut app);
+    run(&mut app, "SURFACEINTERSECT", [vec![a], vec![b], Vec::new()], &[], &[], &[]).unwrap();
+    // B is raised to 100.8: the crossing moves to x = 80 m.
+    let raised = grid_surface(&mut app, "B raised", 7, |_, _| 100.8);
+    let doc = &mut app.tabs[i].scene.session.document;
+    let mut edited = doc.get_entity(raised).unwrap().clone();
+    doc.remove_entity(raised);
+    edited.common_mut().handle = b;
+    *doc.get_entity_mut(b).unwrap() = edited;
+    app.tabs[i].scene.bump_entities(&[(b, crate::scene::ChangeKind::Modified)]);
+    let made = intersections(&app);
+    assert_eq!(made[0].1.len(), 1);
+    for v in &made[0].1[0].vertices {
+        assert!((v.position.x - 500_080.0).abs() < 1e-6 && (v.position.z - 100.8).abs() < 1e-9, "{:?}", v.position);
+    }
+}
+
+#[test]
+fn surfaceintersect_explodes_to_plain_3d_polylines() {
+    let (mut app, i) = app();
+    // A cone through a plane: one closed ring.
+    let a = grid_surface(&mut app, "Cone", 20, |x, y| 110.0 - 0.5 * (x - 50.0).hypot(y - 50.0));
+    let b = grid_surface(&mut app, "Plane", 3, |_, _| 105.0);
+    let message = run(&mut app, "SURFACEINTERSECT", [vec![a], vec![b], Vec::new()], &[], &[], &[]).unwrap();
+    assert!(message.contains("1 string(s), 1 closed"), "{message}");
+    let (insert, _) = intersections(&app)[0].clone();
+    let doc = &app.tabs[i].scene.session.document;
+    let pieces = crate::scene::explode::explode_entity(doc.get_entity(insert).unwrap(), doc);
+    assert_eq!(pieces.len(), 1);
+    let EntityType::Polyline3D(ring) = &pieces[0] else { panic!("not a 3D polyline: {:?}", pieces[0]) };
+    assert!(ring.flags.closed);
+    assert!(ring.vertices.iter().all(|v| (v.position.z - 105.0).abs() < 1e-9));
+    assert!(crate::scene::surface_intersect::link_of(&pieces[0]).is_none(), "the pieces are plain");
+}
+
+/// Two 3D strings, the way a design's kerb or edge lines come in.
+fn strings(app: &mut OpenCADStudio) -> [Handle; 2] {
+    use document::types::Vector3;
+    let i = app.active_tab;
+    let mut add = |x: f64, z: f64| {
+        let line = document::entities::Polyline3D::from_points(vec![Vector3::new(x, 0.0, z), Vector3::new(x, 20.0, z + 0.2), Vector3::new(x, 40.0, z + 0.4)]);
+        app.tabs[i].scene.add_entity(EntityType::Polyline3D(line))
+    };
+    [add(0.0, 100.0), add(8.0, 100.16)]
+}
+
+#[test]
+fn createsurface_from_breaklines_alone_takes_their_vertices() {
+    let (mut app, i) = app();
+    let lines = strings(&mut app);
+    let message = run(&mut app, "-CREATESURFACE", [Vec::new(), lines.to_vec(), Vec::new()], &[], &[], &[]).expect("strings alone make a surface");
+    assert!(message.contains("0 point(s) and 2 breakline(s)"), "{message}");
+    let surfaces = civil_of(&app, "AECC_TIN_SURFACE");
+    assert_eq!(surfaces.len(), 1);
+    let doc = &app.tabs[i].scene.session.document;
+    let data = match doc.get_entity(surfaces[0]) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            document::entities::ExtendedEntityData::Arch(a) => a.clone(),
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    let surface = data.tin_surface().or_else(|| data.tin_snapshot()).expect("the surface decodes");
+    let (low, high, _, _, drawn) = crate::app::civil_query::surface_stats(&surface).expect("the surface has triangles");
+    assert_eq!(drawn, 4, "the six string vertices make four triangles");
+    assert!((low - 100.0).abs() < 1e-9 && (high - 100.56).abs() < 1e-9, "{low} {high}");
+}
+
+#[test]
+fn createsurface_with_no_points_and_no_breaklines_is_refused() {
+    let (mut app, i) = app();
+    app.finish_pending_history(i);
+    let error = run(&mut app, "-CREATESURFACE", [Vec::new(), Vec::new(), Vec::new()], &[], &[], &[]).expect_err("nothing to build from");
+    assert!(error.contains("three or more points"), "{error}");
+    assert!(civil_of(&app, "AECC_TIN_SURFACE").is_empty());
+    assert!(app.tabs[i].history.pending.is_none(), "a refused command opens no undo step");
+}
+
+/// A fitting goes into the network of the pressure part picked, at the
+/// point given; a plan label without a saved label of its class to take
+/// the form from is refused by name, with nothing written (#2752).
+#[test]
+fn a_fitting_joins_the_picked_part_network_and_a_label_needs_a_saved_form() {
+    let (mut app, _) = app();
+    run(&mut app, "CREATEPRESSURENETWORK", Default::default(), &[[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]], &[], &[]).expect("the network is created");
+    let pipe = civil_of(&app, "AECC_PRESSUREPIPE")[0];
+    let valve = c3d::pressure_part_descriptions().into_iter().find(|d| d.contains("valve")).expect("a valve size");
+    run(&mut app, "ADDPRESSUREPART", [vec![pipe], Vec::new(), Vec::new()], &[[50.0, 0.0, 0.0]], &[("rotation", 90.0)], &[("part", valve)]).expect("the valve is added");
+    let added = civil_of(&app, "AECC_APPURTENANCE");
+    assert_eq!(added.len(), 1);
+    assert_eq!(arch_data(&app, added[0]).typed_handles()[0].0, arch_data(&app, pipe).typed_handles()[0].0);
+
+    run(&mut app, "CREATEPIPENETWORK", Default::default(), &[[0.0, 10.0, 0.0], [100.0, 10.0, 0.0]], &[], &[]).expect("the network is created");
+    let pipes = civil_of(&app, "AECC_PIPE");
+    let error = run(&mut app, "ADDNETWORKPARTPLANLABEL", [pipes, Vec::new(), Vec::new()], &[], &[], &[]).expect_err("no saved form");
+    assert!(error.contains("AECC_PIPE_LABEL"), "{error}");
+    assert!(civil_of(&app, "AECC_PIPE_LABEL").is_empty());
+}
+
+/// Two surfaces on the same 10 m slope, the first selected.
+fn styled_surfaces(app: &mut OpenCADStudio) -> (Handle, Handle) {
+    let a = grid_surface(app, "Ground", 4, |x, _| x / 10.0);
+    let b = grid_surface(app, "Design", 4, |x, _| x / 10.0 + 1.0);
+    let i = app.active_tab;
+    app.tabs[i].scene.session.selection_set.selected = [a].into_iter().collect();
+    app.refresh_properties();
+    (a, b)
+}
+
+fn intervals_of(app: &OpenCADStudio, surface: Handle) -> (f64, f64) {
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    crate::entities::civil::surface_style_intervals(doc, c3d::surface_style(doc, surface).unwrap()).unwrap()
+}
+
+fn contours_of(app: &OpenCADStudio, surface: Handle) -> usize {
+    let doc = &app.tabs[app.active_tab].scene.session.document;
+    let EntityType::Extended(x) = doc.get_entity(surface).unwrap() else { panic!() };
+    let document::entities::ExtendedEntityData::Arch(data) = &x.data else { panic!() };
+    crate::entities::civil::surface_contours(data, doc).len()
+}
+
+fn type_interval(app: &mut OpenCADStudio, field: &'static str, text: &str) {
+    let i = app.active_tab;
+    app.tabs[i].properties.edit_buf.insert(crate::ui::properties::FieldKey::Geom(field), text.into());
+    let _ = app.on_prop_geom_commit(field);
+}
+
+fn undo(app: &mut OpenCADStudio) {
+    let _ = app.update(crate::app::Message::History(crate::ui::messages::HistoryMsg::Undo));
+}
+
+#[test]
+fn a_surface_s_properties_show_its_style() {
+    let (mut app, i) = app();
+    let (a, _) = styled_surfaces(&mut app);
+    let doc = &app.tabs[i].scene.session.document;
+    let rows: Vec<_> = crate::entities::civil::properties(doc.get_entity(a).unwrap(), doc).into_iter().flat_map(|s| s.props).collect();
+    for field in [cv::SURFACE_STYLE, cv::SURFACE_STYLE_TRIANGLES, cv::SURFACE_STYLE_BORDER, cv::SURFACE_STYLE_CONTOURS, cv::SURFACE_MINOR_INTERVAL, cv::SURFACE_MAJOR_INTERVAL] {
+        assert_eq!(rows.iter().filter(|r| r.field == field).count(), 1, "{field}");
+    }
+    let styles = cv::surface_style_choices(doc);
+    assert_eq!(styles.iter().map(|s| s.1).collect::<Vec<_>>(), [c3d::surface_style(doc, a).unwrap()], "the collection of the styles is not listed");
+}
+
+#[test]
+fn contour_intervals_typed_in_properties_change_the_style() {
+    let (mut app, i) = app();
+    let (a, b) = styled_surfaces(&mut app);
+    let _ = app.on_prop_geom_choice_changed(cv::SURFACE_STYLE_CONTOURS, "Yes".into());
+    let before = (intervals_of(&app, a), contours_of(&app, a));
+    type_interval(&mut app, cv::SURFACE_MINOR_INTERVAL, "0.5");
+    assert_eq!(intervals_of(&app, a).0, 0.5);
+    assert!(contours_of(&app, a) > before.1, "closer contours are drawn");
+    assert_eq!(intervals_of(&app, b), intervals_of(&app, a), "the style is shared");
+    undo(&mut app);
+    assert_eq!((intervals_of(&app, a), contours_of(&app, a)), before, "one UNDO takes it back");
+
+    // A minor interval the major one is no multiple of takes a new major.
+    type_interval(&mut app, cv::SURFACE_MINOR_INTERVAL, "0.3");
+    assert_eq!(intervals_of(&app, a), (0.3, 1.5));
+    type_interval(&mut app, cv::SURFACE_MAJOR_INTERVAL, "3");
+    assert_eq!(intervals_of(&app, a), (0.3, 3.0));
+
+    // Refused, with no undo step: not a multiple, no number, far too close.
+    app.finish_pending_history(i);
+    let depth = app.tabs[i].history.undo_stack.len();
+    for (field, text) in [(cv::SURFACE_MAJOR_INTERVAL, "1"), (cv::SURFACE_MINOR_INTERVAL, "-1"), (cv::SURFACE_MINOR_INTERVAL, "0"), (cv::SURFACE_MINOR_INTERVAL, "0.0001")] {
+        type_interval(&mut app, field, text);
+        assert_eq!(intervals_of(&app, a), (0.3, 3.0), "{text}");
+    }
+    app.finish_pending_history(i);
+    assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
+}
+
+#[test]
+fn a_surface_takes_its_own_copy_of_a_style_and_goes_back() {
+    let (mut app, i) = app();
+    let (a, b) = styled_surfaces(&mut app);
+    let style = |app: &OpenCADStudio, h: Handle| c3d::surface_style(&app.tabs[i].scene.session.document, h).unwrap();
+    let shared = style(&app, a);
+    let _ = app.on_prop_geom_choice_changed(cv::SURFACE_STYLE, cv::new_surface_style_entry());
+    let own = style(&app, a);
+    assert_ne!(own, shared);
+    assert_eq!(style(&app, b), shared);
+    let old = intervals_of(&app, b);
+    type_interval(&mut app, cv::SURFACE_MINOR_INTERVAL, "0.25");
+    assert_eq!((intervals_of(&app, a).0, intervals_of(&app, b)), (0.25, old), "only this surface changes");
+
+    let name = cv::surface_style_choices(&app.tabs[i].scene.session.document).into_iter().find(|s| s.1 == shared).unwrap().0;
+    let _ = app.on_prop_geom_choice_changed(cv::SURFACE_STYLE, name);
+    assert_eq!(style(&app, a), shared);
+    undo(&mut app);
+    assert_eq!(style(&app, a), own);
+}
+
+#[test]
+fn triangles_border_and_contours_are_shown_and_hidden() {
+    let (mut app, i) = app();
+    let (a, _) = styled_surfaces(&mut app);
+    for field in [cv::SURFACE_STYLE_TRIANGLES, cv::SURFACE_STYLE_BORDER, cv::SURFACE_STYLE_CONTOURS] {
+        for on in ["No", "Yes", "No"] {
+            let _ = app.on_prop_geom_choice_changed(field, on.into());
+            let doc = &app.tabs[i].scene.session.document;
+            let row = cv::properties(doc.get_entity(a).unwrap(), doc).into_iter().flat_map(|s| s.props).find(|r| r.field == field).unwrap();
+            assert!(matches!(row.value, crate::scene::model::object::PropValue::Choice { ref selected, .. } if selected == on), "{field} {on}");
+        }
+    }
+    assert_eq!(contours_of(&app, a), 0);
+}
+
+/// A plugin copies a surface style under a new name (API v80, #4133).
+#[test]
+fn a_plugin_duplicates_a_civil_style_under_a_new_name() {
+    use ocs_plugin_api::host::TableOperation;
+    let (mut app, i) = app();
+    let (a, _) = styled_surfaces(&mut app);
+    let style = c3d::surface_style(&app.tabs[i].scene.session.document, a).unwrap();
+    let names = |app: &OpenCADStudio| cv::surface_style_choices(&app.tabs[i].scene.session.document);
+    let before = names(&app).len();
+    let mut host = crate::app::plugin_host::HostSession::new(&mut app, i);
+    let copy = host
+        .table_operation(TableOperation::CivilStyleDuplicate { style, name: "Contours 1m".into() })
+        .expect("the style is copied");
+    let refused = host.table_operation(TableOperation::CivilStyleDuplicate { style, name: "Contours 1m".into() });
+    assert!(refused.is_err(), "a name the collection has is refused");
+    let styles = names(&app);
+    assert_eq!(styles.len(), before + 1);
+    assert!(styles.iter().any(|s| s.0 == "Contours 1m" && s.1 == copy));
+    assert_eq!(c3d::surface_style(&app.tabs[i].scene.session.document, a), Some(style), "the surface keeps its style");
+}

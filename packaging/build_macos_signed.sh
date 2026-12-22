@@ -43,7 +43,7 @@ rm -rf "$DIST" && mkdir -p "$DIST"
 ICONSET="$DIST/OpenCADStudio.iconset"
 mkdir -p "$ICONSET"
 for SIZE in 16 32 64 128 256 512 1024; do
-    rsvg-convert -w $SIZE -h $SIZE assets/logo.svg -o "$ICONSET/icon_${SIZE}x${SIZE}.png"
+    sips -z "$SIZE" "$SIZE" assets/app-icon.png --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
 done
 for BASE in 16 32 128 256 512; do
     cp "$ICONSET/icon_$((BASE * 2))x$((BASE * 2)).png" "$ICONSET/icon_${BASE}x${BASE}@2x.png"
@@ -91,6 +91,10 @@ cp "$DIST/AppIcon.icns" "$DIST/DWG.icns" "$DIST/DXF.icns" "$APP/Contents/Resourc
 cp -R "$EXT" "$APP/Contents/PlugIns/"
 bash plugins/opencad-python/tools/stage-bundled.sh \
     "$APP/Contents/Resources/plugins/opencad.python" --target "$TARGET"
+if [ -d plugins/opencad-lisp-and-ide ]; then
+    bash plugins/opencad-lisp-and-ide/tools/stage-bundled.sh \
+        "$APP/Contents/Resources/plugins/opencad.lisp_and_ide" --target "$TARGET"
+fi
 sed "s/__VERSION__/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 
 echo "==> codesign"
@@ -101,6 +105,12 @@ if [ "$DEVELOPER_ID" = "-" ]; then
         "$APP/Contents/MacOS/OpenCADStudio-App"
     codesign --force --sign - --timestamp=none \
         "$APP/Contents/Resources/plugins/opencad.python/libopencad_python.dylib"
+    if [ -d "$APP/Contents/Resources/plugins/opencad.lisp_and_ide" ]; then
+        codesign --force --sign - --timestamp=none \
+            "$APP/Contents/Resources/plugins/opencad.lisp_and_ide/opencad.lisp_and_ide.dylib"
+        codesign --force --sign - --timestamp=none \
+            "$APP/Contents/Resources/plugins/opencad.lisp_and_ide/opencad_lisp_ide"
+    fi
     codesign --force --sign - --timestamp=none \
         --entitlements crates/dwg-thumbnailer/macos/entitlements.plist \
         "$APP/Contents/PlugIns/DWGThumbnail.appex"
@@ -114,6 +124,14 @@ else
     codesign --force --timestamp --options runtime \
         -s "$DEVELOPER_ID" \
         "$APP/Contents/Resources/plugins/opencad.python/libopencad_python.dylib"
+    if [ -d "$APP/Contents/Resources/plugins/opencad.lisp_and_ide" ]; then
+        codesign --force --timestamp --options runtime \
+            -s "$DEVELOPER_ID" \
+            "$APP/Contents/Resources/plugins/opencad.lisp_and_ide/opencad.lisp_and_ide.dylib"
+        codesign --force --timestamp --options runtime \
+            -s "$DEVELOPER_ID" \
+            "$APP/Contents/Resources/plugins/opencad.lisp_and_ide/opencad_lisp_ide"
+    fi
     codesign --force --timestamp --options runtime \
         --entitlements crates/dwg-thumbnailer/macos/entitlements.plist \
         -s "$DEVELOPER_ID" "$APP/Contents/PlugIns/DWGThumbnail.appex"
@@ -121,8 +139,8 @@ else
         -s "$DEVELOPER_ID" "$APP"
 fi
 codesign --verify --deep --strict --verbose=2 "$APP"
-codesign -d --entitlements - "$APP/Contents/PlugIns/DWGThumbnail.appex" \
-    | python3 -c 'import plistlib, sys; assert plistlib.load(sys.stdin.buffer).get("com.apple.security.app-sandbox") is True'
+codesign -d --entitlements - --xml "$APP/Contents/PlugIns/DWGThumbnail.appex" \
+    | python3 -c 'import io, plistlib, sys; assert plistlib.load(io.BytesIO(sys.stdin.buffer.read())).get("com.apple.security.app-sandbox") is True'
 
 echo "==> dmg"
 DMG="$DIST/OpenCADStudio-v$VERSION-macos-arm64.dmg"

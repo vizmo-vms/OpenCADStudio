@@ -36,6 +36,11 @@ pub const REFUSED_COMMANDS: &[&str] = &[
     "IMAGEATTACH", "ATTACH", "PDFATTACH", "DWFATTACH", "DGNATTACH", "EXTERNALREFERENCES", "EATTEXT", "ATTEXT",
     "DATALINKUPDATE", "POINTCLOUDATTACH", "PDFIMPORT", "PDFIMPORTFILE", "XREFSHOW", "XREFATTACHFILE",
     "XREFOVERLAYFILE",
+    // Open CAD Studio 2026.52: the block open in the Block Editor to a file,
+    // and DXFOUT's internal steps, which take their path in the command.
+    "BSAVEFILE", "DXFOUTOBJECTS", "DXFOUTWRITE",
+    // WBLOCK's internal steps, which also take their path in the command.
+    "WBLOCKWRITE", "WBLOCKFILE",
 ];
 
 /// The mode the web grants (BRG-08). Only `Edit` may Apply.
@@ -139,7 +144,7 @@ impl std::fmt::Debug for Drawing {
 
 impl Drawing {
     /// Describe `bytes` read as `document`.
-    pub fn describe(bytes: Arc<Vec<u8>>, name: &str, format: Format, document: &codec::CadDocument) -> Self {
+    pub fn describe(bytes: Arc<Vec<u8>>, name: &str, format: Format, document: &document::Document) -> Self {
         let format_version = match format {
             Format::Dwg => String::from_utf8_lossy(&bytes[..6.min(bytes.len())]).into_owned(),
             Format::Dxf => document.version.as_str().to_string(),
@@ -147,8 +152,8 @@ impl Drawing {
         Self { bytes, name: file_name(name).into(), format, format_version }
     }
 
-    pub fn version(&self) -> codec::DxfVersion {
-        codec::DxfVersion::parse(&self.format_version).unwrap_or(codec::DxfVersion::AC1032)
+    pub fn version(&self) -> document::DxfVersion {
+        document::DxfVersion::parse(&self.format_version).unwrap_or(document::DxfVersion::AC1032)
     }
 
     /// The file name stem, for naming the outputs derived from it.
@@ -481,10 +486,10 @@ fn referenced_transfers(kind: &str, body: &Value) -> Vec<u32> {
 
 /// The `activeView` of a tab: model space or the named paper layout.
 fn active_view(scene: &crate::scene::Scene) -> Value {
-    if scene.current_layout == "Model" {
+    if scene.session.current_layout == "Model" {
         json!({ "kind": "model" })
     } else {
-        let name: String = scene.current_layout.chars().take(255).collect();
+        let name: String = scene.session.current_layout.chars().take(255).collect();
         if name.is_empty() {
             json!({ "kind": "model" })
         } else {
@@ -584,25 +589,31 @@ impl OpenCADStudio {
             return true;
         }
         // No plugin manager (DSK-02, DSK-08), from any button or command.
-        if matches!(message, Message::PluginManagerOpen) {
+        if matches!(message, Message::Plugin(crate::ui::messages::PluginMsg::ManagerOpen)) {
             self.command_line.push_error("The plugin manager is not available in SecurePlan CAD.");
             return true;
         }
         let active = matches!(
             message,
-            Message::SaveFile
-                | Message::SaveAs
-                | Message::PlotDialogOpen
-                | Message::PrintToPrinter
-                | Message::PlotExportPath(Some(_))
-                | Message::PlotWindowExportPath(Some(_))
-                | Message::WblockSaveResult(_, Some(_))
-                | Message::DataExtractionSaveResult(_, Some(_))
-                | Message::StlExportPath(Some(_))
-                | Message::StepExportPath(Some(_))
+            Message::Save(crate::ui::messages::SaveMsg::File)
+                | Message::Save(crate::ui::messages::SaveMsg::As)
+                | Message::Plot(crate::ui::window::plot::PlotMsg::DialogOpen)
+                | Message::Print(crate::ui::window::print_all::PrintMsg::ToPrinter)
+                | Message::Plot(crate::ui::window::plot::PlotMsg::ExportPath(Some(_)))
+                | Message::Plot(crate::ui::window::plot::PlotMsg::WindowExportPath(Some(_)))
+                | Message::Wblock(crate::ui::window::wblock::WblockMsg::SaveResult(_, Some(_)))
+                | Message::DataExtraction(crate::ui::window::annotation_data::DataExtractionMsg::SaveResult(_, Some(_)))
+                | Message::ModelExchange(crate::ui::messages::ModelExchangeMsg::StlExportPath(Some(_)))
+                | Message::ModelExchange(crate::ui::messages::ModelExchangeMsg::StepExportPath(Some(_)))
         );
-        let every_tab = matches!(message, Message::PrintAllOpen | Message::PrintAllPdfPath(Some(_)));
-        let refused = (active && self.secureplan_is_bound(self.active_tab))
+        // BSAVEFILE's picked file, for the drawing whose Block Editor it is.
+        let editor_tab = match message {
+            Message::Wblock(crate::ui::window::wblock::WblockMsg::EditedBlockFile(id, _, Some(_))) => self.tab_by_id(*id),
+            _ => None,
+        };
+        let active = active || editor_tab.is_some_and(|i| self.secureplan_is_bound(i));
+        let every_tab = matches!(message, Message::Print(crate::ui::window::print_all::PrintMsg::AllOpen) | Message::Print(crate::ui::window::print_all::PrintMsg::AllPdfPath(Some(_))));
+        let refused = (active && (editor_tab.is_some() || self.secureplan_is_bound(self.active_tab)))
             || (every_tab && !self.secureplan.sessions.bound.is_empty());
         if refused {
             self.command_line.push_error("This is not available for a SecurePlan drawing. Use Apply to send it to SecurePlan.");
@@ -831,7 +842,7 @@ impl OpenCADStudio {
             }
             None => {
                 self.tab_counter += 1;
-                let tab = crate::app::document::DocumentTab::new_drawing(self.tab_counter);
+                let tab = crate::app::tab_document::DocumentTab::new_drawing(self.tab_counter);
                 let id = tab.id;
                 self.tabs.push(tab);
                 let index = self.tabs.len() - 1;
@@ -940,7 +951,7 @@ impl OpenCADStudio {
             }
             // No CAD drawing (a new survey, or the CAD link was removed).
             None => {
-                self.secureplan_install(index, codec::CadDocument::new(), None);
+                self.secureplan_install(index, document::Document::new(), None);
                 if let Some(bound) = self.secureplan.sessions.by_tab_mut(tab_id) {
                     bound.adopt(meta);
                     bound.pending_original = None;
@@ -1000,34 +1011,31 @@ impl OpenCADStudio {
 
     /// Put `document` into tab `index` as a freshly opened drawing, loaded
     /// from `loaded` (verbatim bytes) or new when `None`.
-    pub(crate) fn secureplan_install(&mut self, index: usize, document: codec::CadDocument, loaded: Option<Drawing>) {
+    pub(crate) fn secureplan_install(&mut self, index: usize, document: document::Document, loaded: Option<Drawing>) {
         {
             let tab = &mut self.tabs[index];
             tab.scene.clear();
-            tab.scene.document = document;
+            tab.scene.session.document = document;
             tab.scene.load_named_parameters_from_document();
             tab.scene.load_parametric_constraints_from_document();
-            tab.scene.material_base_dir = None;
-            crate::app::style_ops::ensure_standard_styles(&mut tab.scene.document);
-            crate::io::linetypes::populate_document(&mut tab.scene.document);
+            tab.scene.models.material_base_dir = None;
+            crate::app::style_ops::ensure_standard_styles(&mut tab.scene.session.document);
+            crate::io::linetypes::populate_document(&mut tab.scene.session.document);
             tab.adopt_active_ucs_from_header();
             tab.current_path = None;
             tab.is_start = false;
-            tab.active_layer = tab.scene.document.header.current_layer_name.clone();
-            // The model-space annotation scale from CANNOSCALEVALUE and the
-            // drawing's units, as opening a drawing does.
-            let cannoscale = tab.scene.document.header.annotation_scale_value;
-            let unit_factor = tab.scene.annotation_scale_unit_factor();
-            tab.scene.annotation_scale =
-                if cannoscale > 1e-9 { ((1.0 / cannoscale) / unit_factor) as f32 } else { (1.0 / unit_factor) as f32 };
+            tab.active_layer = tab.scene.session.document.header.current_layer_name.clone();
+            // The model-space annotation scale from CANNOSCALE, as opening a
+            // drawing does.
+            tab.scene.sync_annotation_scale_from_header();
             tab.scene.rebuild_derived_caches();
-            tab.scene.current_layout = "Model".to_string();
+            tab.scene.session.current_layout = "Model".to_string();
             tab.scene.load_current_layout_state();
             tab.scene.reset_transient_visibility();
             tab.scene.restore_saved_camera();
             // The camera placed on open is not an edit of the drawing.
-            tab.last_synced_camera_gen = tab.scene.camera_generation;
-            tab.history = crate::app::document::HistoryState::default();
+            tab.last_synced_camera_gen = tab.scene.epochs.camera_generation;
+            tab.history = crate::app::tab_document::HistoryState::default();
             tab.dirty = false;
             tab.recovery_save_as_required = false;
             tab.active_cmd = None;
@@ -1216,7 +1224,7 @@ impl std::fmt::Debug for PendingCheck {
 /// The copy of the drawing a check reads: Align's, taken when asked, or
 /// Apply's snapshot (copied again on the worker).
 enum CheckDrawing {
-    Copy(Box<codec::CadDocument>),
+    Copy(Box<document::Document>),
     Snapshot(Arc<super::publish::Snapshot>),
 }
 
@@ -1285,11 +1293,11 @@ impl OpenCADStudio {
         let tab = &self.tabs[index];
         let bound = self.secureplan.sessions.by_tab(tab.id)?;
         // As a file stores it: no dynamic dimension's screen-size overrides.
-        let mut document = tab.scene.document.clone();
+        let mut document = tab.scene.session.document.clone();
         tab.scene.strip_dynamic_dimension_overrides(&mut document);
         let snapshot = super::publish::Snapshot {
             document,
-            annotation_scale: tab.scene.annotation_scale,
+            annotation_scale: tab.scene.display_settings.annotation_scale,
             loaded: bound.loaded.clone(),
             modified: self.secureplan_modified(index),
             pending_original: bound.pending_original.clone(),
@@ -1303,7 +1311,7 @@ impl OpenCADStudio {
             realigned: bound.realigned,
             plan_version: bound.plan_version,
             origin: ApplyOrigin { session: bound.session, base_identity: bound.base_identity.clone(), generation: bound.generation },
-            layout: tab.scene.current_layout.clone(),
+            layout: tab.scene.session.current_layout.clone(),
         })
     }
 
@@ -1317,7 +1325,7 @@ impl OpenCADStudio {
         let tab = &self.tabs[index];
         let view = super::publish::ViewState::of(&tab.scene);
         let (drawing, layouts) = match &then {
-            CheckThen::Align(_) => (CheckDrawing::Copy(Box::new(tab.scene.document.clone())), false),
+            CheckThen::Align(_) => (CheckDrawing::Copy(Box::new(tab.scene.session.document.clone())), false),
             CheckThen::Apply(start) => (CheckDrawing::Snapshot(Arc::clone(&start.snapshot)), true),
         };
         let tab_id = tab.id;
@@ -1863,6 +1871,12 @@ impl OpenCADStudio {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Whether `path` was ever resolved (read or tried) in this process.
+    fn image_cached(path: &str) -> bool {
+        let cache = ocs_model::media::image_source::image_cache();
+        cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path.trim().to_string()).is_some()
+    }
+
     use super::*;
     use crate::app::secureplan::bridge::tests::{connect_web, next_event, test_bridge, Web, ORIGIN};
     use crate::app::secureplan::bridge::{self, Bridge, BridgeEvent};
@@ -1917,7 +1931,7 @@ pub(crate) mod tests {
             let opened = next_event(&events);
             let BridgeEvent::Opened { session, .. } = &opened else { panic!("expected Opened") };
             let session = *session;
-            let _ = app.update(Message::SecurePlan(Msg::Bridge(opened)));
+            let _ = app.update(Message::from(Msg::Bridge(opened)));
             Self { app, events, web, session, next_transfer: 1, bridge, survey_empty: true, old_webs: Vec::new(), hold_close: None, held_close: None, dir }
         }
 
@@ -1934,7 +1948,7 @@ pub(crate) mod tests {
                     self.held_close = Some(event);
                     continue;
                 }
-                let _ = self.app.update(Message::SecurePlan(Msg::Bridge(event)));
+                let _ = self.app.update(Message::from(Msg::Bridge(event)));
                 return;
             }
         }
@@ -1959,11 +1973,11 @@ pub(crate) mod tests {
                     BridgeEvent::Opened { session, needs_confirmation, .. } => Some((*session, *needs_confirmation)),
                     _ => None,
                 };
-                let _ = self.app.update(Message::SecurePlan(Msg::Bridge(event)));
+                let _ = self.app.update(Message::from(Msg::Bridge(event)));
                 if let Some((session, needs_confirmation)) = opened {
                     self.session = session;
                     if needs_confirmation {
-                        let _ = self.app.update(Message::SecurePlan(Msg::Action(Action::Repair(session, true))));
+                        let _ = self.app.update(Message::from(Msg::Action(Action::Repair(session, true))));
                     }
                     return;
                 }
@@ -1974,7 +1988,7 @@ pub(crate) mod tests {
         pub(crate) fn deliver_held_close(&mut self) {
             self.hold_close = None;
             if let Some(event) = self.held_close.take() {
-                let _ = self.app.update(Message::SecurePlan(Msg::Bridge(event)));
+                let _ = self.app.update(Message::from(Msg::Bridge(event)));
             }
         }
 
@@ -1985,7 +1999,7 @@ pub(crate) mod tests {
 
         /// Send bytes from the web as a transfer; returns its id.
         pub(crate) fn transfer(&mut self, name: &str, media_type: &str, bytes: &[u8]) -> u32 {
-            use sha2_011::{Digest, Sha256};
+            use sha2::{Digest, Sha256};
             let id = self.next_transfer;
             self.next_transfer += 1;
             let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
@@ -2133,11 +2147,11 @@ pub(crate) mod tests {
                     BridgeEvent::Opened { session, needs_confirmation, .. } => Some((*session, *needs_confirmation)),
                     _ => None,
                 };
-                let _ = self.app.update(Message::SecurePlan(Msg::Bridge(event)));
+                let _ = self.app.update(Message::from(Msg::Bridge(event)));
                 if let Some((session, needs_confirmation)) = opened {
                     self.session = session;
                     if needs_confirmation {
-                        let _ = self.app.update(Message::SecurePlan(Msg::Action(Action::Repair(session, true))));
+                        let _ = self.app.update(Message::from(Msg::Action(Action::Repair(session, true))));
                     }
                     if let Some(old) = superseded {
                         self.pump_until_closed(old);
@@ -2152,7 +2166,7 @@ pub(crate) mod tests {
             loop {
                 let event = next_event(&self.events);
                 let done = matches!(&event, BridgeEvent::Closed { session: s, .. } if *s == session);
-                let _ = self.app.update(Message::SecurePlan(Msg::Bridge(event)));
+                let _ = self.app.update(Message::from(Msg::Bridge(event)));
                 if done {
                     return;
                 }
@@ -2167,7 +2181,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn entity_count(&self) -> usize {
-            self.app.tabs[self.app.active_tab].scene.document.entities().count()
+            self.app.tabs[self.app.active_tab].scene.session.document.entities().count()
         }
 
         /// The title of the notice showing, or of the Apply progress dialog
@@ -2191,16 +2205,16 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn key(&mut self, key: DialogKey) {
-            let _ = self.app.update(Message::SecurePlan(Msg::DialogKey(key)));
+            let _ = self.app.update(Message::from(Msg::DialogKey(key)));
         }
 
         /// Add a line to the drawing as an edit would.
         pub(crate) fn edit(&mut self, from: (f64, f64), to: (f64, f64)) {
-            use codec::entities::Line;
-            use codec::types::Vector3;
+            use document::entities::Line;
+            use document::types::Vector3;
             let index = self.app.active_tab;
             let tab = &mut self.app.tabs[index];
-            tab.scene.document.add_entity(codec::EntityType::Line(Line::from_points(Vector3::new(from.0, from.1, 0.0), Vector3::new(to.0, to.1, 0.0)))).unwrap();
+            tab.scene.session.document.add_entity(document::EntityType::Line(Line::from_points(Vector3::new(from.0, from.1, 0.0), Vector3::new(to.0, to.1, 0.0)))).unwrap();
             tab.scene.rebuild_derived_caches();
             tab.dirty = true;
             tab.edit_revision += 1;
@@ -2227,8 +2241,8 @@ pub(crate) mod tests {
         assert_eq!(h.bound().session, Some(h.session));
         let tab = &h.app.tabs[h.app.active_tab];
         assert!(tab.current_path.is_none(), "a bound document has no file");
-        assert!(h.app.recent_files.is_empty(), "no recent-file entry");
-        assert!(tab.scene.document.entities().count() >= 8);
+        assert!(h.app.recent.recent_files.is_empty(), "no recent-file entry");
+        assert!(tab.scene.session.document.entities().count() >= 8);
         assert_eq!(tab.tab_display_name(), "Synthetic survey");
         let title = h.app.secureplan_window_title();
         assert!(title.contains("Synthetic survey") && title.contains("SecurePlan"), "{title}");
@@ -2238,7 +2252,7 @@ pub(crate) mod tests {
         use crate::app::secureplan::guards::{external_resource_allowed, ExternalResource};
         assert!(!external_resource_allowed(ExternalResource::Xref) && !external_resource_allowed(ExternalResource::Image));
         let index = h.app.active_tab;
-        let _ = h.app.update(Message::TabClose(h.app.tabs[index].id));
+        let _ = h.app.update(Message::Tab(crate::ui::messages::TabMsg::Close(h.app.tabs[index].id)));
         assert!(external_resource_allowed(ExternalResource::Xref));
         let (close, _) = h.receive("close");
         assert_eq!(close["reason"], "documentClosed");
@@ -2266,22 +2280,48 @@ pub(crate) mod tests {
         let index = h.app.active_tab;
         h.edit((1.0, 1.0), (2.0, 2.0));
         for message in [
-            Message::SaveFile,
-            Message::SaveAs,
-            Message::PlotDialogOpen,
-            Message::PrintAllOpen,
-            Message::PrintToPrinter,
-            Message::WblockApply,
+            Message::Save(crate::ui::messages::SaveMsg::File),
+            Message::Save(crate::ui::messages::SaveMsg::As),
+            Message::Plot(crate::ui::window::plot::PlotMsg::DialogOpen),
+            Message::Print(crate::ui::window::print_all::PrintMsg::AllOpen),
+            Message::Print(crate::ui::window::print_all::PrintMsg::ToPrinter),
+            Message::Wblock(crate::ui::window::wblock::WblockMsg::Apply),
             Message::Graph(crate::ui::node_graph::GraphMsg::Save),
+            Message::Wblock(crate::ui::window::wblock::WblockMsg::EditedBlockFile(
+                h.app.tabs[index].id,
+                "B".into(),
+                Some(h.dir().join("block.dwg")),
+            )),
         ] {
             let label = format!("{message:?}");
             h.app.command_line.last_error = None;
             let _ = h.app.update(message);
             assert!(last_error(&h.app).contains("Use Apply"), "{label} was not refused");
         }
+        // BSAVEFILE's file is refused for the Block Editor's drawing even
+        // when another tab is active.
+        let other = (0..h.app.tabs.len()).find(|&j| j != index).expect("a second tab");
+        h.app.active_tab = other;
+        h.app.command_line.last_error = None;
+        let _ = h.app.update(Message::Wblock(crate::ui::window::wblock::WblockMsg::EditedBlockFile(
+            h.app.tabs[index].id,
+            "B".into(),
+            Some(h.dir().join("block.dwg")),
+        )));
+        assert!(last_error(&h.app).contains("Use Apply"), "BSAVEFILE from another tab was not refused");
+        assert!(!h.dir().join("block.dwg").exists());
+        h.app.active_tab = index;
+        // LAYERSTATE EXPORT writes no .las file for it.
+        let las = h.dir().join("state.las");
+        h.app.command_line.last_error = None;
+        let _ = h.app.run_command_line(&format!("-LAYERSTATE EXPORT S {}", las.display()));
+        assert!(!las.exists());
+        assert!(last_error(&h.app).contains("Use Apply"), "LAYERSTATE EXPORT: {}", last_error(&h.app));
         for command in [
             "PLOT", "WBLOCK", "WB", "_saveas", "QSAVE", "XATTACH", "XRELOAD", "EXPORTPDF", "DXFOUT", "XREFSHOW",
-            "XREFATTACHFILE inner.dwg", "-POINTCLOUDATTACH", "PDFIMPORT", "_PDFIMPORTFILE plan.pdf",
+            "XREFATTACHFILE inner.dwg", "-POINTCLOUDATTACH", "PDFIMPORT", "_PDFIMPORTFILE plan.pdf", "BSAVEFILE",
+            "_DXFOUTOBJECTS {\"path\":\"out.dxf\"}", "_DXFOUTWRITE {\"path\":\"out.dxf\"}",
+            "_WBLOCKWRITE {\"path\":\"out.dwg\",\"source\":{\"drawing\":true}}", "_-WBLOCKFILE out.dwg",
         ] {
             h.app.command_line.last_error = None;
             let _ = h.app.dispatch_command(command);
@@ -2290,19 +2330,19 @@ pub(crate) mod tests {
         }
         // No save path writes it, whatever the entry point.
         let _ = h.app.save_with_default_format(index);
-        assert!(h.app.active_save_jobs.is_empty());
+        assert!(h.app.file_jobs.active_save_jobs.is_empty());
         let target = h.dir().join("escape.dxf");
-        let _ = h.app.queue_native_save(index, target.clone(), codec::DxfVersion::AC1032, crate::app::SavePurpose::Manual, crate::app::SaveContinuation::None, true, false);
-        assert!(!target.exists() && h.app.active_save_jobs.is_empty());
+        let _ = h.app.queue_native_save(index, target.clone(), document::DxfVersion::AC1032, crate::app::SavePurpose::Manual, crate::app::SaveContinuation::None, true, false);
+        assert!(!target.exists() && h.app.file_jobs.active_save_jobs.is_empty());
         // Xrefs are never read from disk for it.
         let inner = h.dir().join("inner.dwg");
-        std::fs::write(&inner, crate::io::save_to_bytes(&codec::CadDocument::new(), "dwg", codec::DxfVersion::AC1032).unwrap()).unwrap();
-        let mut host = codec::CadDocument::new();
-        let mut record = codec::tables::BlockRecord::new("INNER");
+        std::fs::write(&inner, crate::io::save_to_bytes(&document::Document::new(), "dwg", document::DxfVersion::AC1032).unwrap()).unwrap();
+        let mut host = document::Document::new();
+        let mut record = document::tables::BlockRecord::new("INNER");
         record.flags.is_xref = true;
         record.xref_path = inner.to_string_lossy().into_owned();
         host.block_records.add(record).unwrap();
-        let (infos, _) = crate::io::xref::resolve_xrefs(&mut host, h.dir());
+        let infos = crate::io::xref::resolve_xrefs(&mut host, h.dir());
         assert!(infos.iter().all(|info| matches!(info.status, crate::io::xref::XrefStatus::NotFound)));
     }
 
@@ -2312,25 +2352,25 @@ pub(crate) mod tests {
     fn apply_and_recovery_leave_out_dynamic_dimension_screen_overrides() {
         use crate::entities::dim_override as ov;
         use crate::scene::parametric_constraints::{ParametricScope, DYNAMIC_DIMENSION_LAYER};
-        use codec::types::Vector3;
+        use document::types::Vector3;
         let mut h = Harness::new("dynamic-dimension");
         h.open(Some(("synthetic.dxf", Format::Dxf, testutil::synthetic_dxf())), overlay::tests::overlay_bytes(&[]), "edit", sample("openSession-edit")["cadPlan"].clone(), BASE, "edit");
         h.edit((1.0, 1.0), (2.0, 2.0));
         let index = h.app.active_tab;
         let scene = &mut h.app.tabs[index].scene;
-        let mut dimension = codec::entities::DimensionAligned::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
+        let mut dimension = document::entities::DimensionAligned::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
         dimension.base.common.layer = DYNAMIC_DIMENSION_LAYER.to_string();
-        let handle = scene.document.add_entity(codec::EntityType::Dimension(codec::entities::Dimension::Aligned(dimension))).unwrap();
-        ov::set(&mut scene.document, handle, ov::DIMSCALE, Some(codec::xdata::XDataValue::Real(42.0)));
+        let handle = scene.session.document.add_entity(document::EntityType::Dimension(Box::new(document::entities::Dimension::Aligned(dimension)))).unwrap();
+        ov::set(&mut scene.session.document, handle, ov::DIMSCALE, Some(document::xdata::XDataValue::Real(42.0)));
         scene.parametric_constraint_set_mut(ParametricScope::ModelSpace).dimensions.insert(1, handle);
-        let dimscale = |doc: &codec::CadDocument| doc.get_entity(handle).and_then(|e| ov::real(&e.common().extended_data, ov::DIMSCALE));
-        assert_eq!(dimscale(&h.app.tabs[index].scene.document), Some(42.0), "the scene keeps its screen size");
+        let dimscale = |doc: &document::Document| doc.get_entity(handle).and_then(|e| ov::real(&e.common().extended_data, ov::DIMSCALE));
+        assert_eq!(dimscale(&h.app.tabs[index].scene.session.document), Some(42.0), "the scene keeps its screen size");
         let start = h.app.secureplan_apply_start(index).expect("an Apply start");
         assert_eq!(dimscale(&start.snapshot.document), None, "Apply stored the screen size");
         let entry = h.app.secureplan_recovery_entry(index, "none").expect("a recovery entry");
         let recovered = crate::io::load_bytes(&format!("recovered.{}", entry.drawing.format.ext()), entry.drawing.bytes.to_vec()).unwrap();
         let recovered_handle = recovered.entities().find_map(|e| match e {
-            codec::EntityType::Dimension(_) if e.common().layer.eq_ignore_ascii_case(DYNAMIC_DIMENSION_LAYER) => Some(e.common().handle),
+            document::EntityType::Dimension(_) if e.common().layer.eq_ignore_ascii_case(DYNAMIC_DIMENSION_LAYER) => Some(e.common().handle),
             _ => None,
         });
         let recovered_handle = recovered_handle.expect("the dimension was kept");
@@ -2342,16 +2382,16 @@ pub(crate) mod tests {
         use crate::ui::window::block_palette::{BlockPaletteMsg, Item, MenuAction};
         let mut h = Harness::new("block-lists");
         h.open_dxf();
-        let (recent, favorites) = (h.app.block_palette.recent.len(), h.app.block_palette.favorites.len());
+        let (recent, favorites) = (h.app.block_dialogs.block_palette.recent.len(), h.app.block_dialogs.block_palette.favorites.len());
         h.app.note_recent_block("DOOR");
         let _ = h.app.update(Message::BlockPalette(BlockPaletteMsg::Menu(Item::Current("DOOR".into()), MenuAction::Favorite)));
-        assert_eq!(h.app.block_palette.recent.len(), recent, "a bound block entered Recent");
-        assert_eq!(h.app.block_palette.favorites.len(), favorites, "a bound block entered Favorites");
+        assert_eq!(h.app.block_dialogs.block_palette.recent.len(), recent, "a bound block entered Recent");
+        assert_eq!(h.app.block_dialogs.block_palette.favorites.len(), favorites, "a bound block entered Favorites");
     }
 
     #[test]
     fn data_links_of_a_bound_document_are_never_read_or_written() {
-        use codec::objects::{ClassObject, ClassObjectData, DataLink, ObjectType};
+        use document::objects::{ClassObject, ClassObjectData, DataLink, ObjectType};
         let mut h = Harness::new("datalink");
         h.open_dxf();
         let csv = h.dir().join("linked.csv");
@@ -2360,15 +2400,15 @@ pub(crate) mod tests {
         let index = h.app.active_tab;
         // A table linked to a local file, and one to another computer.
         for target in [csv.to_string_lossy().into_owned(), format!("//qa-host/share/{}", "linked.csv")] {
-            let doc = &mut h.app.tabs[index].scene.document;
+            let doc = &mut h.app.tabs[index].scene.session.document;
             let handle = doc.allocate_handle();
             let link = DataLink { connection_string: target, option: 1, path_option: 1, ..Default::default() };
-            let mut object = ClassObject::new(ClassObjectData::DataLink(link));
+            let mut object = ClassObject::new(ClassObjectData::DataLink(Box::new(link)));
             object.handle = handle;
             doc.objects.insert(handle, ObjectType::ClassObject(object));
-            let mut table = codec::entities::Table::new(codec::types::Vector3::ZERO, 1, 1);
+            let mut table = document::entities::Table::new(document::types::Vector3::ZERO, 1, 1);
             table.rows[0].cells[0].data_link_handle = Some(handle);
-            doc.add_entity(codec::EntityType::Table(Box::new(table))).unwrap();
+            doc.add_entity(document::EntityType::Table(Box::new(table))).unwrap();
             assert!(crate::app::annotation_data::read_data_link(doc, handle).is_err(), "the link was read");
         }
         for command in ["DATALINKUPDATE", "DATALINKUPDATE WRITE"] {
@@ -2392,27 +2432,27 @@ pub(crate) mod tests {
         // The wizard opened through an alias the command guard does not
         // list, finished with a file output and a settings file.
         h.app.open_data_extraction();
-        h.app.data_extraction.output_file = true;
-        h.app.data_extraction.output_path = out.to_string_lossy().into_owned();
-        h.app.data_extraction.settings_path = settings.to_string_lossy().into_owned();
-        h.app.data_extraction.properties =
+        h.app.data_links.data_extraction.output_file = true;
+        h.app.data_links.data_extraction.output_path = out.to_string_lossy().into_owned();
+        h.app.data_links.data_extraction.settings_path = settings.to_string_lossy().into_owned();
+        h.app.data_links.data_extraction.properties =
             vec![crate::ui::window::annotation_data::ExtractionProperty { key: "Layer".into(), name: "Layer".into(), category: "General".into(), checked: true }];
-        let _ = h.app.update(Message::DataExtractionFinish);
+        let _ = h.app.update(Message::DataExtraction(crate::ui::window::annotation_data::DataExtractionMsg::Finish));
         assert!(!out.exists() && !settings.exists(), "the wizard wrote a file");
-        let _ = h.app.update(Message::DataExtractionSaveResult("a,b\n".into(), Some(out.clone())));
+        let _ = h.app.update(Message::DataExtraction(crate::ui::window::annotation_data::DataExtractionMsg::SaveResult("a,b\n".into(), Some(out.clone()))));
         assert!(!out.exists());
         // LAYTRANS: its mappings file and its log (named after the survey).
         let mappings = h.dir().join("mappings.txt");
-        h.app.layer_translator = Some(crate::ui::window::layer_translator::State { write_log: true, ..Default::default() });
-        let _ = h.app.update(Message::LayerTranslatorMappingsPath(mappings.clone(), true));
+        h.app.layer_manager.layer_translator = Some(crate::ui::window::layer_translator::State { write_log: true, ..Default::default() });
+        let _ = h.app.update(Message::LayerTranslator(crate::ui::window::layer_translator::LayerTranslatorMsg::MappingsPath(mappings.clone(), true)));
         assert!(!mappings.exists(), "the mappings were written");
         let log = std::path::PathBuf::from(&h.app.tabs[index].tab_title).with_extension("laytrans.log");
-        let _ = h.app.update(Message::LayerTranslatorTranslate);
+        let _ = h.app.update(Message::LayerTranslator(crate::ui::window::layer_translator::LayerTranslatorMsg::Translate));
         let written = log.exists();
         std::fs::remove_file(&log).ok();
         assert!(!written, "the translation log was written");
         // Plotting and printing paths, whichever dialog reached them.
-        for message in [Message::PlotExportPath(Some(h.dir().join("plot.pdf"))), Message::PrintAllPdfPath(Some(h.dir().join("all.pdf")))] {
+        for message in [Message::Plot(crate::ui::window::plot::PlotMsg::ExportPath(Some(h.dir().join("plot.pdf")))), Message::Print(crate::ui::window::print_all::PrintMsg::AllPdfPath(Some(h.dir().join("all.pdf"))))] {
             let _ = h.app.update(message);
         }
         assert!(!h.dir().join("plot.pdf").exists() && !h.dir().join("all.pdf").exists());
@@ -2421,15 +2461,19 @@ pub(crate) mod tests {
     #[test]
     fn layer_changes_mark_the_document_dirty_and_are_reported() {
         let mut h = Harness::new("layers");
-        h.open_dxf();
+        // A second layer: the current one (0) can't be frozen.
+        let mut doc = testutil::synthetic_document();
+        doc.layers.add(document::tables::Layer::new("WALLS")).unwrap();
+        let bytes = crate::io::save_to_bytes(&doc, "dxf", document::DxfVersion::AC1032).unwrap();
+        h.open(Some(("layers.dxf", Format::Dxf, bytes)), overlay::tests::overlay_bytes(&[]), "edit", Value::Null, "none", "edit");
         let index = h.app.active_tab;
-        let row = h.app.tabs[index].layers.layers.iter().position(|l| l.name == "0").expect("layer 0");
-        let _ = h.app.update(Message::LayerToggleVisible(row));
+        let row = "WALLS".to_string();
+        let _ = h.app.update(Message::Layer(crate::ui::window::layers::LayerMsg::ToggleVisible(row.clone())));
         assert!(h.app.tabs[index].dirty, "turning a layer off is an edit");
-        let _ = h.app.update(Message::SecurePlan(Msg::Tick));
+        let _ = h.app.update(Message::from(Msg::Tick));
         h.state_where(|state| state["dirty"] == true);
-        let _ = h.app.update(Message::Undo);
-        let _ = h.app.update(Message::LayerToggleFreeze(row));
+        let _ = h.app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
+        let _ = h.app.update(Message::Layer(crate::ui::window::layers::LayerMsg::ToggleFreeze(row)));
         assert!(h.app.tabs[index].dirty, "freezing a layer is an edit");
         assert!(h.app.secureplan_modified(index));
     }
@@ -2494,9 +2538,9 @@ pub(crate) mod tests {
         let entry = h.app.secureplan.recovery.load(ORIGIN, h.bound().survey.expose()).expect("a recovery copy");
         assert_eq!(entry.base_identity, "none");
         let (document, _) = crate::app::secureplan::import::load_drawing("x", entry.drawing.bytes.as_ref().clone()).unwrap();
-        assert_eq!(document.entities().count(), h.app.tabs[index].scene.document.entities().count(), "the copy holds the edit");
+        assert_eq!(document.entities().count(), h.app.tabs[index].scene.session.document.entities().count(), "the copy holds the edit");
         assert!(!h.app.autosave_target(index).exists(), "no .sv$ file");
-        assert!(h.app.active_save_jobs.is_empty(), "no save, so no .bak and no thumbnail");
+        assert!(h.app.file_jobs.active_save_jobs.is_empty(), "no save, so no .bak and no thumbnail");
     }
 
     #[test]
@@ -2507,13 +2551,13 @@ pub(crate) mod tests {
             h.edit((1.0, 1.0), (5.0, 5.0));
             let index = h.app.active_tab;
             let tab_id = h.tab_id();
-            let _ = h.app.update(Message::TabClose(h.app.tabs[index].id));
+            let _ = h.app.update(Message::Tab(crate::ui::messages::TabMsg::Close(h.app.tabs[index].id)));
             let Some(Dialog::Choice { form, .. }) = &h.app.secureplan.dialog else { panic!("no close prompt") };
             let labels: Vec<&str> = form.buttons.iter().map(|(l, _)| l.as_str()).collect();
             assert_eq!(labels, ["Apply first", "Discard edits", "Keep a recovery copy", "Cancel"]);
             assert!(h.app.secureplan_tab_index(tab_id).is_some(), "nothing closed before the answer");
             let action = if keep { Action::CloseKeep(tab_id) } else { Action::CloseDiscard(tab_id) };
-            let _ = h.app.update(Message::SecurePlan(Msg::Action(action)));
+            let _ = h.app.update(Message::from(Msg::Action(action)));
             assert!(h.app.secureplan_tab_index(tab_id).is_none(), "closed");
             assert_eq!(h.app.secureplan.recovery.load(ORIGIN, "7d3c1f6e-2b4a-4c8d-9e0f-1a2b3c4d5e6f").is_some(), keep);
             let (close, _) = h.receive("close");
@@ -2548,7 +2592,7 @@ pub(crate) mod tests {
         refused.replace_confirmed = true;
         assert!(apply_allowed(&refused).is_ok());
         let tab_id = h.tab_id();
-        let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::RecoveryRestore(tab_id))));
+        let _ = h.app.update(Message::from(Msg::Action(Action::RecoveryRestore(tab_id))));
         assert!(h.app.secureplan_has_unapplied(h.app.active_tab));
         assert!(h.bound().replace_confirmed && h.bound().pending_original.is_some());
         assert!(apply_allowed(h.bound()).is_ok());
@@ -2558,7 +2602,7 @@ pub(crate) mod tests {
 
     #[test]
     fn import_keeps_the_original_byte_for_byte_and_reads_no_references() {
-        use codec::objects::{ImageDefinition, ObjectType};
+        use document::objects::{ImageDefinition, ObjectType};
         let mut h = Harness::new("import");
         // A drawing referencing a local image, a remote one and an Xref.
         let dir = h.dir().to_path_buf();
@@ -2570,11 +2614,11 @@ pub(crate) mod tests {
             let mut definition = ImageDefinition::with_dimensions(&reference, 1, 1);
             definition.handle = handle;
             doc.objects.insert(handle, ObjectType::ImageDefinition(definition));
-            let mut image = codec::entities::RasterImage::new(&reference, codec::types::Vector3::ZERO, 1.0, 1.0);
+            let mut image = document::entities::RasterImage::new(&reference, document::types::Vector3::ZERO, 1.0, 1.0);
             image.definition_handle = Some(handle);
-            doc.add_entity(codec::EntityType::RasterImage(image)).unwrap();
+            doc.add_entity(document::EntityType::RasterImage(image)).unwrap();
         }
-        let mut record = codec::tables::BlockRecord::new("OUTSIDE");
+        let mut record = document::tables::BlockRecord::new("OUTSIDE");
         record.flags.is_xref = true;
         record.xref_path = dir.join("outside.dwg").to_string_lossy().into_owned();
         doc.block_records.add(record).unwrap();
@@ -2582,7 +2626,7 @@ pub(crate) mod tests {
         assert!(!publish::tests::scene_images(doc.clone()).is_empty(), "the fixture image resolves");
         h.open(None, overlay::tests::overlay_bytes(&[]), "edit", Value::Null, "none", "import");
         let file = dir.join("referencing.dxf");
-        let bytes = crate::io::save_to_bytes(&doc, "dxf", codec::DxfVersion::AC1032).unwrap();
+        let bytes = crate::io::save_to_bytes(&doc, "dxf", document::DxfVersion::AC1032).unwrap();
         std::fs::write(&file, &bytes).unwrap();
 
         let tab_id = h.tab_id();
@@ -2592,18 +2636,18 @@ pub(crate) mod tests {
         assert!(lines.iter().any(|l| l.contains("Xref")) && lines.iter().any(|l| l.contains("image")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Extents:")) && lines.iter().any(|l| l == "Declared units: mm"));
         assert_eq!(h.bound().pending_original.as_ref().unwrap().bytes.as_slice(), bytes.as_slice(), "the original byte for byte");
-        assert!(h.app.tabs[h.app.active_tab].scene.images.is_empty(), "no image was read");
+        assert!(h.app.tabs[h.app.active_tab].scene.models.images.is_empty(), "no image was read");
         assert!(h.bound().alignment.is_none(), "a new original must be aligned");
-        let _ = h.app.update(Message::SecurePlan(Msg::Tick));
+        let _ = h.app.update(Message::from(Msg::Tick));
         h.state_where(|state| state["dirty"] == true && state["busy"].is_null());
 
         // An invalid file changes nothing.
         let bad = dir.join("bad.dwg");
         std::fs::write(&bad, b"AC1032 not really").unwrap();
-        let before = h.app.tabs[h.app.active_tab].scene.document.entities().count();
+        let before = h.app.tabs[h.app.active_tab].scene.session.document.entities().count();
         let _ = h.app.secureplan_import_path(tab_id, &bad);
         assert!(matches!(&h.app.secureplan.dialog, Some(Dialog::Choice { title, .. }) if title == "Import failed"));
-        assert_eq!(h.app.tabs[h.app.active_tab].scene.document.entities().count(), before);
+        assert_eq!(h.app.tabs[h.app.active_tab].scene.session.document.entities().count(), before);
         assert_eq!(h.bound().pending_original.as_ref().unwrap().bytes.as_slice(), bytes.as_slice());
     }
 
@@ -2615,7 +2659,7 @@ pub(crate) mod tests {
         let first = overlay::tests::overlay_bytes(&[([0.0, 0.0], [1000.0, 0.0]), ([1000.0, 0.0], [1000.0, 1000.0])]);
         h.open(Some(("synthetic.dxf", Format::Dxf, testutil::synthetic_dxf())), first, "edit", Value::Null, "none", "edit");
         let index = h.app.active_tab;
-        let entities = h.app.tabs[index].scene.document.entities().count();
+        let entities = h.app.tabs[index].scene.session.document.entities().count();
         assert_eq!(h.bound().overlay.as_ref().unwrap().walls.len(), 2);
         let second = overlay::tests::overlay_bytes(&[([5.0, 5.0], [6.0, 6.0])]);
         let id = h.transfer("overlay.json", "application/vnd.secureplan.overlay+json", &second);
@@ -2623,10 +2667,10 @@ pub(crate) mod tests {
         let walls = &h.bound().overlay.as_ref().unwrap().walls;
         assert_eq!(walls.len(), 1, "replaced, not merged");
         assert_eq!(walls[0].1, [5.0, 5.0]);
-        assert_eq!(h.app.tabs[index].scene.document.entities().count(), entities, "never a drawing entity");
+        assert_eq!(h.app.tabs[index].scene.session.document.entities().count(), entities, "never a drawing entity");
         let _ = h.app.dispatch_command("SELECTALL");
         let _ = h.app.dispatch_command("AI_SELALL");
-        assert!(h.app.tabs[index].scene.selected.len() <= entities, "nothing of the overlay is selectable");
+        assert!(h.app.tabs[index].scene.session.selection_set.selected.len() <= entities, "nothing of the overlay is selectable");
         // The label and the toggle.
         assert!(h.app.secureplan_viewport_overlay().is_some());
         let _ = h.app.dispatch_command("SECUREPLANOVERLAY");
@@ -2651,7 +2695,7 @@ pub(crate) mod tests {
         let Some(Dialog::Align(_)) = &h.app.secureplan.dialog else { panic!("no alignment dialog") };
         h.app.secureplan.dialog.as_mut().unwrap().form_mut().focus = 3;
         h.key(DialogKey::Right);
-        let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::AlignConfirm)));
+        let _ = h.app.update(Message::from(Msg::Action(Action::AlignConfirm)));
         assert!(h.bound().realigned);
         assert_eq!(h.bound().alignment.unwrap().mapping.quarter_turns, (stored.mapping.quarter_turns + 1) % 4);
     }
@@ -2673,7 +2717,7 @@ pub(crate) mod tests {
     /// the survey reloads the stored drawing, which applies byte for byte.
     #[test]
     fn an_r13_edit_undone_is_still_refused_and_discard_and_reopen_applies_it() {
-        let r13 = crate::io::save_to_bytes(&testutil::synthetic_document(), "dwg", codec::DxfVersion::AC1012).unwrap();
+        let r13 = crate::io::save_to_bytes(&testutil::synthetic_document(), "dwg", document::DxfVersion::AC1012).unwrap();
         assert_eq!(&r13[..6], b"AC1012");
         // R13 headers declare no units ($INSUNITS came with R2000): choose mm.
         let align_mm_and_open_apply = |h: &mut Harness| {
@@ -2704,8 +2748,8 @@ pub(crate) mod tests {
         // The advice: close, Discard edits, open the survey again.
         let tab_id = h.tab_id();
         let index = h.app.active_tab;
-        let _ = h.app.update(Message::TabClose(h.app.tabs[index].id));
-        let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::CloseDiscard(tab_id))));
+        let _ = h.app.update(Message::Tab(crate::ui::messages::TabMsg::Close(h.app.tabs[index].id)));
+        let _ = h.app.update(Message::from(Msg::Action(Action::CloseDiscard(tab_id))));
         assert!(h.app.secureplan_tab_index(tab_id).is_none(), "closed");
         let old = h.session;
         h.pump_until_closed(old);
@@ -2833,7 +2877,7 @@ pub(crate) mod tests {
     fn outputs_repeat_exactly_and_known_loss_or_size_stop_apply() {
         let scene = publish::tests::synthetic_dxf_scene();
         let loaded = Drawing { bytes: Arc::new(testutil::synthetic_dxf()), name: "synthetic.dxf".to_string().into(), format: Format::Dxf, format_version: "AC1032".into() };
-        let snapshot = publish::Snapshot { document: scene.document.clone(), annotation_scale: 1.0, loaded: Some(loaded.clone()), modified: true, pending_original: None, lost_entities: 0 };
+        let snapshot = publish::Snapshot { document: scene.session.document.clone(), annotation_scale: 1.0, loaded: Some(loaded.clone()), modified: true, pending_original: None, lost_entities: 0 };
         let window = [0.0, 0.0, 30000.0, 18000.0];
         let mapping = crate::app::secureplan::align::mapping_at(window, 1.0, 0, [0.0, 0.0]);
         let plan = publish::ApplyPlan { view: publish::PublishedView::Model { window_cad: window }, mapping, mm_per_pt: publish::choose_mm_per_pt(window, &mapping).unwrap(), damaged_acknowledged: false };
@@ -2849,10 +2893,10 @@ pub(crate) mod tests {
         let handle = lossy.document.allocate_handle();
         lossy.document.objects.insert(
             handle,
-            codec::objects::ObjectType::Unknown {
+            document::objects::ObjectType::Unknown {
                 type_name: "SYNTHETIC_UNKNOWN".into(),
                 handle,
-                owner: codec::Handle::NULL,
+                owner: document::Handle::NULL,
                 raw_dxf_codes: None,
                 raw_dwg_data: None,
                 raw_dwg_handle_bits: 0,
@@ -2878,7 +2922,7 @@ pub(crate) mod tests {
             return;
         }
         let scene = publish::tests::synthetic_dxf_scene();
-        let snapshot = publish::Snapshot { document: scene.document.clone(), annotation_scale: 1.0, loaded: None, modified: true, pending_original: None, lost_entities: 0 };
+        let snapshot = publish::Snapshot { document: scene.session.document.clone(), annotation_scale: 1.0, loaded: None, modified: true, pending_original: None, lost_entities: 0 };
         let window = [0.0, 0.0, 30000.0, 18000.0];
         let mapping = crate::app::secureplan::align::mapping_at(window, 1.0, 0, [0.0, 0.0]);
         let plan = publish::ApplyPlan { view: publish::PublishedView::Model { window_cad: window }, mapping, mm_per_pt: 3.0, damaged_acknowledged: false };
@@ -2977,20 +3021,20 @@ pub(crate) mod tests {
     #[test]
     fn a_plan_update_whose_drawing_does_not_open_changes_nothing_and_blocks_apply() {
         let deep = {
-            use codec::entities::Insert;
-            use codec::types::Vector3;
+            use document::entities::Insert;
+            use document::types::Vector3;
             let mut doc = testutil::synthetic_document();
             for level in (1..=33).rev() {
                 let mut members = vec![];
                 if level < 33 {
-                    members.push(codec::EntityType::Insert(Insert::new(format!("B{}", level + 1), Vector3::ZERO)));
+                    members.push(document::EntityType::Insert(Insert::new(format!("B{}", level + 1), Vector3::ZERO)));
                 } else {
-                    members.push(codec::EntityType::Line(codec::entities::Line::from_points(Vector3::ZERO, Vector3::new(1.0, 1.0, 0.0))));
+                    members.push(document::EntityType::Line(document::entities::Line::from_points(Vector3::ZERO, Vector3::new(1.0, 1.0, 0.0))));
                 }
                 crate::app::secureplan::snap::tests::block(&mut doc, &format!("B{level}"), members);
             }
-            doc.add_entity(codec::EntityType::Insert(Insert::new("B1", Vector3::ZERO))).unwrap();
-            crate::io::save_to_bytes(&doc, "dxf", codec::DxfVersion::AC1032).unwrap()
+            doc.add_entity(document::EntityType::Insert(Insert::new("B1", Vector3::ZERO))).unwrap();
+            crate::io::save_to_bytes(&doc, "dxf", document::DxfVersion::AC1032).unwrap()
         };
         for (case, bytes) in [("malformed", b"AC1032 not a drawing".to_vec()), ("over the limit", deep)] {
             let mut h = Harness::new(&format!("badupdate_{}", case.len()));
@@ -3072,7 +3116,7 @@ pub(crate) mod tests {
     fn a_restored_copy_applies_in_its_own_format_and_version() {
         for (bytes, format, version) in [
             (testutil::synthetic_dwg(), Format::Dwg, "AC1032"),
-            (crate::io::save_to_bytes(&testutil::synthetic_document(), "dxf", codec::DxfVersion::AC1015).unwrap(), Format::Dxf, "AC1015"),
+            (crate::io::save_to_bytes(&testutil::synthetic_document(), "dxf", document::DxfVersion::AC1015).unwrap(), Format::Dxf, "AC1015"),
         ] {
             let mut h = Harness::new(&format!("restore_{version}_{}", format.ext()));
             let drawing = Drawing { bytes: Arc::new(bytes.clone()), name: format!("kept.{}", format.ext()).into(), format, format_version: version.into() };
@@ -3080,7 +3124,7 @@ pub(crate) mod tests {
             h.app.secureplan.recovery.save(&entry).unwrap();
             h.open_dxf();
             let tab_id = h.tab_id();
-            let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::RecoveryRestore(tab_id))));
+            let _ = h.app.update(Message::from(Msg::Action(Action::RecoveryRestore(tab_id))));
             assert!(h.app.secureplan_has_unapplied(h.app.active_tab));
             align_and_open_apply(&mut h);
             h.key(DialogKey::Activate);
@@ -3111,7 +3155,7 @@ pub(crate) mod tests {
         for choice in ["keep", "discard", "keep-fails", "cancel"] {
             let mut h = Harness::new(&format!("quit_{choice}"));
             let main = iced::window::Id::unique();
-            h.app.main_window = Some(main);
+            h.app.windows.main_window = Some(main);
             h.open(None, overlay::tests::overlay_bytes(&[]), "edit", Value::Null, "none", "import");
             let file = h.dir().join("synthetic.dxf");
             std::fs::write(&file, testutil::synthetic_dxf()).unwrap();
@@ -3119,10 +3163,10 @@ pub(crate) mod tests {
             let _ = h.app.secureplan_import_path(tab_id, &file);
             h.app.secureplan.dialog = None;
             // An imported, unedited drawing still asks.
-            let _ = h.app.update(Message::WindowCloseRequested(main));
+            let _ = h.app.update(Message::Window(crate::ui::messages::WindowMsg::CloseRequested(main)));
             let Some(Dialog::Choice { title, .. }) = &h.app.secureplan.dialog else { panic!("{choice}: no prompt") };
             assert_eq!(title, "Unapplied edits");
-            assert!(h.app.pending_close.is_none(), "the upstream Save prompt showed");
+            assert!(h.app.pending.pending_close.is_none(), "the upstream Save prompt showed");
             if choice == "keep-fails" {
                 h.break_recovery_store();
             }
@@ -3132,7 +3176,7 @@ pub(crate) mod tests {
                 _ => Action::Dismiss,
             };
             h.app.secureplan.recovery.save(&h.app.secureplan_recovery_entry(h.app.active_tab, "none").unwrap()).ok();
-            let _ = h.app.update(Message::SecurePlan(Msg::Action(action)));
+            let _ = h.app.update(Message::from(Msg::Action(action)));
             let open = h.app.secureplan_tab_index(tab_id).is_some();
             let copy = h.app.secureplan.recovery.load(ORIGIN, SURVEY).is_some();
             match choice {
@@ -3231,12 +3275,12 @@ pub(crate) mod tests {
 
     /// The synthetic plan with one damaged polyline the reader drops.
     pub(crate) fn damaged_dxf() -> Vec<u8> {
-        use codec::types::Vector2;
+        use document::types::Vector2;
         let mut doc = testutil::synthetic_document();
-        let mut damaged = codec::entities::LwPolyline::from_points(vec![Vector2::new(0.0, 0.0), Vector2::new(1.0, 1.0)]);
+        let mut damaged = document::entities::LwPolyline::from_points(vec![Vector2::new(0.0, 0.0), Vector2::new(1.0, 1.0)]);
         damaged.elevation = 1.0e11;
-        doc.add_entity(codec::EntityType::LwPolyline(damaged)).unwrap();
-        crate::io::save_to_bytes(&doc, "dxf", codec::DxfVersion::AC1032).unwrap()
+        doc.add_entity(document::EntityType::LwPolyline(damaged)).unwrap();
+        crate::io::save_to_bytes(&doc, "dxf", document::DxfVersion::AC1032).unwrap()
     }
 
     #[cfg(feature = "secureplan-test")]
@@ -3275,34 +3319,23 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(feature = "secureplan-test")]
-    fn damaged_items_are_published_only_with_an_acknowledgement_every_time() {
+    fn a_damaged_item_is_kept_and_needs_no_acknowledgement() {
+        // The reader keeps an item it cannot make sense of (the codec's own
+        // audit), so nothing is lost and Apply asks nothing.
         let bytes = damaged_dxf();
         let mut h = Harness::new("damaged");
         h.open(None, overlay::tests::overlay_bytes(&[]), "edit", Value::Null, "none", "import");
         import_file(&mut h, "damaged.dxf", &bytes);
         let Some(Dialog::Choice { lines, .. }) = &h.app.secureplan.dialog else { panic!("no report") };
-        assert!(lines.iter().any(|l| l.contains("1 damaged items could not be read")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("damaged items")), "{lines:?}");
         h.app.secureplan.dialog = None;
+        assert_eq!(h.bound().lost_entities, 0);
+        let expected = testutil::synthetic_document().entities().count() + 1;
+        assert_eq!(h.app.tabs[h.app.active_tab].scene.session.document.entities().count(), expected, "the damaged item was dropped");
         driver(&mut h, "align units=mm");
-        // Unedited: refused without the acknowledgement, applied with it.
         driver(&mut h, "apply");
-        assert!(h.bound().apply.is_none(), "applied without the acknowledgement");
-        driver(&mut h, "apply damaged=publish");
         let (request, transfers) = h.receive("applyRequest");
         assert_eq!(transfers[&request["drawing"]["transferId"].as_u64().unwrap()].1, bytes, "unedited: the original bytes");
-        assert_eq!(transfers[&request["original"]["transferId"].as_u64().unwrap()].1, bytes, "the original is stored unchanged");
-        h.send(json!({ "type": "applyResult", "requestId": request["requestId"], "status": "error", "code": "LEASE_LOST", "detail": null }));
-        // Edited: still asked, every time, through the dialog too.
-        h.edit((1.0, 1.0), (2.0, 2.0));
-        let _ = h.app.dispatch_command("SECUREPLANAPPLY");
-        h.key(DialogKey::Activate);
-        assert!(h.bound().apply.is_none() && matches!(h.app.secureplan.dialog, Some(Dialog::Apply(_))), "applied without the acknowledgement");
-        h.app.secureplan.dialog.as_mut().unwrap().form_mut().focus = crate::app::secureplan::ui::apply_dialog::ACKNOWLEDGE;
-        h.key(DialogKey::Right);
-        h.key(DialogKey::Previous);
-        h.key(DialogKey::Activate);
-        let (request, _) = h.receive("applyRequest");
-        assert_eq!(request["type"], "applyRequest");
     }
 
     /// Runs only in the child process started by the test below, alone, so
@@ -3316,7 +3349,7 @@ pub(crate) mod tests {
             return;
         }
         TEST_PROCESS_WIDE.store(true, std::sync::atomic::Ordering::SeqCst);
-        use codec::objects::{ImageDefinition, ObjectType};
+        use document::objects::{ImageDefinition, ObjectType};
         let mut h = Harness::new("worker_guard");
         let png = h.dir().join("worker.png");
         image::RgbaImage::new(1, 1).save(&png).unwrap();
@@ -3326,27 +3359,27 @@ pub(crate) mod tests {
         let mut definition = ImageDefinition::with_dimensions(&reference, 1, 1);
         definition.handle = handle;
         doc.objects.insert(handle, ObjectType::ImageDefinition(definition));
-        let mut raster = codec::entities::RasterImage::new(&reference, codec::types::Vector3::new(100.0, 100.0, 0.0), 1.0, 1.0);
+        let mut raster = document::entities::RasterImage::new(&reference, document::types::Vector3::new(100.0, 100.0, 0.0), 1.0, 1.0);
         raster.definition_handle = Some(handle);
-        doc.add_entity(codec::EntityType::RasterImage(raster)).unwrap();
-        let bytes = crate::io::save_to_bytes(&doc, "dxf", codec::DxfVersion::AC1032).unwrap();
+        doc.add_entity(document::EntityType::RasterImage(raster)).unwrap();
+        let bytes = crate::io::save_to_bytes(&doc, "dxf", document::DxfVersion::AC1032).unwrap();
         h.open(Some(("images.dxf", Format::Dxf, bytes)), overlay::tests::overlay_bytes(&[]), "edit", Value::Null, "none", "edit");
-        assert!(!crate::scene::model::image_model::tests::cached(&reference), "read on open");
+        assert!(!image_cached(&reference), "read on open");
         align_and_open_apply(&mut h);
         h.hold_jobs();
         h.key(DialogKey::Activate);
         assert_eq!(h.held(), 1);
         // The last SecurePlan drawing closes while its Apply build runs.
         let index = h.app.active_tab;
-        let _ = h.app.update(Message::TabClose(h.app.tabs[index].id));
+        let _ = h.app.update(Message::Tab(crate::ui::messages::TabMsg::Close(h.app.tabs[index].id)));
         assert!(h.app.secureplan.sessions.bound.is_empty());
         assert!(!external_resource_allowed(ExternalResource::Image), "references allowed while the worker runs");
         h.release(0);
-        assert!(!crate::scene::model::image_model::tests::cached(&reference), "the worker read the drawing's image");
+        assert!(!image_cached(&reference), "the worker read the drawing's image");
         assert!(external_resource_allowed(ExternalResource::Image), "allowed again once no worker runs");
         // Control: with references allowed, building the same scene reads it.
         let _ = crate::app::secureplan::snap::tests::scene_of(doc);
-        assert!(crate::scene::model::image_model::tests::cached(&reference), "the control read nothing");
+        assert!(image_cached(&reference), "the control read nothing");
     }
 
     #[test]
@@ -3405,30 +3438,24 @@ pub(crate) mod tests {
     #[test]
     #[cfg(feature = "secureplan-test")]
     fn a_recovered_copy_keeps_its_damaged_items_and_needs_the_acknowledgement() {
+        // A copy kept by an earlier version, whose reader dropped damaged
+        // items: restored, it still needs the acknowledgement on every Apply.
         let mut h = Harness::new("recovered_loss");
-        h.open(None, overlay::tests::overlay_bytes(&[]), "edit", Value::Null, "none", "import");
-        import_file(&mut h, "damaged.dxf", &damaged_dxf());
-        h.app.secureplan.dialog = None;
-        driver(&mut h, "align units=mm");
-        h.edit((1.0, 1.0), (2.0, 2.0));
-        driver(&mut h, "apply");
-        assert!(h.bound().apply.is_none());
-        let tab_id = h.tab_id();
-        let session = h.session;
-        let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::CloseKeep(tab_id))));
-        h.pump_until_closed(session);
-        let kept = h.app.secureplan.recovery.load(ORIGIN, SURVEY).expect("kept");
-        assert_eq!(kept.lost_entities, 1);
-        assert!(kept.alignment.is_some(), "the copy has no alignment");
-        // Reopened and restored: still needs the acknowledgement.
-        h.pair_again(31, None);
+        let bytes = crate::io::save_to_bytes(&testutil::synthetic_document(), "dxf", document::DxfVersion::AC1032).unwrap();
+        let drawing = Drawing { bytes: Arc::new(bytes), name: "kept.dxf".to_string().into(), format: Format::Dxf, format_version: "AC1032".into() };
+        let entry = recovery::Entry { origin: ORIGIN.into(), survey: SURVEY.into(), base_identity: "none".into(), plan_version: None, saved: std::time::SystemTime::now(), drawing, original: None, lost_entities: 1, alignment: None };
+        h.app.secureplan.recovery.save(&entry).unwrap();
+        assert_eq!(h.app.secureplan.recovery.load(ORIGIN, SURVEY).expect("kept").lost_entities, 1);
         h.open(None, overlay::tests::overlay_bytes(&[]), "edit", Value::Null, "none", "edit");
         let tab_id = h.tab_id();
-        let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::RecoveryRestore(tab_id))));
+        let _ = h.app.update(Message::from(Msg::Action(Action::RecoveryRestore(tab_id))));
         assert_eq!(h.bound().lost_entities, 1);
-        assert!(h.bound().alignment.is_some(), "the copy's alignment came back");
+        driver(&mut h, "align units=mm");
         driver(&mut h, "apply");
         assert!(h.bound().apply.is_none(), "the purged copy was applied without the acknowledgement");
+        driver(&mut h, "apply damaged=publish");
+        let (request, _) = h.receive("applyRequest");
+        assert_eq!(request["type"], "applyRequest");
     }
 
     #[test]
@@ -3444,7 +3471,7 @@ pub(crate) mod tests {
             h.open(Some(("b.dxf", Format::Dxf, testutil::synthetic_dxf())), overlay::tests::overlay_bytes(&[]), "edit", sample("openSession-edit")["cadPlan"].clone(), BASE, "edit");
             assert_eq!(h.bound().alignment, Some(current));
             let tab_id = h.tab_id();
-            let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::RecoveryRestore(tab_id))));
+            let _ = h.app.update(Message::from(Msg::Action(Action::RecoveryRestore(tab_id))));
             assert_eq!(h.bound().alignment, stored, "the current plan's mapping was kept for another drawing");
             assert_eq!(h.bound().realigned, stored.is_some());
             if stored.is_none() {
@@ -3467,11 +3494,11 @@ pub(crate) mod tests {
             let revision = h.app.tabs[index].edit_revision;
             match control {
                 "visibility" => {
-                    let _ = h.app.update(Message::ToggleAnnotationVisibility);
+                    let _ = h.app.update(Message::StatusBar(crate::ui::messages::StatusBarMsg::ToggleAnnotationVisibility));
                 }
                 _ => {
                     h.app.tabs[index].scene.set_annotation_all_visible(true);
-                    let _ = h.app.update(Message::SyncViewportAnnotationScale);
+                    let _ = h.app.update(Message::Viewport(crate::ui::messages::ViewportMsg::SyncViewportAnnotationScale));
                     h.app.tabs[index].dirty = true; // what the scale control does
                 }
             }
@@ -3496,11 +3523,9 @@ pub(crate) mod tests {
         let mut h = Harness::new("annoscale");
         h.open(Some(("a.dxf", Format::Dxf, bytes(0.01))), overlay::tests::overlay_bytes(&[]), "edit", Value::Null, "none", "edit");
         let index = h.app.active_tab;
-        let factor = h.app.tabs[index].scene.annotation_scale_unit_factor();
-        assert!((h.app.tabs[index].scene.annotation_scale as f64 - 100.0 / factor).abs() < 1e-3, "{}", h.app.tabs[index].scene.annotation_scale);
+        assert!((h.app.tabs[index].scene.display_settings.annotation_scale as f64 - 100.0).abs() < 1e-3, "{}", h.app.tabs[index].scene.display_settings.annotation_scale);
         plan_update(&mut h, Some(("b.dxf", "image/vnd.dxf", bytes(0.02))), BASE);
-        let factor = h.app.tabs[index].scene.annotation_scale_unit_factor();
-        assert!((h.app.tabs[index].scene.annotation_scale as f64 - 50.0 / factor).abs() < 1e-3, "{}", h.app.tabs[index].scene.annotation_scale);
+        assert!((h.app.tabs[index].scene.display_settings.annotation_scale as f64 - 50.0).abs() < 1e-3, "{}", h.app.tabs[index].scene.display_settings.annotation_scale);
     }
 
     #[test]
@@ -3528,7 +3553,7 @@ pub(crate) mod tests {
         h.app.secureplan.sessions.by_tab_mut(b).unwrap().mode = Mode::View;
         let file = h.dir().join("picked.dxf");
         let generation = h.app.secureplan.sessions.by_tab(b).unwrap().generation;
-        let _ = h.app.update(Message::SecurePlan(Msg::ImportPicked(b, generation, Some(file.into()))));
+        let _ = h.app.update(Message::from(Msg::ImportPicked(b, generation, Some(file.into()))));
         assert!(!pending(&h, b));
     }
 
@@ -3592,12 +3617,12 @@ pub(crate) mod tests {
         assert!(h.bound().loaded.is_some() && h.bound().busy.is_none(), "the plan update did not finish");
         let file = h.dir().join("picked.dxf");
         std::fs::write(&file, testutil::synthetic_dxf()).unwrap();
-        let _ = h.app.update(Message::SecurePlan(Msg::ImportPicked(tab_id, opened_for, Some(file.clone().into()))));
+        let _ = h.app.update(Message::from(Msg::ImportPicked(tab_id, opened_for, Some(file.clone().into()))));
         assert!(h.bound().pending_original.is_none(), "the stale pick replaced the new drawing");
         assert!(last_error(&h.app).contains("changed while you chose a file"), "{}", last_error(&h.app));
         // A pick for the drawing there now goes ahead.
         let current = h.bound().generation;
-        let _ = h.app.update(Message::SecurePlan(Msg::ImportPicked(tab_id, current, Some(file.into()))));
+        let _ = h.app.update(Message::from(Msg::ImportPicked(tab_id, current, Some(file.into()))));
         assert!(h.bound().pending_original.is_some());
     }
 
@@ -3630,7 +3655,7 @@ pub(crate) mod tests {
             "baseIdentity": "none", "drawingTransferId": null, "overlayTransferId": 99, "surveyEmpty": true,
         }));
         h.pump();
-        let _ = h.app.update(Message::SecurePlan(Msg::Tick));
+        let _ = h.app.update(Message::from(Msg::Tick));
         assert!(h.app.secureplan.sessions.deferred.is_empty(), "the waiting message was kept");
         let (close, _) = h.receive("close");
         assert_eq!(close["reason"], "protocolError");
@@ -3677,15 +3702,15 @@ pub(crate) mod tests {
         h.open_dxf();
         h.edit((1.0, 1.0), (2.0, 2.0));
         let a = h.tab_id();
-        let _ = h.app.update(Message::TabNew);
+        let _ = h.app.update(Message::Tab(crate::ui::messages::TabMsg::New));
         let other = h.app.tabs[h.app.active_tab].id;
-        let _ = h.app.update(Message::DocTabCloseAll);
+        let _ = h.app.update(Message::DocTab(crate::ui::messages::DocTabMsg::CloseAll));
         assert_eq!(h.dialog_title().as_deref(), Some("Unapplied edits"));
-        let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::Dismiss)));
+        let _ = h.app.update(Message::from(Msg::Action(Action::Dismiss)));
         // Later, just the SecurePlan tab is closed and kept.
         let index = h.app.secureplan_tab_index(a).unwrap();
-        let _ = h.app.update(Message::TabClose(h.app.tabs[index].id));
-        let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::CloseKeep(a))));
+        let _ = h.app.update(Message::Tab(crate::ui::messages::TabMsg::Close(h.app.tabs[index].id)));
+        let _ = h.app.update(Message::from(Msg::Action(Action::CloseKeep(a))));
         assert!(h.app.secureplan_tab_index(a).is_none());
         assert!(h.app.tabs.iter().any(|t| t.id == other), "the abandoned Close All closed another tab");
     }
@@ -3722,7 +3747,7 @@ pub(crate) mod tests {
         assert_eq!(progress(&h).phase, Phase::Applied { version: Some(4) });
         assert!(h.dialog_lines().iter().any(|line| line == "Applied as version 4."));
         // A tick leaves the finished dialog for the user to close.
-        let _ = h.app.update(Message::SecurePlan(Msg::Tick));
+        let _ = h.app.update(Message::from(Msg::Tick));
         h.key(DialogKey::Activate);
         assert!(h.app.secureplan.dialog.is_none() && h.app.secureplan.apply_progress.is_none(), "Close");
     }
@@ -3775,7 +3800,7 @@ pub(crate) mod tests {
         let _ = h.receive("applyRequest");
         assert!(matches!(progress(&h).phase, Phase::Sending { .. }));
         let session = h.session;
-        let _ = h.app.update(Message::SecurePlan(Msg::Bridge(BridgeEvent::Closed { session, reason: "transferFailed".into() })));
+        let _ = h.app.update(Message::from(Msg::Bridge(BridgeEvent::Closed { session, reason: "transferFailed".into() })));
         assert_eq!(h.dialog_title().as_deref(), Some("Apply stopped"));
         assert!(h.dialog_lines()[0].contains("no longer connected"));
         assert!(h.app.secureplan_has_unapplied(index));
@@ -3823,7 +3848,7 @@ pub(crate) mod tests {
         h.key(DialogKey::Activate);
         assert!(checking(&h) && h.held() == 1, "Apply waits for its check on a worker");
         let index = h.app.active_tab;
-        let (revision, entities) = (h.app.tabs[index].edit_revision, h.app.tabs[index].scene.document.entities().count());
+        let (revision, entities) = (h.app.tabs[index].edit_revision, h.app.tabs[index].scene.session.document.entities().count());
         h.edit((100.0, 100.0), (900.0, 100.0));
         h.release(0);
         let Some(Dialog::Apply(apply)) = &h.app.secureplan.dialog else { panic!("the Apply dialog: {}", last_error(&h.app)) };
@@ -3982,7 +4007,7 @@ pub(crate) mod tests {
                     BridgeEvent::Opened { session, needs_confirmation, .. } => Some((*session, *needs_confirmation)),
                     _ => None,
                 };
-                let _ = h.app.update(Message::SecurePlan(Msg::Bridge(event)));
+                let _ = h.app.update(Message::from(Msg::Bridge(event)));
                 if let Some((session, needs_confirmation)) = opened {
                     assert!(needs_confirmation);
                     break session;
@@ -3991,7 +4016,7 @@ pub(crate) mod tests {
             assert_eq!(h.dialog_title().as_deref(), Some("Reconnect this drawing?"), "the question covers the progress");
             assert_eq!(progress(&h).phase, Phase::Confirming, "which is kept");
             if !accept {
-                let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::Repair(new_session, false)))); // Don't reconnect
+                let _ = h.app.update(Message::from(Msg::Action(Action::Repair(new_session, false)))); // Don't reconnect
                 assert!(h.app.secureplan.dialog.is_none());
                 assert_eq!(h.dialog_title().as_deref(), Some("Applying to SecurePlan"), "the progress shows again");
                 h.pump_until_closed(new_session);
@@ -4003,7 +4028,7 @@ pub(crate) mod tests {
                 assert!(!h.app.secureplan_has_unapplied(index));
             } else {
                 let old = h.session;
-                let _ = h.app.update(Message::SecurePlan(Msg::Action(Action::Repair(new_session, true)))); // Reconnect
+                let _ = h.app.update(Message::from(Msg::Action(Action::Repair(new_session, true)))); // Reconnect
                 h.pump_until_closed(old);
                 assert_eq!(h.dialog_title().as_deref(), Some("Apply stopped"), "the progress says the Apply ended");
                 assert!(h.dialog_lines().iter().any(|l| l.contains("Your edits are kept")));

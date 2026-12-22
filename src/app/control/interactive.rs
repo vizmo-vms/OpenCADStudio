@@ -25,7 +25,7 @@ impl OpenCADStudio {
                 "The user is already interacting with a command or dialog",
             ));
         }
-        if self.main_window.is_none() {
+        if self.windows.main_window.is_none() {
             return Err(failure(
                 "gui_required",
                 "user_select needs the desktop GUI where a person can answer",
@@ -57,26 +57,26 @@ impl OpenCADStudio {
         // Selection-set semantics: the request starts a fresh pick unless the
         // caller asks to keep what is already selected.
         if req["clear"].as_bool().unwrap_or(true) {
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
         }
         let prompt = req["prompt"]
             .as_str()
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| {
-                crate::t!("Select objects, then press Enter to finish (Esc cancels).")
-                    .into_owned()
+                crate::t!("Select objects, then press Enter to finish (Esc cancels).").into_owned()
             });
         // Label the request on screen: the message list must say WHO is
         // waiting and for what, and the line stays pinned (non-fading) for
         // as long as the request is open — see `pending_pick_label`.
-        let request_id = req["request_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let request_id = req["request_id"].as_str().unwrap_or_default().to_owned();
         let label = crate::tf!(
             "[user_select · {}] {}  ({})",
-            if request_id.is_empty() { "client" } else { &request_id },
+            if request_id.is_empty() {
+                "client"
+            } else {
+                &request_id
+            },
             prompt,
             crate::t!("Enter confirms, Esc cancels"),
         )
@@ -107,8 +107,7 @@ impl OpenCADStudio {
             return;
         };
         if !confirmed {
-            self.command_line
-                .push_info(crate::t!("*Cancel*").as_ref());
+            self.command_line.push_info(crate::t!("*Cancel*").as_ref());
             self.command_line.push_info(
                 crate::tf!(
                     "user_select {}: the request was answered with no objects.",
@@ -148,12 +147,12 @@ impl OpenCADStudio {
         // The filter only gates the answer, not the user's gestures: anything
         // that does not match is deselected (and reported) at confirm time.
         let picked = self.tabs[i].scene.selected_handles_in_order();
-        let mut handles: Vec<codec::Handle> = Vec::new();
+        let mut handles: Vec<document::Handle> = Vec::new();
         let mut ignored = 0usize;
         for handle in picked {
             let matches = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(handle)
                 .is_some_and(|entity| {
                     session
@@ -190,9 +189,29 @@ impl OpenCADStudio {
             .filter_map(|handle| {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(*handle)
-                    .map(|entity| entity_json(entity, &session.detail))
+                    .map(|entity| {
+                        let mut json = entity_json(
+                            &self.tabs[i].scene.session.document,
+                            entity,
+                            &session.detail,
+                            crate::plugin::entity_labels::custom_entity_class_label(
+                                &self.plugin_ui.disabled_plugins,
+                                entity,
+                            ),
+                        );
+                        if session.detail != "summary" {
+                            json.as_object_mut().expect("entity JSON object").insert(
+                                "constraints".into(),
+                                crate::app::automation::constraint_records_json(
+                                    &self.tabs[i].scene,
+                                    entity.common().handle,
+                                ),
+                            );
+                        }
+                        json
+                    })
             })
             .collect();
         let count = entities.len();
@@ -245,7 +264,7 @@ impl OpenCADStudio {
                 "Another interactive request is already waiting for the user",
             ));
         }
-        if self.main_window.is_none() {
+        if self.windows.main_window.is_none() {
             return Err(failure(
                 "gui_required",
                 "getpoint needs the desktop GUI where a person can answer",
@@ -256,13 +275,14 @@ impl OpenCADStudio {
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| crate::t!("Pick a point, then click (Esc cancels).").into_owned());
-        let request_id = req["request_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let request_id = req["request_id"].as_str().unwrap_or_default().to_owned();
         let label = crate::tf!(
             "[getpoint · {}] {}  ({})",
-            if request_id.is_empty() { "client" } else { &request_id },
+            if request_id.is_empty() {
+                "client"
+            } else {
+                &request_id
+            },
             prompt,
             crate::t!("Click confirms, Esc cancels"),
         )
@@ -288,7 +308,11 @@ impl OpenCADStudio {
         };
         // Drop the snap marker the pending pick was showing — no command is
         // running, so nothing else would clear it after the session ends.
-        if let Some(i) = self.tabs.iter().position(|tab| tab.id == session.document_id) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == session.document_id)
+        {
             self.tabs[i].snap_result = None;
         }
         let (cancelled, result) = match point {
@@ -339,13 +363,7 @@ impl OpenCADStudio {
     /// settle. `cancelled` flips the final status to "cancelled". The
     /// request_id + op check keeps a stale answer from writing into someone
     /// else's result slot.
-    fn finish_interactive(
-        &mut self,
-        op: &str,
-        request_id: &str,
-        cancelled: bool,
-        result: Value,
-    ) {
+    fn finish_interactive(&mut self, op: &str, request_id: &str, cancelled: bool, result: Value) {
         if let Some(pending) = self
             .control
             .pending
@@ -361,28 +379,41 @@ impl OpenCADStudio {
 
     /// `get_selection` — read-only snapshot of the active tab's selection
     /// (the read-back half of the `user_select` sampling flow). `handle`,
-    /// `type`, `layer` and `bounds` come straight from the `query` output so
-    /// clients share one parser; `text`/`value` expose the stripped and raw
-    /// strings for TEXT/MTEXT, and `block`/`position` identify an INSERT's
-    /// block definition and insertion point (null otherwise). Reads
-    /// `scene.selection` and never mutates it.
+    /// `type`, `display_type`, `layer` and `bounds` come straight from the
+    /// `query` output so clients share one parser; `text`/`value` expose the
+    /// stripped and raw strings for TEXT/MTEXT, `block`/`position`
+    /// identify an INSERT's block definition and insertion point (null
+    /// otherwise), and `constraints` lists the constraints on the entity.
+    /// Reads `scene.selection` and never mutates it.
     pub(in crate::app) fn control_get_selection(&self) -> Value {
         let scene = &self.tabs[self.active_tab].scene;
         let entities: Vec<Value> = scene
             .selected_handles_in_order()
             .iter()
             .filter_map(|handle| {
-                scene.document.get_entity(*handle).map(|entity| {
-                    let full = entity_json(entity, "full");
+                scene.session.document.get_entity(*handle).map(|entity| {
+                    let full = entity_json(
+                        &scene.session.document,
+                        entity,
+                        "full",
+                        crate::plugin::entity_labels::custom_entity_class_label(
+                            &self.plugin_ui.disabled_plugins,
+                            entity,
+                        ),
+                    );
                     json!({
                         "handle": full["handle"],
                         "type": full["type"],
+                        "display_type": full["display_type"],
                         "layer": full["layer"],
                         "bounds": full["bounds"],
                         "text": full.get("text").cloned().unwrap_or(Value::Null),
                         "value": full.get("value").cloned().unwrap_or(Value::Null),
                         "block": full.get("block").cloned().unwrap_or(Value::Null),
                         "position": full.get("position").cloned().unwrap_or(Value::Null),
+                        "constraints": crate::app::automation::constraint_records_json(
+                            scene, *handle,
+                        ),
                     })
                 })
             })

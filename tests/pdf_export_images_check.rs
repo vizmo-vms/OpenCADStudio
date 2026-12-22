@@ -1,11 +1,11 @@
 //! #1266: decoded IMAGE/OLE content must survive the shared PDF/preview/print path.
 #![cfg(not(target_arch = "wasm32"))]
 
-use codec::entities::{Insert, Viewport, Wipeout};
-use codec::types::{Vector2, Vector3};
-use codec::EntityType;
+use document::entities::{Insert, Viewport, Wipeout};
+use document::types::{Vector2, Vector3};
+use document::EntityType;
 use std::sync::Arc;
-use OpenCADStudio::io::pdf_export::{
+use OpenCADStudio::output::pdf_export::{
     export_pdf, export_pdf_pages, PdfPageInput, PdfPlotOptions, PlotContent, PlotGroupSplits,
     PlotImage, PlotWire,
 };
@@ -14,13 +14,13 @@ use OpenCADStudio::scene::{Scene, WireModel};
 
 fn embedded_scene() -> Scene {
     let mut scene = Scene::new();
-    scene.document = OpenCADStudio::io::load_bytes(
+    scene.session.document = OpenCADStudio::io::load_bytes(
         "embedded-image-print.dxf",
         include_bytes!("fixtures/embedded-image-print.dxf").to_vec(),
     )
     .expect("synthetic embedded bitmap DXF");
-    scene.images =
-        OpenCADStudio::scene::build_derived_caches_with_progress(&scene.document, &|_| {}, None)
+    scene.models.images =
+        OpenCADStudio::scene::build_derived_caches_with_progress(&scene.session.document, &|_| {}, None)
             .images;
     scene.set_current_layout("Layout1".into());
     scene
@@ -37,10 +37,12 @@ fn page(images: Vec<PlotImage>) -> PdfPageInput {
         offset_x: 0.0,
         offset_y: 0.0,
         rotation_deg: 0,
+        content_rotation: 0.0,
         scale: 1.0,
         clip: None,
         options: PdfPlotOptions::default(),
         plot_style: None,
+        geopdf: None,
     }
 }
 
@@ -78,11 +80,11 @@ impl Raster {
             &pdf.pages()[page],
             &hayro::RenderCache::new(),
             &hayro::hayro_interpret::InterpreterSettings::default(),
-            &hayro::RenderSettings {
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
                 x_scale: scale,
                 y_scale: scale,
                 bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-                ..Default::default()
             },
         );
         Self {
@@ -129,6 +131,7 @@ fn image() -> PlotImage {
     PlotImage {
         image: ImageModel {
             render_instance: None,
+            entity: None,
             file_path: "synthetic".into(),
             pixels: Arc::new(pixels),
             width: 32,
@@ -149,7 +152,147 @@ fn image() -> PlotImage {
             use_alpha: true,
         },
         clips: Vec::new(),
+        raster_fade: 0,
+        region_adjustments: None,
     }
+}
+
+#[test]
+fn a_region_decoded_plot_reads_pixels_for_the_visible_crop_at_plot_resolution() {
+    OpenCADStudio::media::region_decoder::PatternDecoder::install();
+    let path = "plot-crop-1000x1000.pattern";
+    let mut plot = image();
+    plot.image.file_path = path.into();
+    plot.region_adjustments = Some([50, 50]);
+    plot.clips
+        .push(vec![[20.0, 25.0], [40.0, 25.0], [40.0, 35.0], [20.0, 35.0]]);
+    let mut input = page(vec![plot]);
+    input.options.raster_dpi = Some(254); // 10 px per mm.
+    let pdf = lopdf::Document::load_mem(&export(&[input])).unwrap();
+    let mut images = pdf.objects.values().filter_map(|object| {
+        let stream = object.as_stream().ok()?;
+        (stream.dict.get(b"Subtype").ok()?.as_name().ok()? == b"Image").then_some(&stream.dict)
+    });
+    let bitmap = images.next().expect("the crop read again");
+    assert!(images.next().is_none());
+    // One source pixel of margin at each clip edge allows interpolation.
+    assert!((200..=205).contains(&bitmap.get(b"Width").unwrap().as_i64().unwrap()));
+    assert!((100..=105).contains(&bitmap.get(b"Height").unwrap().as_i64().unwrap()));
+    assert!(matches!(
+        bitmap.get(b"Interpolate"),
+        Ok(lopdf::Object::Boolean(true))
+    ));
+}
+
+/// A plot finer than one tile reads the image in tiles, and leaves out the
+/// tiles the image's own clip does not reach.
+#[test]
+fn a_region_decoded_plot_is_read_in_tiles_inside_the_clip_only() {
+    OpenCADStudio::media::region_decoder::PatternDecoder::install();
+    let mut plot = image();
+    plot.image.file_path = "plot-tiles-10000x10000.pattern".into();
+    plot.region_adjustments = Some([50, 50]);
+    // Only the triangle below the diagonal from (10, 10) to (50, 50).
+    plot.image.verts.truncate(3);
+    let mut input = page(vec![plot]);
+    // 110 px per mm: the 40 mm image is 4400 px, five tiles of 1024 a side.
+    input.options.raster_dpi = Some(2794);
+    let pdf = lopdf::Document::load_mem(&export(&[input])).unwrap();
+    let images = pdf
+        .objects
+        .values()
+        .filter_map(|object| object.as_stream().ok())
+        .filter(|stream| {
+            stream
+                .dict
+                .get(b"Subtype")
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|name| name == b"Image")
+        })
+        .count();
+    // Tiles wholly above the diagonal are left out: 19 of the 25 remain.
+    assert_eq!(images, 19);
+}
+
+fn pdf_image_count(bytes: &[u8]) -> usize {
+    lopdf::Document::load_mem(bytes)
+        .unwrap()
+        .objects
+        .values()
+        .filter_map(|object| object.as_stream().ok())
+        .filter(|stream| {
+            stream
+                .dict
+                .get(b"Subtype")
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|name| name == b"Image")
+        })
+        .count()
+}
+
+/// A plot clip along the diagonal (a sheet viewport over a route strip)
+/// leaves out the tiles it does not reach, though its box covers them all.
+#[test]
+fn a_region_decoded_plot_leaves_out_tiles_outside_a_diagonal_plot_clip() {
+    OpenCADStudio::media::region_decoder::PatternDecoder::install();
+    let mut plot = image();
+    plot.image.file_path = "plot-strip-10000x10000.pattern".into();
+    plot.region_adjustments = Some([50, 50]);
+    let mut whole = page(vec![plot.clone()]);
+    whole.options.raster_dpi = Some(2794);
+    let all = pdf_image_count(&export(&[whole]));
+    assert_eq!(all, 25);
+    plot.clips = vec![vec![
+        [10.0, 10.0],
+        [14.0, 10.0],
+        [50.0, 46.0],
+        [50.0, 50.0],
+        [46.0, 50.0],
+        [10.0, 14.0],
+    ]];
+    let mut strip = page(vec![plot]);
+    strip.options.raster_dpi = Some(2794);
+    let kept = pdf_image_count(&export(&[strip]));
+    assert!((5..=13).contains(&kept), "{kept} tiles along the strip");
+}
+
+#[test]
+fn raster_corners_keep_submetre_precision_in_utm_millimetres() {
+    use document::entities::RasterImage;
+    OpenCADStudio::media::region_decoder::PatternDecoder::install();
+    let path = "utm-corners-12x8.pattern";
+    let origin = Vector3::new(796_286_750.25, 9_312_750_250.25, 0.0);
+    let mut raster = RasterImage::new(path, origin, 12.0, 8.0);
+    raster.u_vector = Vector3::new(250.0, 0.0, 0.0);
+    raster.v_vector = Vector3::new(0.0, 250.0, 0.0);
+    let model = ImageModel::from_raster_image(&raster).unwrap();
+    for (i, [x, y]) in [[0.0, 0.0], [3000.0, 0.0], [3000.0, 2000.0], [0.0, 2000.0]]
+        .into_iter()
+        .enumerate()
+    {
+        let coord =
+            |axis| f64::from(model.corners[i][axis]) + f64::from(model.corners_low[i][axis]);
+        assert_eq!(coord(0), origin.x + x);
+        assert_eq!(coord(1), origin.y + y);
+    }
+}
+
+#[test]
+fn raster_placements_sharing_pixels_keep_their_own_fade_in_the_pdf() {
+    let original = image();
+    let middle = PlotImage {
+        raster_fade: 35,
+        ..original.clone()
+    };
+    let high = PlotImage {
+        raster_fade: 60,
+        ..original.clone()
+    };
+    let bytes = export(&[page(vec![original]), page(vec![middle]), page(vec![high])]);
+
+    Raster::from_pdf(&bytes, 0).assert_color(40.0, 40.0, [0, 0, 255]);
+    Raster::from_pdf(&bytes, 1).assert_color(40.0, 40.0, [89, 89, 255]);
+    Raster::from_pdf(&bytes, 2).assert_color(40.0, 40.0, [153, 153, 255]);
 }
 
 #[test]
@@ -159,7 +302,7 @@ fn embedded_ole_inside_insert_reaches_rendered_pdf() {
     assert_eq!(images.len(), 1);
     assert_eq!((images[0].image.width, images[0].image.height), (64, 32));
     assert!(scene
-        .images
+        .models.images
         .values()
         .any(|source| Arc::ptr_eq(&source.pixels, &images[0].image.pixels)));
     let mut input = page(images);
@@ -175,14 +318,14 @@ fn embedded_ole_inside_insert_reaches_rendered_pdf() {
 fn rotated_nonuniform_insert_preserves_pixel_orientation() {
     let mut scene = embedded_scene();
     let handle = scene
-        .document
+        .session.document
         .entities()
         .find_map(|e| match e {
             EntityType::Insert(i) if i.block_name == "SyntheticImage" => Some(i.common.handle),
             _ => None,
         })
         .unwrap();
-    let Some(EntityType::Insert(insert)) = scene.document.get_entity_mut(handle) else {
+    let Some(EntityType::Insert(insert)) = scene.session.document.get_entity_mut(handle) else {
         panic!()
     };
     insert.insert_point = Vector3::new(60.0, 20.0, 0.0);
@@ -331,25 +474,25 @@ fn viewport_projection_clips_images_and_respects_frozen_and_nonplot_layers() {
     viewport.view_center = Vector3::new(20.0, 10.0, 0.0);
     viewport.id = 2;
     viewport.status.is_on = true;
-    let handle = scene.add_entity(EntityType::Viewport(viewport));
+    let handle = scene.add_entity(EntityType::Viewport(Box::new(viewport)));
     let (_, _, _, images) = scene.viewport_plot_fills();
     assert_eq!(images.len(), 1);
     let raster = Raster::from_pdf(&export(&[page(images)]), 0);
     raster.assert_color(42.0, 43.0, [255, 0, 0]);
     raster.assert_color(58.0, 57.0, [0, 0, 255]);
     raster.assert_color(35.0, 45.0, [255, 255, 255]);
-    let layer = scene.document.layers.get("Bitmap").unwrap().handle;
-    let Some(EntityType::Viewport(vp)) = scene.document.get_entity_mut(handle) else {
+    let layer = scene.session.document.layers.get("Bitmap").unwrap().handle;
+    let Some(EntityType::Viewport(vp)) = scene.session.document.get_entity_mut(handle) else {
         panic!()
     };
     vp.frozen_layers.push(layer);
     assert!(scene.viewport_plot_fills().3.is_empty());
-    let Some(EntityType::Viewport(vp)) = scene.document.get_entity_mut(handle) else {
+    let Some(EntityType::Viewport(vp)) = scene.session.document.get_entity_mut(handle) else {
         panic!()
     };
     vp.frozen_layers.clear();
     scene
-        .document
+        .session.document
         .layers
         .get_mut("Bitmap")
         .unwrap()
@@ -359,7 +502,7 @@ fn viewport_projection_clips_images_and_respects_frozen_and_nonplot_layers() {
 
 #[test]
 fn linked_image_uses_decoded_pixels_and_its_image_clip_without_reopening() {
-    use codec::entities::{ClipBoundary, RasterImage};
+    use document::entities::{ClipBoundary, RasterImage};
     let path = std::env::temp_dir().join(format!("ocs1266-linked-{}.png", std::process::id()));
     let source = image();
     image::save_buffer(&path, &source.image.pixels, 32, 32, image::ColorType::Rgba8).unwrap();
@@ -382,7 +525,7 @@ fn linked_image_uses_decoded_pixels_and_its_image_clip_without_reopening() {
     assert_eq!(images.len(), 1);
     assert!(Arc::ptr_eq(
         &images[0].image.pixels,
-        &scene.images[&handle].pixels
+        &scene.models.images[&handle].pixels
     ));
     let rendered = Raster::from_pdf(&export(&[page(images)]), 0);
     rendered.assert_color(20.0, 40.0, [255, 0, 0]);

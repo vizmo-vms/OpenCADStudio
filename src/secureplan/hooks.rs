@@ -2,55 +2,73 @@
 //! `cfg(feature = "secureplan")`. With no SecurePlan activity they leave the
 //! editor exactly as upstream draws and runs it.
 //!
-//! Hook points in upstream files:
+//! Hook points in upstream files (paths as of Open CAD Studio 2026.52):
 //! - `src/main.rs`: the update helper (`--secureplan-update-helper`) runs
 //!   before anything else; a process started by links alone decides before
 //!   any window whether to start, and then starts without the editor window;
-//! - `src/app/mod.rs`: the `Message::SecurePlan` variant, the `secureplan`
+//! - `src/app/mod.rs`: the `Message::from` variant, the `secureplan`
 //!   state field, the window title, and booting without the editor window;
-//! - `src/app/update/mod.rs`: `Message::SecurePlan` dispatch, keyboard
+//! - `src/app/update/mod.rs`: `Message::from` dispatch, keyboard
 //!   capture while a SecurePlan dialog is open, the prompt window's close
 //!   button, and refusing Save, Save As, plotting, printing and exports for a
 //!   bound document;
-//! - `src/app/update/file.rs`: no save of a bound document, a recovery copy
+//! - `src/app/update/file/save.rs`: no save of a bound document, a recovery copy
 //!   instead of its autosave, recovery copies kept on exit, and a pending
 //!   update's helper started on exit;
-//! - `src/io/update_check.rs`: the fork's release endpoints (the upstream
+//! - `crates/ocs_io/src/io/update_check.rs`: the fork's release endpoints (the upstream
 //!   check stays inert; `update` checks with the SecurePlan settings);
-//! - `src/app/update/command.rs`: closing a bound document (Apply, Discard or
+//! - `src/app/update/command/tabs.rs`: closing a bound document (Apply, Discard or
 //!   Keep);
-//! - `src/io/mod.rs`: the entity admission limit (DSK-01);
+//! - `crates/ocs_io/src/io/mod.rs`: the entity admission limit (DSK-01);
 //! - `src/app/view/mod.rs`: the subscription, the prompt-only window, the
 //!   viewport overlay layer, the dialog layer above the in-canvas modals, and
 //!   the home screen in place of the Start page, with no ribbon on it and no
 //!   new-tab button (DSK-08);
-//! - `src/app/document.rs`: the home tab's name; `src/app/mod.rs`: the
+//! - `src/app/tab_document.rs`: the home tab's name; `src/app/mod.rs`: the
 //!   window icon (and the Start page's now unused parts in `src/app/mod.rs`,
-//!   `src/app/helpers.rs` and `src/ui/ribbon/widgets.rs`);
-//!   `src/ui/window/about.rs`: SecurePlan CAD's licence and source link;
+//!   `src/app/helpers.rs` and `crates/ocs_ui/src/ui/ribbon/widgets.rs`);
+//!   `crates/ocs_ui/src/ui/window/about.rs`: SecurePlan CAD's licence and source link;
 //!   `build.rs`: the Windows executable's icon (DSK-08);
-//! - `src/app/startup.rs`, `src/ui/window/options.rs`,
-//!   `src/io/file_association.rs`: no file-association prompt, control or
+//! - `src/app/startup.rs`, `crates/ocs_ui/src/ui/window/options.rs`,
+//!   `crates/ocs_io/src/io/file_association.rs`: no file-association prompt, control or
 //!   registration;
-//! - `src/ui/ribbon/mod.rs`: the SecurePlan ribbon tab, and no New, Open,
+//! - `crates/ocs_ui/src/ui/ribbon/mod.rs`: the SecurePlan ribbon tab, and no New, Open,
 //!   Save, Save As or Print quick-access buttons (DSK-08);
 //! - `src/app/commands/mod.rs`: SecurePlan commands and the command guard;
-//! - `src/io/xref.rs`, `src/io/mod.rs`, `src/scene/model/image_model.rs`,
-//!   `src/scene/model/pdf_raster.rs`, `src/scene/text/font_face.rs`,
-//!   `src/scene/text/shx.rs`, `src/scene/view/render.rs`,
-//!   `src/scene/model/material_model.rs`, `src/scene/centerline.rs`,
+//! - `crates/ocs_io/src/io/xref.rs`, `crates/ocs_io/src/io/mod.rs`, `crates/ocs_render/src/scene/model/image_model.rs`,
+//!   `crates/ocs_render/src/scene/model/pdf_raster.rs`, `crates/ocs_model/src/text/font_face.rs`,
+//!   `crates/ocs_model/src/text/shx.rs`, `crates/ocs_render/src/scene/view/render.rs`,
+//!   `crates/ocs_render/src/scene/model/material_model.rs`, `crates/ocs_render/src/scene/centerline.rs`,
 //!   `src/app/annotation_data.rs`: the external-resource guard;
-//! - `src/io/mod.rs`, `src/app/automation.rs`, `src/main.rs`: diagnostics
+//! - `crates/ocs_io/src/io/mod.rs`, `src/app/automation.rs`, `src/main.rs`: diagnostics
 //!   without file paths;
 //! - `src/main.rs`, `src/app/automation.rs`: release builds refuse
 //!   `--export`, `--dwg-thumbnail` and `--script` (DSK-08);
 //! - `src/app/startup.rs`: no donation prompt; `src/app/view/mod.rs`: no
 //!   status bar on the home screen (DSK-08);
-//! - `src/cli.rs`, `src/ui/command_line.rs`,
-//!   `src/ui/window/options/spacemouse.rs`, `src/input/spacemouse/navlib.rs`,
-//!   `src/io/pdf_export.rs`, `src/ui/window/plugin_manager.rs`,
+//! - `src/cli.rs`, `crates/ocs_ui/src/ui/command_line.rs`,
+//!   `crates/ocs_ui/src/ui/window/options/spacemouse.rs`, `crates/ocs_ui/src/input/spacemouse/navlib.rs`,
+//!   `crates/ocs_commands/src/output/pdf_export.rs`, `crates/ocs_ui/src/ui/window/plugin_manager.rs`,
 //!   `src/app/update/mod.rs`: "SecurePlan CAD" where upstream's name showed
 //!   outside About (DSK-08).
+//! - `crates/ocs_ui/src/ui/window/assistant.rs`,
+//!   `crates/ocs_commands/src/modules/view/mod.rs`, `src/app/commands/ole.rs`:
+//!   no assistant service or ribbon tool and no OLE document opened (DSK-02);
+//! - `crates/ocs_commands/src/output/pdf_export.rs`: the published page
+//!   (`secureplan_page_pdf`), drawn in drawing units through its own map
+//!   with the published vertices and no fitted curves (CON-05);
+//! - `src/app/update/undo_record_guard_known.txt` (tests only): SecurePlan's
+//!   plan loads and replacements, which reset history as an open does;
+//! - `crates/ocs_base/src/servers.rs`, `src/app/server_prompt.rs`,
+//!   `crates/ocs_ui/src/ui/window/options.rs`: no file on another machine
+//!   even on a server the user allowed, no question about servers and no
+//!   servers setting (DSK-02);
+//! - `src/app/update/file/save.rs` (`wblock_write`), `src/app/node_graph/ops.rs`
+//!   (Write CSV), `src/app/commands/layers.rs` (LAYERSTATE EXPORT): no write
+//!   of a bound document's content (DSK-03);
+//! - `src/app/tool_windows.rs`, `src/app/view/mod.rs`,
+//!   `crates/ocs_ui/src/ui/wrap_bar.rs`: no drawing tab detached into a
+//!   window of its own (DSK-04).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,6 +139,12 @@ pub enum Msg {
     /// A `secureplan-test` stdin driver command.
     #[cfg(feature = "secureplan-test")]
     Driver(super::testdriver::Command),
+}
+
+impl From<Msg> for Message {
+    fn from(msg: Msg) -> Self {
+        Message::SecurePlan(crate::ui::messages::SecurePlanMsg::new(msg))
+    }
 }
 
 /// SecurePlan state held by the application.
@@ -452,18 +476,18 @@ fn forward<T: Send + 'static>(
 
 fn bridge_events() -> impl iced::futures::Stream<Item = Message> {
     forward(bridge::global().and_then(|bridge| bridge.take_events()), |event| {
-        Message::SecurePlan(Msg::Bridge(event))
+        Message::from(Msg::Bridge(event))
     })
 }
 
 #[cfg(feature = "secureplan-test")]
 fn driver_commands() -> impl iced::futures::Stream<Item = Message> {
-    forward(super::testdriver::take_commands(), |command| Message::SecurePlan(Msg::Driver(command)))
+    forward(super::testdriver::take_commands(), |command| Message::from(Msg::Driver(command)))
 }
 
 fn launches() -> impl iced::futures::Stream<Item = Message> {
     let receiver = inbox().receiver.lock().unwrap_or_else(|e| e.into_inner()).take();
-    forward(receiver, Message::SecurePlan)
+    forward(receiver, Message::from)
 }
 
 fn dialog_key(event: iced::Event, status: iced::event::Status, _window: iced::window::Id) -> Option<Message> {
@@ -472,7 +496,7 @@ fn dialog_key(event: iced::Event, status: iced::event::Status, _window: iced::wi
             let key = DialogKey::from_key(&key, modifiers)?;
             // A text field focused with the mouse already took the typing.
             let typed = matches!(key, DialogKey::Char(_) | DialogKey::Backspace);
-            (!(typed && status == iced::event::Status::Captured)).then_some(Message::SecurePlan(Msg::DialogKey(key)))
+            (!(typed && status == iced::event::Status::Captured)).then_some(Message::from(Msg::DialogKey(key)))
         }
         _ => None,
     }
@@ -594,7 +618,7 @@ impl OpenCADStudio {
             Msg::Driver(command) => self.secureplan_driver(command),
             Msg::Bridge(event) => self.secureplan_bridge_event(event),
             // Nothing opened in time: leave without ever showing the editor.
-            Msg::ColdStartExpired if self.main_window.is_none() => self.exit_app(),
+            Msg::ColdStartExpired if self.windows.main_window.is_none() => self.exit_app(),
             Msg::ColdStartExpired => Task::none(),
         }
     }
@@ -602,14 +626,14 @@ impl OpenCADStudio {
     /// A link start (or the macOS launcher's awaiting start) leaves if no
     /// session opens in time, even when no link ever arrives.
     pub(crate) fn secureplan_cold_start_expiry(&self) -> Task<Message> {
-        after(COLD_START_WAIT, Message::SecurePlan(Msg::ColdStartExpired))
+        after(COLD_START_WAIT, Message::from(Msg::ColdStartExpired))
     }
 
     /// Bring the editor window to the front for another launch: restored if
     /// minimised, then focused. Waiting for a session with no window yet,
     /// the launch opens the editor as a first launch would.
     fn secureplan_focus(&mut self) -> Task<Message> {
-        if self.main_window.is_none() && self.secureplan_windowless() {
+        if self.windows.main_window.is_none() && self.secureplan_windowless() {
             return Task::batch([self.open_main_window(), self.focus_cmd_input()]);
         }
         self.secureplan_raise_window()
@@ -617,7 +641,7 @@ impl OpenCADStudio {
 
     /// Restore the editor window if minimised, then focus it.
     fn secureplan_raise_window(&self) -> Task<Message> {
-        match self.main_window {
+        match self.windows.main_window {
             Some(id) => iced::window::minimize(id, false).chain(iced::window::gain_focus(id)),
             None => Task::none(),
         }
@@ -625,7 +649,7 @@ impl OpenCADStudio {
 
     /// Whether the editor window is still waiting for a session.
     fn secureplan_windowless(&self) -> bool {
-        self.secureplan.cold_start && self.main_window.is_none()
+        self.secureplan.cold_start && self.windows.main_window.is_none()
     }
 
     /// The small window that shows only the trust prompt.
@@ -657,7 +681,7 @@ impl OpenCADStudio {
         if self.secureplan.prompt_window == Some(id) {
             return Some(self.secureplan_answer_trust(false));
         }
-        if self.main_window != Some(id) {
+        if self.windows.main_window != Some(id) {
             return None;
         }
         // Quitting: each SecurePlan drawing with unapplied work is decided
@@ -680,8 +704,8 @@ impl OpenCADStudio {
 
     /// After a bound tab closed during a quit, go on quitting.
     fn secureplan_continue_quit(&mut self, closed: Task<Message>) -> Task<Message> {
-        match (self.secureplan.quitting, self.main_window) {
-            (true, Some(id)) => Task::batch([closed, Task::done(Message::WindowCloseRequested(id))]),
+        match (self.secureplan.quitting, self.windows.main_window) {
+            (true, Some(id)) => Task::batch([closed, Task::done(Message::Window(crate::ui::messages::WindowMsg::CloseRequested(id)))]),
             _ => closed,
         }
     }
@@ -750,7 +774,7 @@ impl OpenCADStudio {
             // A link no website may use (BRG-02), or one that must wait.
             Decision::Ignore => return self.secureplan_leave_if_nothing_waits(),
         };
-        Task::batch([shown, after(COLD_START_WAIT, Message::SecurePlan(Msg::ColdStartExpired))])
+        Task::batch([shown, after(COLD_START_WAIT, Message::from(Msg::ColdStartExpired))])
     }
 
     /// A windowless start that has nothing to wait for (no trust prompt and
@@ -855,7 +879,7 @@ impl OpenCADStudio {
             subscriptions.push(Subscription::run(super::update::schedule));
         }
         if !self.secureplan.sessions.bound.is_empty() || self.secureplan.notice.is_some() || !self.secureplan.sessions.deferred.is_empty() {
-            subscriptions.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::SecurePlan(Msg::Tick)));
+            subscriptions.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::from(Msg::Tick)));
         }
         // The Apply progress dialog's stage and bytes sent, redrawn often.
         if self.secureplan.apply_progress.as_ref().is_some_and(|d| !d.finished()) {
@@ -931,7 +955,7 @@ impl OpenCADStudio {
                 let _ = sender.send(guarded());
             });
             Task::perform(async move { receiver.await.ok() }, |message| match message {
-                Some(message) => Message::SecurePlan(message),
+                Some(message) => Message::from(message),
                 None => Message::Noop,
             })
         }
@@ -976,7 +1000,7 @@ impl OpenCADStudio {
         // abandons a Close All.
         if !matches!(action, Action::CloseDiscard(_) | Action::CloseKeep(_)) {
             self.secureplan.quitting = false;
-            self.pending_tab_closes.clear();
+            self.pending.pending_tab_closes.clear();
         }
         let task = match action {
             Action::Dismiss => Task::none(),
@@ -1005,7 +1029,7 @@ impl OpenCADStudio {
                 } else {
                     // Nothing closes without its copy.
                     self.secureplan.quitting = false;
-                    self.pending_tab_closes.clear();
+                    self.pending.pending_tab_closes.clear();
                     self.secureplan.dialog = Some(Dialog::notice(
                         "Not closed",
                         vec!["The recovery copy could not be saved, so the drawing stays open with your edits.".into()],
@@ -1033,7 +1057,7 @@ impl OpenCADStudio {
             Action::Command(command) => self.dispatch_command(command),
             Action::ImportReplace(tab_id) => self.secureplan_pick_import(tab_id),
             Action::ShowSurvey(tab_id) => match self.secureplan_tab_index(tab_id) {
-                Some(index) => self.update(Message::TabSwitch(index)),
+                Some(index) => self.update(Message::Tab(crate::ui::messages::TabMsg::Switch(index))),
                 None => Task::none(),
             },
             Action::AlignConfirm => self.secureplan_confirm_align(),
@@ -1088,7 +1112,7 @@ impl OpenCADStudio {
         }
         // A recent-file open is refused before its path is looked at, so a
         // network path is never touched (DSK-08).
-        if command.starts_with("OPEN_RECENT:") && self.secureplan_refuses_standalone(&Message::OpenRecent(Default::default())) {
+        if command.starts_with("OPEN_RECENT:") && self.secureplan_refuses_standalone(&Message::FileOpen(crate::ui::messages::FileOpenMsg::OpenRecent(Default::default()))) {
             return Some(Task::none());
         }
         let argument = command.split_whitespace().nth(1);
@@ -1096,9 +1120,11 @@ impl OpenCADStudio {
             // Registration as the .dwg/.dxf opener is not part of SecurePlan CAD (DSK-05).
             "FILEASSOC" => self.command_line.push_error("FILEASSOC is not available in SecurePlan CAD."),
             // Upstream's donation, report, web-version, changelog and help
-            // pages: upstream appears only in About; and no plugin manager
-            // (DSK-08).
-            verb @ ("DONATE" | "REPORT" | "WEBVERSION" | "CHANGELOG" | "HELP" | "PLUGINS" | "PLUGINMANAGER") => {
+            // pages: upstream appears only in About; no plugin manager
+            // (DSK-08); no assistant service and no OLE document opened in
+            // another program (DSK-02).
+            verb @ ("DONATE" | "REPORT" | "WEBVERSION" | "CHANGELOG" | "HELP" | "PLUGINS" | "PLUGINMANAGER" | "APPLOAD"
+            | "ASSISTANT" | "AI" | "OLEOPEN") => {
                 self.command_line.push_error(&format!("{verb} is not available in SecurePlan CAD."));
             }
             // "Allowed websites" (BRG-02): the list, also as a dialog for the
@@ -1292,15 +1318,15 @@ mod tests {
     #[test]
     fn file_associations_can_never_be_registered_or_removed() {
         let mut app = app_with_drawing();
-        assert!(!app.pending_startup_modals.contains(&crate::app::ModalKind::AssocPrompt), "startup queued the association prompt");
+        assert!(!app.pending.pending_startup_modals.contains(&crate::app::ModalKind::AssocPrompt), "startup queued the association prompt");
         app.queue_startup_prompts();
-        assert!(!app.pending_startup_modals.contains(&crate::app::ModalKind::AssocPrompt));
+        assert!(!app.pending.pending_startup_modals.contains(&crate::app::ModalKind::AssocPrompt));
         assert_ne!(app.active_modal, Some(crate::app::ModalKind::AssocPrompt));
-        let before = app.file_assoc_enabled;
+        let before = app.prefs.file_assoc_enabled;
         for command in ["FILEASSOC", "FILEASSOC 1", "FILEASSOC 0", "_fileassoc 0"] {
             let _ = app.dispatch_command(command);
             assert_eq!(active_command(&app), None, "{command} started a prompt");
-            assert_eq!(app.file_assoc_enabled, before, "{command} changed the setting");
+            assert_eq!(app.prefs.file_assoc_enabled, before, "{command} changed the setting");
         }
         // The platform calls themselves refuse, so no other path can register,
         // unregister or install thumbnails either.
@@ -1315,7 +1341,7 @@ mod tests {
         let mut app = app_with_drawing();
         app.secureplan.show_update_outcome(Outcome { version: "0.2.0".into(), installed: true, message: "SecurePlan CAD was updated to 0.2.0.".into() });
         assert!(app.secureplan.dialog.is_none(), "a successful update opens no dialog");
-        let _ = app.update(Message::SecurePlan(Msg::Tick));
+        let _ = app.update(Message::from(Msg::Tick));
         let history: Vec<String> = app.command_line.history.iter().map(|entry| entry.text.clone()).collect();
         assert!(history.iter().any(|line| line.contains("updated to 0.2.0")), "{history:?}");
         app.secureplan.show_update_outcome(Outcome { version: "0.2.0".into(), installed: false, message: "Windows Installer stopped with error 1603; SecurePlan CAD is unchanged.".into() });
@@ -1340,13 +1366,13 @@ mod tests {
         let events = bridge.take_events().unwrap();
         app.secureplan.bridge = Some(Arc::clone(&bridge));
         let request = launch(ORIGIN, 60);
-        let _ = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
+        let _ = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
         assert!(app.secureplan_dialog_open(), "an untrusted origin prompts");
         // Keys meant for the drawing are swallowed while the prompt is open.
         let _ = app.update(Message::CommandInput("LINE".into()));
         assert!(app.command_line.input.is_empty());
-        let _ = app.update(Message::SecurePlan(Msg::DialogKey(DialogKey::Next)));
-        let _ = app.update(Message::SecurePlan(Msg::DialogKey(DialogKey::Activate)));
+        let _ = app.update(Message::from(Msg::DialogKey(DialogKey::Next)));
+        let _ = app.update(Message::from(Msg::DialogKey(DialogKey::Activate)));
         assert!(!app.secureplan_dialog_open());
         assert!(app.secureplan.settings.is_trusted(ORIGIN));
         let saved = Settings::load_from(app.secureplan.settings_path.as_ref().unwrap());
@@ -1362,8 +1388,8 @@ mod tests {
         let bridge = Arc::new(test_bridge(bridge::PING_INTERVAL));
         app.secureplan.bridge = Some(Arc::clone(&bridge));
         let request = launch(ORIGIN, 61);
-        let _ = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
-        let _ = app.update(Message::SecurePlan(Msg::DialogKey(DialogKey::Activate)));
+        let _ = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
+        let _ = app.update(Message::from(Msg::DialogKey(DialogKey::Activate)));
         assert!(!app.secureplan_dialog_open(), "Enter on the default button declines");
         assert!(!app.secureplan.settings.is_trusted(ORIGIN));
         assert!(connect_web(bridge.port(), &request).is_err());
@@ -1376,7 +1402,7 @@ mod tests {
         app.secureplan.bridge = Some(Arc::clone(&bridge));
         app.secureplan.settings.trust(ORIGIN);
         let request = launch(ORIGIN, 62);
-        let _ = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
+        let _ = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
         assert!(!app.secureplan_dialog_open(), "a trusted origin pairs silently");
         let _ = app.dispatch_command(&format!("SECUREPLANREVOKE {ORIGIN}"));
         assert!(connect_web(bridge.port(), &request).is_err(), "the pending pairing survived the revoke");
@@ -1425,14 +1451,14 @@ mod tests {
     fn another_launch_brings_the_window_forward() {
         let mut app = app_with_drawing();
         let main = iced::window::Id::unique();
-        app.main_window = Some(main);
-        let task = app.update(Message::SecurePlan(Msg::Focus));
+        app.windows.main_window = Some(main);
+        let task = app.update(Message::from(Msg::Focus));
         assert_eq!(window_actions(task), raised(main), "the window was not restored and focused");
-        assert_eq!(app.main_window, Some(main), "a second window opened");
+        assert_eq!(app.windows.main_window, Some(main), "a second window opened");
         let (mut app, ..) = link_started_app(92);
-        assert_eq!(app.main_window, None);
-        let _ = app.update(Message::SecurePlan(Msg::Focus));
-        assert!(app.main_window.is_some(), "the editor did not open");
+        assert_eq!(app.windows.main_window, None);
+        let _ = app.update(Message::from(Msg::Focus));
+        assert!(app.windows.main_window.is_some(), "the editor did not open");
     }
 
     /// The window actions a task runs, in order.
@@ -1470,15 +1496,15 @@ mod tests {
         let (mut app, _bridge, _events, _request) = link_started_app(121);
         app.secureplan.cold_start = false;
         let main = iced::window::Id::unique();
-        app.main_window = Some(main);
+        app.windows.main_window = Some(main);
         let (sender, receiver) = mpsc::channel();
-        let taken = app.update(Message::SecurePlan(Msg::HandedOff(None, Receipt::new(sender))));
+        let taken = app.update(Message::from(Msg::HandedOff(None, Receipt::new(sender))));
         assert!(receiver.try_recv().is_ok(), "the hand-off was not answered");
         assert_eq!(window_actions(taken), raised(main));
         let (sender, receiver) = mpsc::channel();
         let receipt = Receipt::new(sender);
         assert!(!receipt.withdraw(), "withdrawn before it was taken");
-        let late = app.update(Message::SecurePlan(Msg::HandedOff(None, receipt)));
+        let late = app.update(Message::from(Msg::HandedOff(None, receipt)));
         assert!(window_actions(late).is_empty(), "a withdrawn request was acted on");
         assert!(receiver.try_recv().is_err());
     }
@@ -1492,22 +1518,22 @@ mod tests {
             let (mut app, bridge, events, request) = link_started_app(if trusted { 97 } else { 98 });
             app.secureplan.cold_start = false;
             let main = iced::window::Id::unique();
-            app.main_window = Some(main);
+            app.windows.main_window = Some(main);
             if trusted {
                 app.secureplan.settings.trust(ORIGIN);
             }
-            let pending = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
+            let pending = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
             assert!(window_actions(pending).is_empty(), "trusted {trusted}: a pending pairing moved the window");
             if !trusted {
-                let answered = app.update(Message::SecurePlan(Msg::TrustAnswer(true)));
+                let answered = app.update(Message::from(Msg::TrustAnswer(true)));
                 assert!(window_actions(answered).is_empty(), "the answer alone moved the window");
             }
             let _web = connect_web(bridge.port(), &request).expect("the link pairs");
             let opened = next_event(&events);
             assert!(matches!(opened, BridgeEvent::Opened { .. }));
-            let task = app.update(Message::SecurePlan(Msg::Bridge(opened)));
+            let task = app.update(Message::from(Msg::Bridge(opened)));
             assert_eq!(window_actions(task), raised(main), "trusted {trusted}");
-            assert_eq!(app.main_window, Some(main), "a second window opened");
+            assert_eq!(app.windows.main_window, Some(main), "a second window opened");
             std::fs::remove_dir_all(app.secureplan.settings_path.clone().unwrap().parent().unwrap()).ok();
         }
     }
@@ -1524,13 +1550,13 @@ mod tests {
             let (app, bridge, events, request) = link_started_app(100 + n as u8);
             // As `main` boots it after `begin_awaiting_launch`.
             let (mut app, _boot) = OpenCADStudio::boot_from(app);
-            assert_eq!(app.main_window, None, "{case}: the editor opened before any link");
+            assert_eq!(app.windows.main_window, None, "{case}: the editor opened before any link");
             let request = if case == "ineligible" { launch("http://secureplan.example", 110) } else { request };
             if case == "trusted" {
                 app.secureplan.settings.trust(ORIGIN);
             }
-            let launched = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
-            assert_eq!(app.main_window, None, "{case}: the editor opened before the session");
+            let launched = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
+            assert_eq!(app.windows.main_window, None, "{case}: the editor opened before the session");
             // A link no website may use: the process leaves at once (BRG-02).
             // (The other cases also wait on the expiry timer: not collected.)
             if case == "ineligible" {
@@ -1540,17 +1566,17 @@ mod tests {
                 "trusted" => {
                     let _web = connect_web(bridge.port(), &request).expect("a trusted link pairs silently");
                     let opened = next_event(&events);
-                    let _ = app.update(Message::SecurePlan(Msg::Bridge(opened)));
-                    assert!(app.main_window.is_some(), "the editor opens with the session");
+                    let _ = app.update(Message::from(Msg::Bridge(opened)));
+                    assert!(app.windows.main_window.is_some(), "the editor opens with the session");
                 }
                 "declined" => {
                     assert!(app.secureplan.prompt_window.is_some(), "only the trust prompt shows");
-                    let _ = app.update(Message::SecurePlan(Msg::TrustAnswer(false)));
-                    assert_eq!((app.secureplan.prompt_window, app.main_window), (None, None));
+                    let _ = app.update(Message::from(Msg::TrustAnswer(false)));
+                    assert_eq!((app.secureplan.prompt_window, app.windows.main_window), (None, None));
                 }
                 _ => {
                     assert_eq!(app.secureplan.prompt_window, None, "an ineligible website was prompted for");
-                    assert_eq!(app.main_window, None);
+                    assert_eq!(app.windows.main_window, None);
                 }
             }
             std::fs::remove_dir_all(app.secureplan.settings_path.clone().unwrap().parent().unwrap()).ok();
@@ -1561,14 +1587,14 @@ mod tests {
     fn a_trusted_link_start_shows_the_editor_only_when_the_session_opens() {
         let (mut app, bridge, events, request) = link_started_app(91);
         app.secureplan.settings.trust(ORIGIN);
-        let _ = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
-        assert_eq!(app.main_window, None, "the editor opened before the session");
+        let _ = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
+        assert_eq!(app.windows.main_window, None, "the editor opened before the session");
         assert_eq!(app.secureplan.prompt_window, None, "a trusted website was prompted for");
         let _web = connect_web(bridge.port(), &request).expect("the link pairs silently");
         let opened = next_event(&events);
         assert!(matches!(opened, BridgeEvent::Opened { .. }));
-        let _ = app.update(Message::SecurePlan(Msg::Bridge(opened)));
-        assert!(app.main_window.is_some(), "the editor opens with the session");
+        let _ = app.update(Message::from(Msg::Bridge(opened)));
+        assert!(app.windows.main_window.is_some(), "the editor opens with the session");
     }
 
     /// F13: https://secureplan.vizmo.dev and https://secureplan.vizmo.app
@@ -1580,7 +1606,7 @@ mod tests {
             let (mut app, bridge, events, _) = link_started_app(pairing);
             let request = launch(origin, pairing);
             assert_eq!(cold_start(&[launch_url(&request)], &app.secureplan.settings), ColdStart::Windowless);
-            let _ = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
+            let _ = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
             assert_eq!(app.secureplan.prompt_window, None, "{origin} was prompted for");
             assert!(!app.secureplan_dialog_open());
             let _web = connect_web(bridge.port(), &request).expect("the built-in website pairs");
@@ -1605,7 +1631,7 @@ mod tests {
         ] {
             let (mut app, _bridge, _events, _) = link_started_app(pairing);
             let look_alike = launch(look_alike, pairing);
-            let _ = app.update(Message::SecurePlan(Msg::Launch(launch_url(&look_alike).into())));
+            let _ = app.update(Message::from(Msg::Launch(launch_url(&look_alike).into())));
             assert!(app.secureplan.prompt_window.is_some(), "an https look-alike was not prompted for");
             let plain = launch_url(&launch(plain, 96));
             assert_eq!(cold_start(&[plain], &app.secureplan.settings), ColdStart::Exit, "an http look-alike may pair");
@@ -1615,32 +1641,32 @@ mod tests {
     #[test]
     fn a_new_website_link_start_shows_only_the_trust_prompt() {
         // Declined, by button or by closing the prompt's window: nothing else appears.
-        for decline in [Message::SecurePlan(Msg::TrustAnswer(false)), Message::WindowCloseRequested(iced::window::Id::unique())] {
+        for decline in [Message::from(Msg::TrustAnswer(false)), Message::Window(crate::ui::messages::WindowMsg::CloseRequested(iced::window::Id::unique()))] {
             let (mut app, bridge, _events, request) = link_started_app(92);
-            let _ = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
+            let _ = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
             let prompt = app.secureplan.prompt_window.expect("the prompt has its own window");
-            assert_eq!(app.main_window, None, "the editor opened behind the prompt");
+            assert_eq!(app.windows.main_window, None, "the editor opened behind the prompt");
             assert!(app.secureplan_window_view(prompt).is_some());
             let decline = match decline {
-                Message::WindowCloseRequested(_) => Message::WindowCloseRequested(prompt),
+                Message::Window(crate::ui::messages::WindowMsg::CloseRequested(_)) => Message::Window(crate::ui::messages::WindowMsg::CloseRequested(prompt)),
                 other => other,
             };
             let _ = app.update(decline);
             assert_eq!(app.secureplan.prompt_window, None);
-            assert_eq!(app.main_window, None);
+            assert_eq!(app.windows.main_window, None);
             assert!(!app.secureplan.settings.is_trusted(ORIGIN));
             assert!(connect_web(bridge.port(), &request).is_err());
         }
         // Accepted: the prompt goes, and the editor waits for the session.
         let (mut app, bridge, events, request) = link_started_app(93);
-        let _ = app.update(Message::SecurePlan(Msg::Launch(launch_url(&request).into())));
-        let _ = app.update(Message::SecurePlan(Msg::TrustAnswer(true)));
+        let _ = app.update(Message::from(Msg::Launch(launch_url(&request).into())));
+        let _ = app.update(Message::from(Msg::TrustAnswer(true)));
         assert_eq!(app.secureplan.prompt_window, None);
-        assert_eq!(app.main_window, None);
+        assert_eq!(app.windows.main_window, None);
         let _web = connect_web(bridge.port(), &request).expect("the accepted link pairs");
         let opened = next_event(&events);
-        let _ = app.update(Message::SecurePlan(Msg::Bridge(opened)));
-        assert!(app.main_window.is_some());
+        let _ = app.update(Message::from(Msg::Bridge(opened)));
+        assert!(app.windows.main_window.is_some());
         std::fs::remove_dir_all(app.secureplan.settings_path.clone().unwrap().parent().unwrap()).ok();
     }
 }
